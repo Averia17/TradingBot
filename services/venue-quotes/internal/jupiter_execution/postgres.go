@@ -2,6 +2,7 @@ package jupiter_execution
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -13,10 +14,12 @@ import (
 
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/quotes"
+	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 const receiptColumns = `owner, intent_id::text, reservation_id::text, provider_request_id, signature,
-	approval_hash, last_valid_block_height, provider_status, provider_code, provider_slot, claimed_at, provider_observed_at`
+	approval_hash, last_valid_block_height, provider_status, provider_code, provider_slot, claimed_at, provider_observed_at,
+	settlement_expectation, settlement`
 
 type Postgres struct {
 	pool *pgxpool.Pool
@@ -82,12 +85,16 @@ func (db *Postgres) lookup(ctx context.Context, owner, intentID string) (record,
 }
 
 func (db *Postgres) claim(ctx context.Context, candidate record) (record, bool, error) {
+	expectation, err := json.Marshal(candidate.expectation)
+	if err != nil || candidate.expectation == nil {
+		return record{}, false, ErrInvalid
+	}
 	row := db.pool.QueryRow(ctx, `INSERT INTO jupiter_execution_attempts
-		(owner, intent_id, reservation_id, provider_request_id, signature, approval_hash, last_valid_block_height, provider_status, claimed_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'unknown', $8)
+		(owner, intent_id, reservation_id, provider_request_id, signature, approval_hash, last_valid_block_height, provider_status, claimed_at, settlement_expectation)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'unknown', $8, $9)
 		ON CONFLICT (owner, intent_id) DO NOTHING RETURNING `+receiptColumns,
 		candidate.Owner, candidate.IntentID, candidate.ReservationID, candidate.ProviderRequestID, candidate.Signature,
-		candidate.approvalHash, candidate.LastValidBlockHeight, candidate.ClaimedAt)
+		candidate.approvalHash, candidate.LastValidBlockHeight, candidate.ClaimedAt, expectation)
 	attempt, err := scanReceipt(row)
 	if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrConflict) {
 		return attempt, err == nil, err
@@ -112,12 +119,57 @@ func (db *Postgres) observe(ctx context.Context, attempt record, observed jupite
 	return scanReceipt(row)
 }
 
+func (db *Postgres) saveSettlement(ctx context.Context, attempt record, observed solana_balance.Settlement) (solana_balance.Settlement, error) {
+	if !attempt.acceptsSettlement(observed) {
+		return solana_balance.Settlement{}, solana_balance.ErrSettlementMismatch
+	}
+	encoded, err := json.Marshal(observed)
+	if err != nil {
+		return solana_balance.Settlement{}, ErrUnavailable
+	}
+	row := db.pool.QueryRow(ctx, `UPDATE jupiter_execution_attempts SET settlement=$1
+		WHERE owner=$2 AND intent_id=$3 AND approval_hash=$4 AND settlement IS NULL RETURNING `+receiptColumns,
+		encoded, attempt.Owner, attempt.IntentID, attempt.approvalHash)
+	saved, err := scanReceipt(row)
+	if errors.Is(err, ErrNotFound) {
+		saved, err = db.lookup(ctx, attempt.Owner, attempt.IntentID)
+	}
+	if err != nil {
+		return solana_balance.Settlement{}, err
+	}
+	if saved.settlement == nil || saved.approvalHash != attempt.approvalHash || !sameSettlement(*saved.settlement, observed) {
+		return solana_balance.Settlement{}, solana_balance.ErrSettlementMismatch
+	}
+	return *saved.settlement, nil
+}
+
+func sameSettlement(a, b solana_balance.Settlement) bool {
+	return a.Signature == b.Signature && a.SignedTransactionSHA256 == b.SignedTransactionSHA256 &&
+		a.TransactionSlot == b.TransactionSlot && a.InputAmount == b.InputAmount &&
+		a.OutputAmount == b.OutputAmount && a.FeeLamports == b.FeeLamports
+}
+
+func (attempt record) acceptsSettlement(observed solana_balance.Settlement) bool {
+	expected := attempt.expectation
+	if expected == nil || observed.Signature != attempt.Signature ||
+		observed.SignedTransactionSHA256 != expected.SignedTransactionSHA256 || observed.InputAmount != expected.InputAmount ||
+		observed.TransactionSlot == 0 || observed.ContextSlot < observed.TransactionSlot || observed.ObservedAt.IsZero() {
+		return false
+	}
+	output, validOutput := quotes.PositiveAmount(observed.OutputAmount)
+	minimumOutput, validMinimum := quotes.PositiveAmount(expected.MinimumOutputAmount)
+	fee, validFee := quotes.PositiveAmount(observed.FeeLamports)
+	maximumFee, validMaximum := quotes.PositiveAmount(expected.MaximumFeeLamports)
+	return validOutput && validMinimum && output >= minimumOutput && validFee && validMaximum && fee <= maximumFee
+}
+
 func scanReceipt(row pgx.Row) (record, error) {
 	r := record{Receipt: Receipt{SchemaVersion: "1", Network: quotes.SolanaMainnet}}
 	var slot *string
+	var expectation, settlement []byte
 	err := row.Scan(&r.Owner, &r.IntentID, &r.ReservationID, &r.ProviderRequestID, &r.Signature,
 		&r.approvalHash, &r.LastValidBlockHeight, &r.ProviderStatus, &r.ProviderCode,
-		&slot, &r.ClaimedAt, &r.ProviderObservedAt)
+		&slot, &r.ClaimedAt, &r.ProviderObservedAt, &expectation, &settlement)
 	var pgErr *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -137,6 +189,12 @@ func scanReceipt(row pgx.Row) (record, error) {
 	r.ClaimedAt = r.ClaimedAt.UTC()
 	if r.ProviderObservedAt != nil {
 		r.ProviderObservedAt = new(r.ProviderObservedAt.UTC())
+	}
+	if expectation != nil && (json.Unmarshal(expectation, &r.expectation) != nil || r.expectation == nil || !r.expectation.Valid()) {
+		return record{}, ErrUnavailable
+	}
+	if settlement != nil && (json.Unmarshal(settlement, &r.settlement) != nil || r.settlement == nil || !r.acceptsSettlement(*r.settlement)) {
+		return record{}, ErrUnavailable
 	}
 	return r, nil
 }

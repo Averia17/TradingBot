@@ -25,8 +25,9 @@ func (s testChainStatus) TransactionStatus(ctx context.Context, signature string
 }
 
 type testExecution struct {
-	submit  func(context.Context, jupiter_execution.Request) (jupiter_execution.Receipt, error)
-	receipt func(context.Context, string) (jupiter_execution.Receipt, error)
+	submit     func(context.Context, jupiter_execution.Request) (jupiter_execution.Receipt, error)
+	receipt    func(context.Context, string) (jupiter_execution.Receipt, error)
+	settlement func(context.Context, string) (solana_balance.Settlement, error)
 }
 
 func (e testExecution) Submit(ctx context.Context, input jupiter_execution.Request) (jupiter_execution.Receipt, error) {
@@ -35,6 +36,10 @@ func (e testExecution) Submit(ctx context.Context, input jupiter_execution.Reque
 
 func (e testExecution) Receipt(ctx context.Context, intentID string) (jupiter_execution.Receipt, error) {
 	return e.receipt(ctx, intentID)
+}
+
+func (e testExecution) Settlement(ctx context.Context, intentID string) (solana_balance.Settlement, error) {
+	return e.settlement(ctx, intentID)
 }
 
 func transactionRequest(t *testing.T, handler http.Handler, method, path, body, contentType string, auth []string, code int, expected string) {
@@ -100,6 +105,7 @@ func TestDisabledAndUnauthorizedExecutionRoutes(t *testing.T) {
 		RegisterTransactions(handler, nil, config.executor, config.token)
 		transactionRequest(t, handler, http.MethodPost, "/v1/swaps/execute", executionBody, "application/json", nil, http.StatusServiceUnavailable, "swap_execution_disabled")
 		transactionRequest(t, handler, http.MethodGet, "/v1/swaps/attempts/"+testIntent, "", "", nil, http.StatusServiceUnavailable, "swap_execution_disabled")
+		transactionRequest(t, handler, http.MethodGet, "/v1/swaps/attempts/"+testIntent+"/settlement", "", "", nil, http.StatusServiceUnavailable, "swap_execution_disabled")
 		transactionRequest(t, handler, http.MethodGet, "/v1/swaps/status?signature=test", "", "", nil, http.StatusServiceUnavailable, "transaction_status_not_configured")
 	}
 	handler := http.NewServeMux()
@@ -109,6 +115,37 @@ func TestDisabledAndUnauthorizedExecutionRoutes(t *testing.T) {
 	} {
 		transactionRequest(t, handler, http.MethodPost, "/v1/swaps/execute", executionBody, "application/json", auth, http.StatusUnauthorized, "executor_authentication_required")
 		transactionRequest(t, handler, http.MethodGet, "/v1/swaps/attempts/"+testIntent, "", "", auth, http.StatusUnauthorized, "executor_authentication_required")
+		transactionRequest(t, handler, http.MethodGet, "/v1/swaps/attempts/"+testIntent+"/settlement", "", "", auth, http.StatusUnauthorized, "executor_authentication_required")
+	}
+}
+
+func TestSettlementRouteDistinguishesUnverifiedFromFinalized(t *testing.T) {
+	path := "/v1/swaps/attempts/" + testIntent + "/settlement"
+	auth := []string{"Bearer " + testCredential}
+	for _, test := range []struct {
+		err  error
+		code int
+		body string
+	}{
+		{nil, http.StatusOK, `"output_amount":"101"`},
+		{solana_balance.ErrSettlementPending, http.StatusConflict, "swap_settlement_pending"},
+		{solana_balance.ErrSettlementMismatch, http.StatusUnprocessableEntity, "swap_settlement_mismatch"},
+		{solana_balance.ErrSettlementFailed, http.StatusUnprocessableEntity, "swap_settlement_failed"},
+		{jupiter_execution.ErrUnverifiable, http.StatusUnprocessableEntity, "swap_settlement_unverifiable"},
+		{solana_balance.ErrUnavailable, http.StatusServiceUnavailable, "swap_execution_unavailable"},
+	} {
+		handler := http.NewServeMux()
+		RegisterTransactions(handler, nil, testExecution{settlement: func(_ context.Context, intent string) (solana_balance.Settlement, error) {
+			if intent != testIntent {
+				t.Fatalf("unexpected intent: %q", intent)
+			}
+			if test.err != nil {
+				return solana_balance.Settlement{}, errors.Join(test.err, errors.New(testCredential))
+			}
+			return solana_balance.Settlement{OutputAmount: "101"}, nil
+		}}, testCredential)
+		transactionRequest(t, handler, http.MethodGet, path, "", "", auth, test.code, test.body)
+		transactionRequest(t, handler, http.MethodGet, path+"?min_output=0", "", "", auth, http.StatusBadRequest, invalidExecutionCode)
 	}
 }
 

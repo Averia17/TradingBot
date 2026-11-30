@@ -22,11 +22,11 @@ func runOrders(ctx context.Context, dsn string, args []string, output io.Writer)
 	account := flags.String("account", "", "virtual account UUID")
 	policyPath := flags.String("policy", "", "path to owner paper risk policy JSON")
 	quoteRoot := flags.String("quote-root", "", "root of job-ID quote pins and synthetic quotes")
+	selectFromTape := flags.Bool("select-quote-from-tape", false, "select from each scheduled identity application's pinned tape")
 	archiveRoot := flags.String("archive-root", "", "read-only owner archive containing identity quote tape")
 	registrySHA := flags.String("identity-registry-sha256", os.Getenv("TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256"), "active owner identity registry digest")
 	tapeSHA := flags.String("identity-quote-tape-sha256", os.Getenv("TRADINGBOT_PAPER_QUOTE_TAPE_SHA256"), "active identity quote tape digest")
 	poll := flags.Duration("poll-interval", 0, "process at this interval (1s to 1h); default is one page")
-	fixtureURL := flags.String("jupiter-fixture-url", "", "numeric loopback origin for offline Jupiter fixture settlement")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -36,39 +36,30 @@ func runOrders(ctx context.Context, dsn string, args []string, output io.Writer)
 	if !validPollInterval(*poll) {
 		return errors.New("dispatch poll interval must be zero or between 1s and 1h")
 	}
-	var fixture *jupiterFixtureClient
-	if *fixtureURL != "" {
-		var err error
-		fixture, err = newJupiterFixtureClient(*fixtureURL)
-		if err != nil {
-			return err
-		}
-		defer fixture.http.CloseIdleConnections()
+	if *selectFromTape && (*quoteRoot != "" || *archiveRoot == "" || *registrySHA == "" || *tapeSHA == "") {
+		return errors.New("--select-quote-from-tape requires --archive-root and the active identity registry and tape SHA-256 pins, with no --quote-root")
 	}
 	research, paper, closeServices, err := openPaperServices(ctx, dsn)
 	if err != nil {
 		return err
 	}
 	defer closeServices()
-	var settlementStore paper_workflow.FollowStore = paper
-	if fixture != nil {
-		settlementStore = jupiterFixtureStore{accountService: paper, fixture: fixture}
-	}
 	encoder := json.NewEncoder(output)
 	quotes := localQuoteSource(*quoteRoot)
-	bound := boundDispatchOptions{*archiveRoot, *registrySHA, *tapeSHA}
+	bound := boundDispatchOptions{archiveRoot: *archiveRoot, registrySHA: *registrySHA, tapeSHA: *tapeSHA, selectFromTape: *selectFromTape}
 	after := ""
+	policyLoaded := false
 	for ctx.Err() == nil {
 		policy, err := readOwnerPolicy(*policyPath)
-		if err != nil {
-			return err
+		if err == nil {
+			policyLoaded = true
+			after, err = dispatchPage(ctx, research, paper, *account, after, policy, quotes, bound, encoder)
 		}
-		after, err = dispatchPage(ctx, research, settlementStore, *account, after, policy, quotes, bound, encoder)
-		if *poll == 0 {
+		if *poll == 0 || !policyLoaded {
 			return err
 		}
 		if err != nil && ctx.Err() == nil {
-			slog.Warn("paper orders page had refused jobs", "account_id", *account, "error", err)
+			slog.Warn("paper orders pass failed", "account_id", *account, "error", err)
 		}
 		if !waitForPoll(ctx, *poll) {
 			return nil
@@ -107,9 +98,23 @@ func dispatchPage(ctx context.Context, research researchService, paper paper_wor
 }
 
 type boundDispatchOptions struct {
-	archiveRoot string
-	registrySHA string
-	tapeSHA     string
+	archiveRoot    string
+	registrySHA    string
+	tapeSHA        string
+	selectFromTape bool
+}
+
+func (opts boundDispatchOptions) openTape(req paper_workflow.Request) (*paper_quotes.Tape, error) {
+	identity := req.Identity
+	if identity == nil || opts.archiveRoot == "" || opts.registrySHA != identity.Registry.SHA256 || opts.tapeSHA != identity.QuoteTape.SHA256 {
+		return nil, errors.New("paper request differs from the active owner registry or tape")
+	}
+	root, err := os.OpenRoot(opts.archiveRoot)
+	if err != nil {
+		return nil, errors.New("owner paper archive is unavailable")
+	}
+	defer root.Close()
+	return paper_quotes.OpenIdentityTape(root, identity.QuoteTape.Ref, opts.tapeSHA, req.SnapshotContext.AccountID, opts.registrySHA)
 }
 
 func (opts boundDispatchOptions) verifier(req paper_workflow.Request) paper_workflow.BoundQuoteVerifier {
@@ -117,16 +122,7 @@ func (opts boundDispatchOptions) verifier(req paper_workflow.Request) paper_work
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		identity := req.Identity
-		if opts.archiveRoot == "" || opts.registrySHA != identity.Registry.SHA256 || opts.tapeSHA != identity.QuoteTape.SHA256 {
-			return errors.New("paper request differs from the active owner registry or tape")
-		}
-		root, err := os.OpenRoot(opts.archiveRoot)
-		if err != nil {
-			return errors.New("owner paper archive is unavailable")
-		}
-		defer root.Close()
-		tape, err := paper_quotes.OpenIdentityTape(root, identity.QuoteTape.Ref, opts.tapeSHA, req.SnapshotContext.AccountID, opts.registrySHA)
+		tape, err := opts.openTape(req)
 		if err != nil {
 			return err
 		}
@@ -137,5 +133,8 @@ func (opts boundDispatchOptions) verifier(req paper_workflow.Request) paper_work
 
 func dispatchTask(ctx context.Context, research researchService, paper paper_workflow.FollowStore, task jobs.PaperDispatchTask,
 	policy paper_risk.Policy, quotes paper_workflow.QuoteSource, bound boundDispatchOptions) (paper_workflow.FollowResult, error) {
+	if bound.selectFromTape {
+		return paper_workflow.DispatchFromTape(ctx, research, paper, task, policy, bound.openTape)
+	}
 	return paper_workflow.Dispatch(ctx, research, paper, task, policy, quotes, bound.verifier)
 }

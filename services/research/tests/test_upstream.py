@@ -166,24 +166,111 @@ def test_wrong_remote_and_unlocked_head_refused(project):
 def test_success_promotes_annotated_tag_only_after_gates(project):
     root, remote = project
     observed = []
+    commit = git(remote, "rev-parse", "v0.7.0^{commit}")
 
     def run(args, cwd):
         observed.append(args)
-        manifest = json.loads((root / "upstream.lock.json").read_text())
-        assert manifest["repositories"][0]["ref"] == "v0.6.0"
         if args[1] == "lock":
             (root / "uv.lock").write_bytes(b"candidate lock")
+        if "pytest" in args:
+            # Offline worker tests verify the lock against the checkout.
+            assert verify(cwd)[0]["source_commit"] == commit
+            assert not (root / "runtime/upstream-updates").exists()
 
     result = update(root, "trading-agents", "v0.7.0", run=run)
     manifest = json.loads((root / "upstream.lock.json").read_text())
-    commit = git(remote, "rev-parse", "v0.7.0^{commit}")
     assert result["status"] == "promoted"
     assert manifest["repositories"][0]["source_commit"] == commit
     assert manifest["repositories"][0]["ref"] == "v0.7.0"
     assert "tradingagents==0.7.0" in (root / "pyproject.toml").read_text()
     assert git(root / "vendor/trading-agents", "rev-parse", "HEAD") == commit
+    assert [
+        "uv", "sync", "--frozen", "--extra", "evaluation", "--reinstall-package", "tradingagents"
+    ] in observed
     assert any("pytest" in args for args in observed)
     verify(root)
+
+
+@pytest.fixture
+def mixed_releases(project, monkeypatch):
+    root, remote = project
+    (remote / "pyproject.toml").unlink()
+    (remote / "package.json").write_text(
+        '{"name":"@tauric/tradingagents","version":"1.0.1"}', encoding="utf-8"
+    )
+    git(remote, "add", "-A")
+    git(remote, "commit", "-qm", "standalone CLI release")
+    git(remote, "tag", "v1.0.1")
+    releases = [
+        {"tag_name": "v1.0.1"},
+        {"tag_name": "v0.8.0", "draft": True},
+        {"tag_name": "v0.8.0-rc.1", "prerelease": True},
+        {"tag_name": "v0.7.0"},
+        {"tag_name": "v0.6.0"},
+    ]
+    monkeypatch.setattr(upstream, "_fetch_json", lambda _: releases)
+    return root, remote, releases
+
+
+def test_python_discovery_skips_standalone_cli_release(mixed_releases, capsys):
+    root, remote, _ = mixed_releases
+    commit = git(remote, "rev-parse", "v0.7.0^{commit}")
+    assert upstream.main(["check", "--expected-commit", commit], root=root) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["latest"] == "v0.7.0"
+    assert result["candidate_commit"] == commit
+    assert result["update_available"] is True
+    assert verify(root)[0]["ref"] == "v0.6.0"
+
+    assert update(root, "trading-agents", run=lambda *_: None)["ref"] == "v0.7.0"
+
+
+def test_python_discovery_does_not_downgrade_the_current_pin(mixed_releases, capsys):
+    root, _, releases = mixed_releases
+    update(root, "trading-agents", "v0.7.0", run=lambda *_: None)
+    releases[:] = [item for item in releases if item["tag_name"] != "v0.7.0"]
+
+    assert upstream.main(["check"], root=root) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["latest"] == "v0.7.0"
+    assert result["update_available"] is False
+
+
+def test_python_discovery_prefers_higher_version_over_a_newer_maintenance_release(
+    mixed_releases, capsys
+):
+    root, remote, releases = mixed_releases
+    (remote / "pyproject.toml").write_text(
+        '[project]\nname="tradingagents"\nversion="0.8.1"\n', encoding="utf-8"
+    )
+    git(remote, "add", "pyproject.toml")
+    git(remote, "commit", "-qm", "higher Python release")
+    git(remote, "tag", "v0.8.1")
+    releases.append({"tag_name": "v0.8.1"})
+
+    assert upstream.main(["check"], root=root) == 0
+    assert json.loads(capsys.readouterr().out)["latest"] == "v0.8.1"
+
+
+@pytest.mark.parametrize("entry", [None, {"tag_name": None}])
+def test_python_discovery_rejects_malformed_release_entry(mixed_releases, capsys, entry):
+    root, _, releases = mixed_releases
+    releases.insert(0, entry)
+
+    assert upstream.main(["check"], root=root) == 2
+    assert "invalid release entry" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["check", "update"])
+def test_explicit_non_python_tag_is_refused_before_mutation(mixed_releases, capsys, command):
+    root, _, _ = mixed_releases
+    files = [root / name for name in ("pyproject.toml", "uv.lock", "upstream.lock.json")]
+    original = [path.read_bytes() for path in files]
+
+    assert upstream.main([command, "--ref", "v1.0.1"], root=root) == 2
+    assert "no tradingagents Python package" in capsys.readouterr().err
+    assert [path.read_bytes() for path in files] == original
+    assert verify(root)[0]["ref"] == "v0.6.0"
 
 
 def test_official_source_cannot_be_replaced_in_manifest(project):
@@ -197,7 +284,9 @@ def test_official_source_cannot_be_replaced_in_manifest(project):
 
 def test_ignored_user_file_is_not_overwritten_by_new_tracked_file(project):
     root, remote = project
-    (remote / "pyproject.toml").write_text('[project]\nversion="0.8.0"\n', encoding="utf-8")
+    (remote / "pyproject.toml").write_text(
+        '[project]\nname="tradingagents"\nversion="0.8.0"\n', encoding="utf-8"
+    )
     (remote / ".gitignore").write_text("local.txt\n", encoding="utf-8")
     git(remote, "add", ".gitignore", "pyproject.toml")
     git(remote, "commit", "-qm", "ignore local files")
@@ -206,7 +295,9 @@ def test_ignored_user_file_is_not_overwritten_by_new_tracked_file(project):
     checkout = root / "vendor/trading-agents"
     (checkout / "local.txt").write_bytes(b"my private local data")
     (remote / "local.txt").write_bytes(b"new upstream file")
-    (remote / "pyproject.toml").write_text('[project]\nversion="0.9.0"\n', encoding="utf-8")
+    (remote / "pyproject.toml").write_text(
+        '[project]\nname="tradingagents"\nversion="0.9.0"\n', encoding="utf-8"
+    )
     git(remote, "add", "-f", "local.txt")
     git(remote, "add", "pyproject.toml")
     git(remote, "commit", "-qm", "track local files")
@@ -266,7 +357,10 @@ def test_failure_restores_head_files_and_dependencies(project, failure):
         update(root, "trading-agents", "v0.7.0", run=run)
     assert {p: p.read_bytes() for p in paths} == before
     assert git(checkout, "rev-parse", "HEAD") == head
-    assert calls[-1] == ["uv", "sync", "--frozen", "--extra", "evaluation"]
+    assert calls[-2] == [
+        "uv", "sync", "--frozen", "--extra", "evaluation", "--reinstall-package", "tradingagents"
+    ]
+    assert calls[-1] == ["uv", "pip", "check"]
 
 
 def test_rollback_install_failure_is_reported(project):

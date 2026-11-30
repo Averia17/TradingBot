@@ -460,13 +460,18 @@ def scheduler_project(project, archive_root, service, **settings):
         | settings
     )
     # The review drill uses a one-shot paper entry to create its opening.
-    profiles = (service,) if service == "paper-entry" else (service, "paper-entry")
-    profile_args = [arg for profile in profiles for arg in ("--profile", profile)]
+    schedulers = {"research-paper-entry": "paper-entry"}
+    if service == "research-paper-review":
+        schedulers[service] = "paper-review-cycles"
+    profile_args = [arg for profile in schedulers.values() for arg in ("--profile", profile)]
     images_only = archive_root.parent / "images-only.compose.yaml"
     # The scheduler build also uses the Trading API image.
     images_only.write_text(
         "services:\n"
-        + "".join(f"  {name}:\n    build: !reset null\n" for name in ("trading-api", "accounts", *profiles)),
+        + "".join(
+            f"  {name}:\n    build: !reset null\n"
+            for name in ("trading-api", "trading-api-accounts", *schedulers)
+        ),
         encoding="utf-8",
     )
 
@@ -567,7 +572,7 @@ def wait_until(compose, target):
     checked(compose_clock(compose) > target, "PostgreSQL has not passed the expected cutoff")
 
 
-def journal_transfer(project, archive, service, *, restore=False):
+def journal_transfer(project, archive, volume_name, *, restore=False):
     volume = docker(
         "volume",
         "ls",
@@ -575,7 +580,7 @@ def journal_transfer(project, archive, service, *, restore=False):
         "--filter",
         f"label=com.docker.compose.project={project}",
         "--filter",
-        f"label=com.docker.compose.volume={service}",
+        f"label=com.docker.compose.volume={volume_name}",
         capture=True,
         timeout=10,
     ).splitlines()
@@ -612,7 +617,7 @@ def scheduler_dump_files(dump):
 
 
 def dump_scheduler_database(compose, dump):
-    compose("stop", "trading-api", "accounts")
+    compose("stop", "trading-api", "trading-api-accounts")
     for (container, user, name), target in scheduler_dump_files(dump):
         compose("exec", "-T", container, "pg_dump", "-U", user, "-d", name, "-Fc", "--file", DUMP_PATH)
         compose("cp", f"{container}:{DUMP_PATH}", str(target))
@@ -626,7 +631,7 @@ def restore_scheduler_database(compose, dump, service):
             "exec", "-T", container, "pg_restore", "-U", user, "-d", name,
             "--single-transaction", "--exit-on-error", "--no-owner", "--no-privileges", DUMP_PATH,
         )
-    compose(*COMPOSE_START, "trading-api", "accounts")
+    compose(*COMPOSE_START, "trading-api", "trading-api-accounts")
     # Initialize the empty journal volume under the configured scheduler user.
     compose(*COMPOSE_RUN, "--entrypoint", "/bin/true", service)
 
@@ -688,10 +693,10 @@ def entry_journal_drill(directory):
     journal = directory / "entry-journal.tar"
     account_id = str(uuid4())
     account_path = "/v1/paper/accounts"
-    service, volume = "paper-entry", "paper-entry-journal"
+    service, volume = "research-paper-entry", "paper-entry-journal"
 
     with scheduler_project(source, root, service) as (compose, origin):
-        compose(*COMPOSE_START, "postgres", "accounts", "trading-api")
+        compose(*COMPOSE_START, "postgres", "trading-api-accounts", "trading-api")
         account = request(
             origin,
             account_path,
@@ -729,7 +734,7 @@ def entry_journal_drill(directory):
                     *COMPOSE_RUN,
                     "--entrypoint",
                     "python",
-                    "paper-entry",
+                    service,
                     "/archive/restore-fault.py",
                     plan["ref"],
                     plan_sha,
@@ -777,7 +782,7 @@ def entry_journal_drill(directory):
             result = json.loads(
                 compose(
                     *COMPOSE_RUN,
-                    "paper-entry",
+                    service,
                     *arguments,
                     "--paper-cli",
                     "/usr/local/bin/paper",
@@ -929,7 +934,7 @@ def review_journal_drill(directory):
     journal = directory / "review-journal.tar"
     account_id = str(uuid4())
     account_path = f"/v1/paper/accounts/{account_id}"
-    service, volume = "paper-review-cycles", "paper-review-journal"
+    service, volume = "research-paper-review", "paper-review-journal"
     registry = review_registry_sha256()
     settings = {"TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256": registry}
 
@@ -946,7 +951,7 @@ def review_journal_drill(directory):
         )
 
     with scheduler_project(source, root, service, **settings) as (compose, origin):
-        compose(*COMPOSE_START, "postgres", "accounts", "trading-api")
+        compose(*COMPOSE_START, "postgres", "trading-api-accounts", "trading-api")
         plan, seed_registry = seed_review_restore(
             compose,
             origin,

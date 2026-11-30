@@ -30,11 +30,11 @@ lease база отклоняет новый вызов. Второе задан
 ## Восстановление журнала планировщика
 
 ```powershell
-docker compose -f deploy/research/compose.yaml --profile paper-entry build trading-api paper-entry
+docker compose -f deploy/research/compose.yaml --profile paper-entry build trading-api research-paper-entry
 python deploy/research/restore_smoke.py --entry-journal
 ```
 
-Проверка использует готовые образы Trading API и `paper-entry`. Если образы
+Проверка использует готовые образы сервисов `trading-api` и `research-paper-entry`. Если образы
 собраны с другими тегами, укажите `TRADINGBOT_CONTROL_IMAGE` и
 `TRADINGBOT_PAPER_ENTRY_IMAGE`. Первый запуск принимает одно задание и
 сохраняет запрос второго в журнале перед имитацией сбоя. Скрипт останавливает
@@ -53,7 +53,7 @@ python deploy/research/restore_smoke.py --review-journal
 в PostgreSQL и подтверждением в SQLite. Затем он восстанавливает базы и журнал
 в отдельном Compose-проекте и повторяет исходное окно пересмотра.
 
-У `paper-review-cycles` отдельный SQLite-журнал `reviews.sqlite3`. Статус
+У `research-paper-review` отдельный SQLite-журнал `reviews.sqlite3`. Статус
 `pending_go` означает, что запрос уже записан, а подтверждение PostgreSQL
 ещё требуется сверить. После рестарта используйте тот же том, план и архивы.
 `already_scheduled` возвращает ID ранее принятого задания для следующего
@@ -64,8 +64,8 @@ python deploy/research/restore_smoke.py --review-journal
 
 ## Перенос постоянного локального paper-счёта
 
-1. Остановите планировщики `paper-entry`, `paper-review` и `paper-review-cycles`,
-   воркеры и диспетчеры бумажного счёта. Проверьте `/readyz` и зафиксируйте
+1. Остановите планировщики `research-paper-entry`, `trading-api-paper-review`
+   и `research-paper-review`, воркеры и диспетчеры бумажного счёта. Проверьте `/readyz` и зафиксируйте
    версию счёта и незавершённые заявки по API учёта. Затем остановите Trading API и Accounts.
 2. Снимите custom-format архив каждой из баз Trading API и Accounts через `pg_dump -Fc` и
    скопируйте его за пределы исходного контейнера и тома. Сохраните SHA-256
@@ -92,6 +92,42 @@ python deploy/research/restore_smoke.py --review-journal
 Локальная проверка покрывает логический архив на одной версии PostgreSQL и
 синтетические входы. Периодичность копирования, хранение архивов, целевые RPO/RTO
 и восстановление внешнего архива данных измеряются отдельно.
+
+## Переход на штатный paper-профиль
+
+1. Остановите постановку старых заданий по тикерам. Оставьте прежний архив,
+   `policy.json`, каталог котировок и тома. При необходимости поднимите старые
+   воркер, диспетчер и `paper-quote-pin` через профиль `paper-legacy`.
+2. Используйте `paper-check --pipeline` для проверки принятых заданий и резерва.
+   Завершите старые задания по исходным входам. Для `UNKNOWN` дождитесь наблюдения
+   и выполните [сверку](#сверка-зависшей-виртуальной-заявки).
+3. Остановите прежние воркер, диспетчер и `paper-quote-pin`. Подготовьте
+   [план по устойчивым ID](../../README.md#локальный-офлайн-контур-в-docker-compose)
+   на следующие окна. Запустите `--profile paper` в том же Compose-проекте.
+   Профиль читает закреплённую ленту из архива и использует текущие тома Accounts
+   и Trading API.
+
+## Переход на прямую доставку paper-исполнений
+
+Профиль `paper-notifications-direct` использует тот же Accounts outbox, Kafka-топик
+и consumer group. Для нового стека сразу запускайте этот профиль. Если работал
+`paper-notifications` с pgqueue, переключайтесь после доставки его очереди.
+
+1. Приостановите запись paper-исполнений. Оставьте relay и Kafka работать.
+   Дождитесь публикации накопившегося. Разберите ошибочные задачи и повторите их
+   через существующую команду `trade-events -requeue-task`.
+2. Остановите `trade-events-paper-fill-relay`. В его PostgreSQL запрос должен
+   вернуть пустой результат.
+
+   ```sql
+   SELECT id, status FROM pgqueue_tasks
+   WHERE queue = 'paper-trade-filled-v1' AND status <> 3 ORDER BY id;
+   ```
+
+3. Сохраните старую БД для отката. Запустите `paper-notifications-direct` в том же
+   проекте с прежними Accounts и Kafka. Запись исполнений можно возобновить после
+   запуска нового relay. При откате сначала остановите прямой relay, затем
+   поднимите старый с прежней БД. Одновременно работает только один из них.
 
 ## Проверка состояния после запуска Trading API
 
@@ -211,8 +247,9 @@ UUID виртуального счёта. Загрузите токен бота
 `TRADINGBOT_TELEGRAM_OWNER_USER_ID` с числовым ID пользователя Telegram.
 При другом имени research Compose-проекта задайте внешнюю сеть
 `TRADINGBOT_ACCOUNTS_EVENTS_NETWORK` и том `TRADINGBOT_ACCOUNTS_OUTBOX_TOKEN_VOLUME`.
-Relay обращается к Accounts по HTTP, настройки подключения его PostgreSQL
-относятся к собственной очереди Trade Events.
+`paper-account-relay` обращается к Accounts по адресу `http://trading-api-accounts:8081`.
+При пользовательском адресе задайте `TRADINGBOT_ANALYTICS_ACCOUNTS_URL`.
+PostgreSQL relay хранит очередь Trade Events.
 
 ```powershell
 $env:TRADINGBOT_ANALYTICS_ACCOUNT_ID = $paperAccountId

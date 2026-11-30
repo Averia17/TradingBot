@@ -1,4 +1,4 @@
-name: Latest TradingAgents compatibility
+name: Legacy TradingAgents Python compatibility
 
 on:
   schedule:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   discover-release:
-    name: Discover one stable release and commit
+    name: Discover the stable Python release and commit
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -63,11 +63,11 @@ jobs:
               raise ValueError("Discovery returned an invalid commit")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"ref={tag}\ncommit={commit}\n")
-          print(f"Testing {tag} at {commit} on both platforms")
+          print(f"Testing Python release {tag} at {commit} on both platforms")
           PY
 
   latest-release:
-    name: Latest stable (${{ matrix.os }})
+    name: Latest stable Python release (${{ matrix.os }})
     needs: discover-release
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -97,12 +97,21 @@ jobs:
       - name: Install the last verified dependencies
         run: uv sync --frozen --extra evaluation
 
-      - name: Test the latest stable candidate before promoting its local lock
+      - name: Set up the worker's Node.js runtime
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Build the pinned worker for the project tests
+        run: uv run --no-project python -m tradingbot.tradingagents_worker_runtime install
+
+      - name: Test the stable Python candidate before promoting its local lock
         shell: bash
         env:
           UPSTREAM_REF: ${{ needs.discover-release.outputs.ref }}
           UPSTREAM_COMMIT: ${{ needs.discover-release.outputs.commit }}
-        run: uv run --frozen --extra evaluation python scripts/upstream.py update --repo trading-agents --ref "$UPSTREAM_REF" --expected-commit "$UPSTREAM_COMMIT"
+        run: uv run --no-project python scripts/upstream.py update --repo trading-agents --ref "$UPSTREAM_REF" --expected-commit "$UPSTREAM_COMMIT"
 
       - name: Run the candidate's isolated upstream test suite
         if: runner.os == 'Linux'

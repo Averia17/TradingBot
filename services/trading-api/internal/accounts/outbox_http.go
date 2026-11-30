@@ -32,7 +32,7 @@ type outboxHead struct {
 }
 
 // NewOutboxHandler exposes committed events for a relay that has no access to PostgreSQL.
-// Each acknowledgement is sent after the relay commits the corresponding deduplicated task.
+// The relay acknowledges after durable transfer to its queue or directly to the broker.
 func NewOutboxHandler(store *Store, token string) http.Handler {
 	if token == "" {
 		return http.NotFoundHandler()

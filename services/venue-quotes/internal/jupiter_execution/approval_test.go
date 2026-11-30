@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 const owner = "BQ72nSv9f3PRyRKCBnHLVrerrv37CYTHm5h3s9VSGQDV"
@@ -61,6 +63,47 @@ func TestApprovalPublicKeyRejectsSmallOrderPoint(t *testing.T) {
 	}
 	if _, err := DecodeApprovalPublicKey(base64.StdEncoding.EncodeToString(pub)); err != nil {
 		t.Fatalf("rejected generated public key: %v", err)
+	}
+}
+
+func TestApprovalV2BindsSettlementTermsAndDomain(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval := Approval{
+		SchemaVersion: "2", Network: "solana-mainnet", Owner: owner, IntentID: intentID,
+		ReservationID: reservationID, PolicySHA256: strings.Repeat("1", 64),
+		SignedTransactionSHA256: strings.Repeat("2", 64), ProviderRequestID: "request-1",
+		LastValidBlockHeight: "312345678", ExpiresAt: time.Now().UTC().Add(time.Minute),
+	}
+	if _, _, err := validateApproval(signedApproval(t, key, approval), pub, owner, approval.PolicySHA256); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("approval v2 without settlement terms: %v", err)
+	}
+	expectation := testSettlementExpectation(approval.SignedTransactionSHA256)
+	approval.Settlement = &expectation
+	request := signedApproval(t, key, approval)
+	got, _, err := validateApproval(request, pub, owner, approval.PolicySHA256)
+	if err != nil || got.Settlement == nil || *got.Settlement != expectation {
+		t.Fatalf("approval lost settlement terms: %+v, %v", got.Settlement, err)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(request.Approval)
+	request.ApprovalSignature = base64.StdEncoding.EncodeToString(ed25519.Sign(key, append([]byte(approvalDomain), raw...)))
+	if _, _, err := validateApproval(request, pub, owner, approval.PolicySHA256); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("v1 signing domain authorized v2: %v", err)
+	}
+	expectation.SignedTransactionSHA256 = strings.Repeat("3", 64)
+	if _, _, err := validateApproval(signedApproval(t, key, approval), pub, owner, approval.PolicySHA256); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("settlement allowed a different transaction hash: %v", err)
+	}
+}
+
+func testSettlementExpectation(transactionHash string) solana_balance.SettlementExpectation {
+	return solana_balance.SettlementExpectation{
+		SignedTransactionSHA256: transactionHash,
+		InputAccount:            "E2C3qDAUY4GacZ4t9MJaCoRqu1J4cKkJd8Qz8zWC4jun", InputMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", InputDecimals: 6,
+		OutputAccount: "Gm4mnC2NNVKd1XNXSeEbj1eSVTSLziAWHG7hmD4vVaxu", OutputMint: owner,
+		InputAmount: "200000000", MinimumOutputAmount: "100", MaximumFeeLamports: "5000",
 	}
 }
 

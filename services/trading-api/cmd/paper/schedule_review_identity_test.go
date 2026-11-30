@@ -286,7 +286,7 @@ func checkStableReduction(t *testing.T, f stableEntryFixture, openingOrderID str
 	}
 	rawQuote := encode(t, quote)
 	quotes := func(context.Context, string) ([]byte, error) { return rawQuote, nil }
-	options := boundDispatchOptions{f.dir, identity.Registry.SHA256, identity.QuoteTape.SHA256}
+	options := boundDispatchOptions{archiveRoot: f.dir, registrySHA: identity.Registry.SHA256, tapeSHA: identity.QuoteTape.SHA256}
 	followed, err := dispatchTask(f.ctx, f.research, f.paper, task, dispatch.SnapshotContext.Policy, quotes, options)
 	if err != nil || followed.Status != "applied" || followed.Application == nil || followed.Application.Execution == nil {
 		t.Fatalf("stable review did not book its reduction: %+v %v", followed, err)

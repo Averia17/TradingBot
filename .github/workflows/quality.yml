@@ -37,14 +37,25 @@ jobs:
           python-version: "3.12"
           enable-cache: false
 
+      - name: Set up the worker's Node.js runtime
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
       - name: Reproduce clean upstream checkouts
         run: uv run --no-project python scripts/upstream.py bootstrap
+
+      - name: Build the pinned TradingAgents worker engine
+        run: uv run --no-project python -m tradingbot.tradingagents_worker_runtime install
 
       - name: Install locked dependencies
         run: uv sync --frozen --extra evaluation
 
       - name: Check dependency metadata
-        run: uv pip check
+        run: |
+          uv lock --check
+          uv pip check
 
       - name: Lint our code
         run: uv run --frozen --extra evaluation ruff check tradingbot tests scripts
@@ -157,6 +168,12 @@ jobs:
           python-version: "3.12"
           enable-cache: false
 
+      - name: Set up Node.js for the paper provider rehearsal
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
       - name: Rehearse scheduled provider paper trades and notifications
         working-directory: services/research
         env:
@@ -166,6 +183,7 @@ jobs:
         run: |
           docker exec "$POSTGRES_CONTAINER" psql -U postgres -d tradingbot -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA provider_paper_ci'
           uv run --no-project python scripts/upstream.py bootstrap
+          uv run --no-project python -m tradingbot.tradingagents_worker_runtime install
           uv sync --frozen
           uv run --offline --frozen pytest -q tests/test_provider_postgres.py
 

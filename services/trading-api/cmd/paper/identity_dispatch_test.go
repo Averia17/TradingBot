@@ -118,7 +118,7 @@ func checkIdentityDispatch(t *testing.T, publisher, outcome string) {
 	if delay := availableAt.Sub(fixture.clock()); delay >= 0 {
 		time.Sleep(delay + 20*time.Millisecond)
 	}
-	options := boundDispatchOptions{fixture.dir, identity.Registry.SHA256, identity.QuoteTape.SHA256}
+	options := boundDispatchOptions{archiveRoot: fixture.dir, registrySHA: identity.Registry.SHA256, tapeSHA: identity.QuoteTape.SHA256}
 	pin := func(raw []byte) {
 		saveDocument(t, fixture.dir, "identity-pinned-quote", raw)
 		saveDocument(t, fixture.dir, entry.JobID, encode(t, map[string]any{
@@ -179,7 +179,8 @@ func checkIdentityDispatch(t *testing.T, publisher, outcome string) {
 	}
 	rotated := policy
 	rotated.Version = "rotated-fixture"
-	replay, err := dispatchTask(fixture.ctx, fixture.research, fixture.paper, task, rotated, nil, boundDispatchOptions{})
+	replay, err := dispatchTask(fixture.ctx, fixture.research, fixture.paper, task, rotated, nil,
+		boundDispatchOptions{selectFromTape: outcome == "timeout"})
 	if err != nil || replay.Version != paper_workflow.IdentityVersion || replay.Status != "applied" ||
 		replay.Application == nil || replay.Application.Execution == nil {
 		t.Fatalf("identity recovery failed: %+v %v", replay, err)

@@ -39,17 +39,17 @@ func TestCollectedFixtureQuoteFlowsThroughStablePaperDispatch(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		extension = ".exe"
 	}
-	build := exec.CommandContext(t.Context(), "go", "build", "-mod=readonly", "-o", bin,
-		"../paper-quote-collect", "../paper-quote-pin")
+	build := exec.CommandContext(t.Context(), "go", "build", "-mod=readonly", "-o", filepath.Join(bin, "paper-quote-collect"+extension),
+		"../paper-quote-collect")
 	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build the collection and quote pin commands: %v\n%s", err, output)
+		t.Fatalf("build the collection command: %v\n%s", err, output)
 	}
 	f := newStableEntryFixture(t, nil)
 	registry := f.config.Identity.Registry
 	// This is an explicitly dated synthetic replay. Its observations become
 	// usable only after actual research completion and the PostgreSQL clock.
-	buyAt := f.config.At.Add(10 * time.Second)
-	sellAt := f.config.At.Add(22 * time.Second)
+	buyAt := f.config.At.Add(15 * time.Second)
+	sellAt := f.config.At.Add(30 * time.Second)
 	cutoff := sellAt.Add(time.Second)
 	var mismatch atomic.Bool
 	var calls atomic.Int32
@@ -166,34 +166,37 @@ func TestCollectedFixtureQuoteFlowsThroughStablePaperDispatch(t *testing.T) {
 	if err != nil || !entry.Created || entry.Status != "queued" {
 		t.Fatalf("collected tape could not enroll its owner-bound entry: %+v %v", entry, err)
 	}
-	quoteRoot := t.TempDir()
-	pin := func(jobID, wantStatus string) {
-		cmd := exec.CommandContext(f.ctx, filepath.Join(bin, "paper-quote-pin"+extension),
-			"--account", f.accountID, "--tape", tapePath, "--sha256", collected.SHA256, "--quote-root", quoteRoot)
-		cmd.Env = append(os.Environ(), "TRADINGBOT_OFFLINE_TEST_DATABASE_URL="+f.dsn)
-		output, err := cmd.CombinedOutput()
-		var receipt struct {
-			JobID  string `json:"job_id"`
-			Status string `json:"status"`
-		}
-		if err != nil || json.Unmarshal(output, &receipt) != nil || receipt.JobID != jobID || receipt.Status != wantStatus {
-			t.Fatalf("quote publisher did not return %s: %v\n%s", wantStatus, err, output)
-		}
-	}
 	policyPath := saveDocument(t, f.dir, "collected-quote-policy", encode(t, config.Context.Policy))
-	dispatch := func() []byte {
+	runOrders := func(registrySHA, tapeSHA string) ([]byte, error) {
 		var stdout bytes.Buffer
-		err := run(f.ctx, f.dsn, []string{"dispatch", "--account", f.accountID, "--policy", policyPath,
-			"--quote-root", quoteRoot, "--archive-root", f.dir, "--identity-registry-sha256", registry.SHA256,
-			"--identity-quote-tape-sha256", collected.SHA256}, &stdout, f.clock)
+		err := run(f.ctx, f.dsn, []string{"orders", "--account", f.accountID, "--policy", policyPath,
+			"--select-quote-from-tape", "--archive-root", f.dir, "--identity-registry-sha256", registrySHA,
+			"--identity-quote-tape-sha256", tapeSHA}, &stdout, f.clock)
+		return stdout.Bytes(), err
+	}
+	dispatch := func() []byte {
+		output, err := runOrders(registry.SHA256, collected.SHA256)
 		if err != nil {
 			t.Fatalf("dispatch the collected quote: %v", err)
 		}
-		return stdout.Bytes()
+		return output
 	}
 	buy := collectedFixtureLeg{side: "BUY", gross: "100", fixedFee: "0.10", fee: "0.3", bps: 20, observed: buyAt}
 	completeCollectedQuoteResearch(t, f, entry.JobID, buy)
-	purchase := applyCollectedQuote(t, f, entry.JobID, quoteRoot, buy, pin, dispatch)
+	badSHA := strings.Repeat("f", 64)
+	for _, pins := range [][2]string{{badSHA, collected.SHA256}, {registry.SHA256, badSHA}} {
+		if output, err := runOrders(pins[0], pins[1]); err == nil || !strings.Contains(err.Error(), "active owner registry or tape") || len(output) != 0 {
+			t.Fatalf("dispatch accepted mismatched owner pins: %s %v", output, err)
+		}
+	}
+	var awaiting paper_workflow.FollowResult
+	if output := dispatch(); json.Unmarshal(output, &awaiting) != nil || awaiting.Status != "awaiting_quote" {
+		t.Fatalf("dispatch did not wait for the archived quote: %s", output)
+	}
+	if _, err := f.paper.GetApplication(f.ctx, entry.JobID); !errors.Is(err, accounts.ErrNotFound) {
+		t.Fatalf("dispatch recorded an application before the archived quote was available: %v", err)
+	}
+	purchase := applyCollectedQuote(t, f, entry.JobID, rawTape, buy, dispatch)
 	account, err := f.paper.GetAccount(f.ctx, f.accountID)
 	if err != nil || account.Version != 3 || account.CashUSD != "899.7" || account.ReservedCashUSD != "0" ||
 		len(account.Positions) != 1 || account.Positions[0].QuantityRaw != "500" {
@@ -204,7 +207,7 @@ func TestCollectedFixtureQuoteFlowsThroughStablePaperDispatch(t *testing.T) {
 	reviewID := review(true)
 	sell := collectedFixtureLeg{side: "SELL", gross: "110", fixedFee: "0.20", fee: "0.53", bps: 30, observed: sellAt}
 	completeCollectedQuoteResearch(t, f, reviewID, sell)
-	sale := applyCollectedQuote(t, f, reviewID, quoteRoot, sell, pin, dispatch)
+	sale := applyCollectedQuote(t, f, reviewID, rawTape, sell, dispatch)
 	final, err := f.paper.GetAccount(f.ctx, f.accountID)
 	if err != nil || final.Version != 5 || final.CashUSD != "1009.17" || final.ReservedCashUSD != "0" || len(final.Positions) != 0 {
 		t.Fatalf("BUY → SELL did not close and reconcile the account: %+v %v", final, err)
@@ -236,21 +239,28 @@ type collectedFixtureLeg struct {
 	observed                   time.Time
 }
 
-func applyCollectedQuote(t *testing.T, f stableEntryFixture, jobID, quoteRoot string, leg collectedFixtureLeg,
-	pin func(string, string), dispatch func() []byte) accounts.Order {
+func applyCollectedQuote(t *testing.T, f stableEntryFixture, jobID string, rawTape []byte, leg collectedFixtureLeg,
+	dispatch func() []byte) accounts.Order {
 	t.Helper()
 	result, err := f.research.GetResult(f.ctx, jobID)
 	if err != nil || !leg.observed.After(result.CompletedAt) {
-		t.Fatalf("%s replay quote must follow the durable research receipt: %v", leg.side, err)
+		t.Fatalf("%s replay quote at %s must follow durable completion at %s: %v", leg.side, leg.observed, result.CompletedAt, err)
 	}
 	if delay := leg.observed.Add(time.Millisecond).Sub(f.clock()); delay >= 0 {
 		time.Sleep(delay + 20*time.Millisecond)
 	}
-	pin(jobID, "pinned")
-	pin(jobID, "replayed")
-	rawQuote, err := localQuoteSource(quoteRoot)(f.ctx, jobID)
+	var applied paper_workflow.FollowResult
+	if output := dispatch(); json.Unmarshal(output, &applied) != nil || applied.Status != "applied" ||
+		applied.Application == nil || applied.Application.Execution == nil {
+		t.Fatalf("HTTP-collected %s did not produce a durable fill: %s", leg.side, output)
+	}
+	stored, err := f.paper.GetApplication(f.ctx, jobID)
 	if err != nil {
 		t.Fatal(err)
+	}
+	rawQuote := stored.Quote
+	if len(rawQuote) == 0 || !bytes.Contains(rawTape, rawQuote) {
+		t.Fatal("ledger did not save the exact archived quote bytes")
 	}
 	registry := f.config.Identity.Registry.SHA256
 	quote, err := paper_sim.ParseQuote(rawQuote)
@@ -259,11 +269,6 @@ func applyCollectedQuote(t *testing.T, f stableEntryFixture, jobID, quoteRoot st
 		quote.SecurityID != f.securityID || quote.Instrument != f.instrument || quote.IdentityRegistrySHA256 != registry ||
 		!quote.ObservedAt.Equal(leg.observed) || !quote.ExpiresAt.Equal(f.expiry) {
 		t.Fatalf("%s quote normalization lost exact amounts or identity: %+v %v", leg.side, quote, err)
-	}
-	var applied paper_workflow.FollowResult
-	if output := dispatch(); json.Unmarshal(output, &applied) != nil || applied.Status != "applied" ||
-		applied.Application == nil || applied.Application.Execution == nil {
-		t.Fatalf("HTTP-collected %s did not produce a durable fill: %s", leg.side, output)
 	}
 	execution := applied.Application.Execution
 	if execution.QuoteSHA256 != digestHex(rawQuote) || execution.SecurityID != f.securityID ||

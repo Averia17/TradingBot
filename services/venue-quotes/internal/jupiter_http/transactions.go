@@ -28,6 +28,7 @@ type ChainStatusProvider interface {
 type SubmissionService interface {
 	Submit(context.Context, jupiter_execution.Request) (jupiter_execution.Receipt, error)
 	Receipt(context.Context, string) (jupiter_execution.Receipt, error)
+	Settlement(context.Context, string) (solana_balance.Settlement, error)
 }
 
 // RegisterTransactions adds public chain observations and private execution routes.
@@ -38,6 +39,7 @@ func RegisterTransactions(mux *http.ServeMux, chain ChainStatusProvider, executo
 	enabled := executor != nil && token != ""
 	mux.Handle("POST /v1/swaps/execute", privateExecution(enabled, credential, limited(executionSlots, executeHandler(executor))))
 	mux.Handle("GET /v1/swaps/attempts/{intent_id}", privateExecution(enabled, credential, limited(executionSlots, receiptHandler(executor))))
+	mux.Handle("GET /v1/swaps/attempts/{intent_id}/settlement", privateExecution(enabled, credential, limited(executionSlots, settlementHandler(executor))))
 	mux.Handle("GET /v1/swaps/status", limited(statusSlots, transactionStatusHandler(chain)))
 }
 
@@ -115,6 +117,17 @@ func receiptHandler(executor SubmissionService) http.HandlerFunc {
 	}
 }
 
+func settlementHandler(executor SubmissionService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			writeError(w, http.StatusBadRequest, invalidExecutionCode)
+			return
+		}
+		settlement, err := executor.Settlement(r.Context(), r.PathValue("intent_id"))
+		writeExecutionResponse(w, http.StatusOK, settlement, err)
+	}
+}
+
 func transactionStatusHandler(chain ChainStatusProvider) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		params, err := url.ParseQuery(r.URL.RawQuery)
@@ -136,10 +149,10 @@ func transactionStatusHandler(chain ChainStatusProvider) http.HandlerFunc {
 	}
 }
 
-func writeExecutionResponse(w http.ResponseWriter, successStatus int, receipt jupiter_execution.Receipt, err error) {
+func writeExecutionResponse(w http.ResponseWriter, successStatus int, response any, err error) {
 	switch {
 	case err == nil:
-		writeJSON(w, successStatus, receipt)
+		writeJSON(w, successStatus, response)
 	case errors.Is(err, jupiter_execution.ErrInvalid):
 		writeError(w, http.StatusBadRequest, invalidExecutionCode)
 	case errors.Is(err, jupiter_execution.ErrUnauthorized):
@@ -150,7 +163,17 @@ func writeExecutionResponse(w http.ResponseWriter, successStatus int, receipt ju
 		writeError(w, http.StatusUnprocessableEntity, "swap_approval_expired")
 	case errors.Is(err, jupiter_execution.ErrNotFound):
 		writeError(w, http.StatusNotFound, "swap_attempt_not_found")
-	case errors.Is(err, jupiter_execution.ErrUnavailable):
+	case errors.Is(err, solana_balance.ErrSettlementPending):
+		writeError(w, http.StatusConflict, "swap_settlement_pending")
+	case errors.Is(err, solana_balance.ErrSettlementMismatch):
+		writeError(w, http.StatusUnprocessableEntity, "swap_settlement_mismatch")
+	case errors.Is(err, solana_balance.ErrSettlementFailed):
+		writeError(w, http.StatusUnprocessableEntity, "swap_settlement_failed")
+	case errors.Is(err, jupiter_execution.ErrUnverifiable):
+		writeError(w, http.StatusUnprocessableEntity, "swap_settlement_unverifiable")
+	case errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, "provider_timeout")
+	case errors.Is(err, jupiter_execution.ErrUnavailable), errors.Is(err, solana_balance.ErrUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "swap_execution_unavailable")
 	default:
 		writeError(w, http.StatusInternalServerError, "swap_execution_unavailable")

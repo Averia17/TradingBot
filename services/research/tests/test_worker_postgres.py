@@ -236,7 +236,7 @@ def test_worker_crash_preserves_observed_calls_and_keeps_orphan_budget_charged(t
         "job_id": job_id,
         "portfolio": book,
         "requested_symbols": ["TSLA"],
-        "max_llm_calls": 14,
+        "max_llm_calls": 7,
         "data_manifest": {"ref": "offline/graph", "sha256": "a" * 64},
         "policy_version": "offline-policy",
     }
@@ -316,8 +316,8 @@ run_worker(sys.argv[1], "pytest-crashed-worker")
         exported = usage_archive()
     assert exported["job_status"] == "completed"
     assert exported["permit_history_known"] is True and exported["attempts"] == 2
-    assert finished["attempt"] == 2 and finished["result"]["metadata"]["llm_calls"] == 12
-    assert len(exported["permits"]) == 14
+    assert finished["attempt"] == 2 and finished["result"]["metadata"]["llm_calls"] == 5
+    assert len(exported["permits"]) == job["max_llm_calls"]
     assert [item for item in exported["permits"] if item["attempt"] == 1] == early["permits"]
     callbacks = []
     for permit in exported["permits"]:
@@ -333,7 +333,7 @@ run_worker(sys.argv[1], "pytest-crashed-worker")
         assert permit["recorded_at"] is not None
         if permit["attempt"] == 2:
             callbacks.append(call)
-    assert len({call["run_id"] for call in callbacks}) == len(callbacks) == 12
+    assert len({call["run_id"] for call in callbacks}) == len(callbacks) == 5
     assert sum(call["role"] == "portfolio_allocator" for call in callbacks) == 1
 
 
@@ -486,7 +486,7 @@ def test_python_graph_result_is_persisted_by_go_control(tmp_path, archive_mode):
             manifest = paper_command(
                 paper_memory,
                 policy_path,
-                env,
+                env | {"TRADINGBOT_ACCOUNTS_DATABASE_URL": DATABASE_URL},
                 "--account",
                 account_id,
                 "--as-of",
@@ -614,14 +614,11 @@ def test_python_graph_result_is_persisted_by_go_control(tmp_path, archive_mode):
     assert metadata["provenance"]["attempt"] == receipt["attempt"] == 1
     assert metadata["provenance"]["data_manifest"] == job["data_manifest"]
     assert metadata["provenance"]["policy_version"] == job["policy_version"]
-    pin = next(
-        repo
-        for repo in json.loads(
-            (ROOT / "services/research/upstream.lock.json").read_text(encoding="utf-8")
-        )["repositories"]
-        if repo["distribution"] == "tradingagents"
+    pin = json.loads(
+        (ROOT / "services/research/tradingbot/tradingagents_worker_lock.json").read_bytes()
     )
     assert metadata["provenance"]["upstream_sha"] == pin["source_commit"]
+    assert metadata["provenance"]["upstream_version"] == pin["ref"].removeprefix("v")
     if archive_mode:
         report = result["reports"]["TSLA"]["market_report"]
         assert "98.12345678" in report and "snapshot_sha256" in report

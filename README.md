@@ -21,18 +21,22 @@
 
 | Компонент | Выбор | Использование |
 |---|---|---|
-| AI core | TradingAgents v0.7.1 | Clean checkout `vendor/trading-agents`; наш адаптер снаружи |
+| Research worker | TradingAgents 1.0.1 | Движок и клиенты моделей из закреплённого исходного релиза. [Обновление worker](docs/upstream-updates.md#обновление-research-worker) |
+| Ручной `analyze` и совместимые локальные инструменты | TradingAgents Python v0.7.1 | Группа `legacy-analysis` локального окружения uv |
+| Отдельные исследовательские отчёты | TradingAgents CLI v1.0.1 | Опциональный `upstream-report`. [Запуск](docs/upstream-updates.md#tradingagents-cli-101) |
 | Evaluation engine | NautilusTrader v1.231.0 | `vendor/nautilus-trader` reference; pinned binary wheel runtime |
 | Источник стакана | Dzengi, режим «Торги» | Публичный стакан токенизированных акций. [Сравнение площадок](docs/planning/plan.md#16-xstocks-vs-ondo-vs-broker) |
 | Future swap routing | Official Jupiter Swap v2 | API adapter; без собственного DEX router |
 | Future Solana primitives | Solana Foundation solana-go v2 | SDK, не собственная криптография |
 | Memory | Native TradingAgents baseline | FinMem concepts только после ablation; не второй runtime |
 
-Версии и SHA в [upstream.lock.json](services/research/upstream.lock.json), обоснование в [repository selection](docs/research/implementation-selection.md). Процедура проверки нового релиза описана в [обновлении upstream](docs/upstream-updates.md).
+Пины основного движка находятся в [lock-файле worker](services/research/tradingbot/tradingagents_worker_lock.json). Пины Python reference и CLI хранятся в [upstream.lock.json](services/research/upstream.lock.json) и [lock-файле CLI](services/research/tradingbot/adapters/tradingagents_cli_lock.json). [Процедура обновления](docs/upstream-updates.md).
 
 ## Установка и запуск
 
-Нужны Git и uv; Python 3.12 выбран в `.python-version`. Bootstrap клонирует два чистых репозитория, проверяет remote/HEAD/source SHA и ставит pinned зависимости. Локальные изменения в upstream отклоняются без сброса.
+Для повседневной работы начните с [локального запуска в Docker Compose](#локальный-офлайн-контур-в-docker-compose).
+
+Для локального bootstrap нужны Git, uv, Node.js 22 или новее и npm. Python 3.12 выбран в `.python-version`. Bootstrap сверяет checkout по SHA, собирает движок worker из `package-lock.json` и ставит закреплённые Python-зависимости. Docker содержит собственный Node.js.
 
 ```powershell
 .\services\research\scripts\bootstrap.ps1
@@ -41,14 +45,14 @@ uv --directory services/research run --frozen --extra evaluation tradingbot demo
 uv --directory services/research run --frozen --extra evaluation tradingbot probe-engine
 ```
 
-Последний стабильный TradingAgents подключается одной командой. Она проверяет зависимости, адаптер, наши тесты и build, после чего фиксирует новый SHA; при ошибке возвращает прежнюю версию.
+Для перехода worker на следующий релиз обновите его pin и проверьте сборку и архивный контур. Команды `update-upstream.ps1` ниже относятся к локальной Python-линейке, используемой ручным анализом.
 
 ```powershell
 .\services\research\scripts\update-upstream.ps1 -CheckOnly
 .\services\research\scripts\update-upstream.ps1
 ```
 
-GitHub Actions ежедневно проверяет последнюю стабильную версию TradingAgents. `Quality` проверяет Python на Linux и Windows и пять Go-модулей на Linux. [Описание CI](docs/upstream-updates.md#автоматическая-проверка-свежести).
+`Quality` собирает движок и проверяет worker на Linux и Windows. В Linux дополнительно проверяются Go-модули и Compose. Ежедневный workflow отслеживает Python-линейку локального анализа. [Описание CI](docs/upstream-updates.md#автоматическая-проверка-свежести).
 
 `demo`: TSLA/NVDA, $1 000 USDC, синтетический HOLD с unknown forecast/confidence, 0 API calls. Artifacts в уникальном `runtime/demo-*`. `probe-engine`: реальные Nautilus cash/position/fill operations на искусственных quotes и заранее заданных orders; не подсоединён к AI intents и не backtest доходности.
 
@@ -278,6 +282,23 @@ uv --directory services/research run --offline --frozen python -m tradingbot.ing
 архивных записей выбранной бумаге. Пример использует синтетические данные.
 [Контракт рыночного импорта](contracts/pit-market-capture.schema.json) · [Пример манифеста](services/research/examples/pit-import/market-manifest.json).
 
+Для планового paper используйте `capture-market` с разрешённым HTTPS-источником,
+который отдаёт документы по тому же рыночному контракту. Вызов читает один
+ответ для заданных `security_id`. Источник должен быть разрешён в закреплённом
+реестре. Для каждой бумаги нужны хронологические raw USD бары и свежий последний
+бар с `bid`, `ask` и положительным объёмом.
+
+```powershell
+uv --directory services/research run --offline --frozen tradingbot capture-market --archive-root $archiveRoot --output $captureRef --url $approvedMarketURL --provider $provider --security-id $securityId --identity-registry-ref $registryRef --identity-registry-sha256 $registryHash --max-bar-age-seconds $maxBarAgeSeconds
+```
+
+`$captureRef` — путь к новому каталогу внутри существующей папки архива. В нём сохраняются
+точный ответ, манифест импорта, PIT-архив и квитанция с временем получения.
+Ссылка `data_manifest` из квитанции подходит для скрининга плана. При необходимости
+добавьте закреплённый манифест с раскрытиями, новостями или листингами через
+`--manifest-ref` и `--manifest-sha256`. Захват рыночных данных и ленту котировок
+виртуального исполнения готовят отдельно.
+
 Для BLS добавлен импорт нормализованных наблюдений из двух публичных
 выпусков. Он хранит дату официального релиза и время фактической сверки.
 Архив относит запись к историческому срезу только после её сверки.
@@ -309,11 +330,11 @@ uv --directory services/research run --offline --frozen python -m tradingbot.sel
 [Схема реестра](contracts/research-identity-registry.schema.json).
 
 ```powershell
-$env:TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR = (Resolve-Path services/research/examples/selection).Path
+$env:TRADINGBOT_PAPER_ARCHIVE_DIR = (Resolve-Path services/research/examples/selection).Path
 $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF = 'identity-registry.json'
-$registryPath = Join-Path $env:TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF
+$registryPath = Join-Path $env:TRADINGBOT_PAPER_ARCHIVE_DIR $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF
 $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256 = (Get-FileHash $registryPath -Algorithm SHA256).Hash.ToLowerInvariant()
-docker compose -f deploy/research/compose.yaml --profile research-identity up -d --build postgres accounts trading-api identity-research
+docker compose -f deploy/research/compose.yaml up -d --build --wait research-worker-identity
 ```
 
 Передайте те же `--identity-registry-ref` и `--identity-registry-sha256`
@@ -332,68 +353,86 @@ PostgreSQL. Перед сменой пина завершите уже пост�
 ```powershell
 $identityExportPath = (Resolve-Path $identityExport).Path
 $identityExportHash = (Get-FileHash $identityExportPath -Algorithm SHA256).Hash.ToLowerInvariant()
-uv --directory services/research run --offline --frozen tradingbot verify-identity-export --input $identityExportPath --input-sha256 $identityExportHash --archive-root $env:TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR --identity-registry-ref $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF --identity-registry-sha256 $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256
+uv --directory services/research run --offline --frozen tradingbot verify-identity-export --input $identityExportPath --input-sha256 $identityExportHash --archive-root $env:TRADINGBOT_PAPER_ARCHIVE_DIR --identity-registry-ref $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF --identity-registry-sha256 $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256
 ```
 
 ## Локальный офлайн-контур в Docker Compose
 
-Trading API, Accounts, их PostgreSQL и Python worker запускаются из корня репозитория.
-Сервис `trading-api` использует образ `tradingbot-trading-api:local` по умолчанию.
-С хоста API доступен на `127.0.0.1:18080`, а внутри Compose — на
-`http://trading-api:8080`. Research worker обращается к API через внутреннюю
-сеть. Процессы paper обращаются к Trading API и Accounts по HTTP. Relay из
-профиля `paper-notifications` использует свой PostgreSQL и читает outbox
-Accounts по HTTP. [Границы данных](docs/decisions/005-service-databases.md)
-Профиль `evaluation` запускает Nautilus без сетевого интерфейса Docker.
+Имена процессов в Compose указывают модуль и роль, например
+`research-worker-offline` и `trading-api-paper-orders-identity`.
+Перед переходом на новые имена остановите старые контейнеры проекта.
+Команда сохраняет тома с заданиями, счетами и журналами.
 
 ```powershell
-docker compose -f deploy/research/compose.yaml up -d --build --wait
-docker compose -f deploy/research/compose.yaml --profile evaluation run --rm --build evaluation
+docker compose -f deploy/research/compose.yaml --profile '*' down --remove-orphans
 ```
 
-Раздельный стек создаёт новые тома `jobs-data`, `accounts-data` и
-`trade-events-data`. Виртуальный счёт создаётся заново. Для существующего
-локального проекта добавьте `--remove-orphans` к `up` с теми же профилями,
-чтобы заменить старые процессы.
-
-Для автономного запуска создайте виртуальный счёт и задайте его UUID через
-`TRADINGBOT_PAPER_ACCOUNT_ID`. Укажите абсолютные пути к существующим
-директориям через `TRADINGBOT_PAPER_ARCHIVE_DIR`, `TRADINGBOT_PAPER_CONFIG_DIR`
-и `TRADINGBOT_PAPER_QUOTES_DIR`.
-
-- В архиве разместите план входов, ссылки из плана и рыночные снимки.
-  `TRADINGBOT_PAPER_ENTRY_PLAN_REF` задаёт путь внутри архива,
-  `TRADINGBOT_PAPER_ENTRY_PLAN_SHA256` фиксирует точные байты плана.
-- В директории конфига разместите `policy.json` с той же политикой, что и в
-  плане входов, и `quote-tape.json` с синтетическими котировками для этого
-  счёта. Файл котировок закрепляет `TRADINGBOT_PAPER_QUOTE_TAPE_SHA256`.
-- Дайте контейнеру `paper-quote` право записи в директорию котировок
-  при UID 65532. Диспетчер открывает эту директорию для чтения.
+Из корня репозитория запустите воркер для синтетических research jobs.
+Compose поднимет Trading API и PostgreSQL заданий. API доступен на
+`127.0.0.1:18080`.
 
 ```powershell
-docker compose -f deploy/research/compose.yaml --profile paper --profile paper-entry --profile paper-quote up -d --build postgres accounts trading-api paper-research paper-entry paper-quote orders
+docker compose -f deploy/research/compose.yaml up -d --build --wait research-worker-offline
 ```
 
-Для пересмотра открытых позиций добавьте `review.json` в конфиг и включите
-`paper-review` из профиля `paper`. Журнал планировщика входов хранится в
-томе `paper-entry-journal`. После обработки всех окон текущего плана
-сервис входов завершается. Для следующего плана укажите его ссылку и хеш
-и заново запустите `paper-entry`.
+Для paper запустите Accounts. Compose сохраняет задания и счёт в отдельных
+томах `jobs-data` и `accounts-data`. [Границы данных](docs/decisions/005-service-databases.md)
 
-Для paper-входа по устойчивому ID используйте план `0.2` и ленту `0.3`.
-План закрепляет SHA-256 реестра, данных отбора и ленты. Тот же реестр
-подключите к `identity-research`. Архив с файлами плана доступен через
-`TRADINGBOT_PAPER_ARCHIVE_DIR`. Для ленты задайте относительный путь
-`TRADINGBOT_PAPER_IDENTITY_QUOTE_TAPE_REF` и SHA-256
-`TRADINGBOT_PAPER_QUOTE_TAPE_SHA256`. Диспетчер сверит устойчивый ID с
-инструментом из `policy.json` и проверит котировку по исходной ленте.
-В этом профиле используются синтетические наблюдения.
+```powershell
+docker compose -f deploy/research/compose.yaml up -d --build --wait trading-api trading-api-accounts
+```
+
+Создайте [виртуальный счёт](#виртуальный-paper-счёт) и задайте его UUID через
+`TRADINGBOT_PAPER_ACCOUNT_ID`.
+Задайте абсолютные пути в `TRADINGBOT_PAPER_ARCHIVE_DIR` для архива плана,
+снимков и ленты и в `TRADINGBOT_PAPER_CONFIG_DIR` для каталога с `policy.json`.
+Штатный профиль `paper` использует план `0.2` и ленту `0.3` по устойчивому
+`security_id`. Закрепите SHA-256 плана
+в `TRADINGBOT_PAPER_ENTRY_PLAN_SHA256`, его путь внутри архива — в
+`TRADINGBOT_PAPER_ENTRY_PLAN_REF`. Задайте пины реестра через
+`TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF` и
+`TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256`, пин ленты — через
+`TRADINGBOT_PAPER_QUOTE_TAPE_SHA256`. Для paper используйте один архив во всех
+трёх процессах. Если задана `TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR`, укажите
+в ней тот же каталог, что и в `TRADINGBOT_PAPER_ARCHIVE_DIR`.
+
+```powershell
+docker compose -f deploy/research/compose.yaml --profile paper up -d --build
+```
+
+Профиль поднимает архивный identity-воркер, планировщик входов и диспетчер.
+Диспетчер читает закреплённую ленту напрямую, сверяет пины и выбирает котировку,
+доступную после завершения исследования. Байты котировки сохраняются вместе
+с резервом в Accounts. Для плановых пересмотров запустите
+`research-paper-review` с отдельным [планом окон](contracts/paper-review-cycle-plan.schema.json).
 [Пример плана](contracts/valid-paper-identity-entry-cycle-plan.json) ·
 [Пример ленты](contracts/valid-paper-identity-quote-tape.json).
 
+Для отдельного анализа в Nautilus используйте `docker compose -f
+deploy/research/compose.yaml run --rm --build evaluation`.
+
+<details>
+<summary>Совместимость со старыми paper-планами по тикерам</summary>
+
+Для плана `0.1` положите `quote-tape.json` с лентой счёта рядом с
+`policy.json`. В `TRADINGBOT_PAPER_QUOTES_DIR` укажите каталог, куда
+`trading-api-paper-quote-pin` может записывать котировки под UID 65532.
+
 ```powershell
-docker compose -f deploy/research/compose.yaml --profile research-identity --profile paper-entry --profile paper-identity up -d --build postgres accounts trading-api identity-research paper-entry paper-identity-quote orders-identity
+docker compose -f deploy/research/compose.yaml --profile paper-legacy up -d --build research-worker-archive research-paper-entry trading-api-paper-quote-pin trading-api-paper-orders
 ```
+
+Перед запуском `research-worker-archive` остановите `research-worker-offline`,
+если он уже работает. Оба читают очередь заданий `0.1`, а архив доступен
+`research-worker-archive`. Для пересмотра открытых позиций добавьте `review.json`
+и запустите `trading-api-paper-review`.
+[Переход с прежнего профиля](docs/runbooks/paper.md#переход-на-штатный-paper-профиль).
+
+</details>
+
+Журнал входов хранится в `paper-entry-journal`. После последнего окна
+планировщик завершается. Для следующего плана обновите ссылку и хеш и
+запустите `research-paper-entry`.
 
 Ленту `0.3` можно собрать командой `paper-quote-collect`. Она запрашивает
 котировки с фиксированной входной суммой у локального тестового HTTP-сервера.
@@ -427,10 +466,6 @@ go -C services/trading-api run ./cmd/paper-quote-collect --request $requestPath 
 go -C services/trading-api test -mod=readonly -count=1 -v -run '^TestCollectedFixtureQuoteFlowsThroughStablePaperDispatch$' ./cmd/paper
 ```
 
-Если в этом же Compose-проекте уже работает сервис `research` для
-синтетических smoke jobs, остановите его перед запуском `paper-research`.
-Оба читают одну очередь, а paper worker требует архив снимка.
-
 Для отдельной проверки сборки, совместимости, замены и отката worker запустите
 `python deploy/research/smoke.py` с Python 3.12 и Docker. Скрипт создаёт временный
 Compose-проект, отправляет тестовые задания, проверяет отклонение неподдерживаемой
@@ -438,13 +473,13 @@ Compose-проект, отправляет тестовые задания, пр
 подтверждение HOLD диспетчером. Затем он удаляет свои временные контейнеры
 и тома. Скрипт выводит ID образов,
 версии протоколов, SHA TradingAgents и хеши lock-файлов. Для постоянного локального
-проекта используйте `docker compose -f deploy/research/compose.yaml down` без
-удаления тома PostgreSQL.
+проекта используйте `docker compose -f deploy/research/compose.yaml --profile '*' down`,
+чтобы сохранить данные PostgreSQL.
 
-При обновлении сначала остановите старый `research`. Активная попытка с
+При обновлении сначала остановите `research-worker-offline`. Активная попытка с
 неподтверждённым результатом восстанавливается через истечение lease, а ранее
 выданные разрешения на вызовы учитываются. Установите `TRADINGBOT_RESEARCH_IMAGE`
-на проверенный тег или digest и выполните `up -d --no-deps --no-build --force-recreate research`
+на проверенный тег или digest и выполните `up -d --no-deps --no-build --force-recreate research-worker-offline`
 для того же Compose-файла. Для отката используйте идентификатор прежнего образа.
 Trading API, оценка и том БД при этом остаются на месте.
 
@@ -603,22 +638,21 @@ uv --directory services/research run --offline --frozen tradingbot prepare-ident
 Передавайте время `$cutoff`, для которого цены и состояние счёта были доступны.
 Go возвращает `not_due` до положенного пересмотра. Для подтверждённого
 архивного катализатора передайте `event` в конфиге `0.2` по схеме команды.
-В Compose `paper-review` читает тот же конфиг из `review.json` и использует
+В профиле совместимости `paper-legacy` сервис `trading-api-paper-review` читает тот же конфиг из `review.json` и использует
 `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256`. Задание `0.2` получает воркер
-`identity-research` с тем же пином. Для виртуального применения работают
-`paper-identity-quote` и `orders-identity`.
+`research-worker-identity` с тем же пином. Для виртуального применения с котировкой
+из архива запустите `trading-api-paper-orders-identity`.
 
 Для автоматического пересмотра подготовьте [план окон](contracts/paper-review-cycle-plan.schema.json).
 [Синтетический пример](contracts/valid-paper-identity-review-cycle-plan.json) показывает привязку к открытию и архивному событию.
 Каждое окно задаёт ID открытия, срез, срок запуска, хеши архивов и лимит
-вызовов. На наступившем окне `paper-review-cycles` получает состояние счёта,
+вызовов. На наступившем окне `research-paper-review` получает состояние счёта,
 проверяет проекцию и сохраняет точные байты запроса до передачи в Go.
 
 ```powershell
 $env:TRADINGBOT_PAPER_REVIEW_PLAN_REF = 'review-plan.json'
 $env:TRADINGBOT_PAPER_REVIEW_PLAN_SHA256 = (Get-FileHash (Join-Path $env:TRADINGBOT_PAPER_ARCHIVE_DIR $env:TRADINGBOT_PAPER_REVIEW_PLAN_REF)).Hash.ToLowerInvariant()
-$env:TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR = $env:TRADINGBOT_PAPER_ARCHIVE_DIR
-docker compose -f deploy/research/compose.yaml --profile research-identity --profile paper-review-cycles up -d --build postgres accounts trading-api identity-research paper-review-cycles
+docker compose -f deploy/research/compose.yaml up -d --build research-worker-identity research-paper-review trading-api-paper-orders-identity
 ```
 
 Укажите пины реестра `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF` и
@@ -628,8 +662,8 @@ docker compose -f deploy/research/compose.yaml --profile research-identity --pro
 приходится на уже принятый триггер, Go возвращает ID из PostgreSQL.
 Для нового плана используйте отдельный журнал. При локальном запуске
 `python -m tradingbot.review_cycles` путь задаёт `--journal`.
-Планировщик использует локально подготовленные цены и события. Чтобы
-продолжить виртуальное исполнение, запустите профиль `paper-identity`.
+Планировщик использует локально подготовленные цены и события. Диспетчер
+`trading-api-paper-orders-identity` продолжает виртуальное исполнение по той же ленте.
 
 Для первого входа `paper schedule-entry` принимает готовый результат
 отбора и конфиг владельца со снимком счёта, временем запуска, лимитом
@@ -1240,24 +1274,28 @@ HTTP `201` подтверждает commit тестового fill и outbox. П
 к подтверждённым сделкам входит в S5 вместе с ledger и reconciliation.
 [Гарантии доставки и восстановление](docs/decisions/002-trade-notifications.md).
 
-Для подтверждённых **виртуальных** исполнений включите профиль
-`paper-notifications` в [research Compose](deploy/research/compose.yaml).
-Relay читает outbox из PostgreSQL Trading API, публикует события в
-`tradingbot.trade.filled.paper.v1`, а consumer использует отдельную группу и
+Для подтверждённых **виртуальных** исполнений в новом стеке включите профиль
+`paper-notifications-direct` в [research Compose](deploy/research/compose.yaml).
+Relay читает outbox Accounts по HTTP и подтверждает его запись после Kafka ACK
+в `tradingbot.trade.filled.paper.v1`. Сервис `notifications-paper`
+использует отдельную группу и
 секреты `TRADINGBOT_PAPER_TELEGRAM_BOT_TOKEN` и
 `TRADINGBOT_PAPER_TELEGRAM_CHAT_ID`. Уведомления помечены как симуляция.
 `HOLD`, неисполненная заявка и резерв без подтверждённого fill сообщение
 о сделке не создают.
 
 ```powershell
-docker compose -f deploy/research/compose.yaml --profile paper-notifications up -d --build
+docker compose -f deploy/research/compose.yaml --profile paper-notifications-direct up -d --build
 ```
+
+Существующий `paper-notifications` с pgqueue можно переключить после
+[доставки накопившихся событий](docs/runbooks/paper.md#переход-на-прямую-доставку-paper-исполнений).
 
 Если Docker Hub недоступен, `TRADINGBOT_GO_BUILD_IMAGE` позволяет задать зеркало
 того же образа Go. Локальная сборка проверена с
 `mirror.gcr.io/library/golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd`.
 
-## Настоящий research анализ
+## Ручной research анализ
 
 Настроить API credential выбранного TradingAgents provider в `services/research/.env` или окружении. [Пример окружения](services/research/.env.example). Обновить `snapshot_id` и `as_of` в копии [portfolio-1000.json](services/research/examples/portfolio-1000.json) на действительный snapshot. Цена USDC в примере условно $1.
 
@@ -1286,11 +1324,12 @@ uv --directory services/research run --frozen --extra evaluation tradingbot anal
 и передаёт их напрямую модели принятия решения. Хеши архива и среза
 сохраняются в `metadata.json`.
 
-Для NVDA, TSLA, AAPL и MSFT локальная команда сбора автоматически получает
-раскрытия и финансовые показатели SEC, официальные ленты NVIDIA, Apple и
-Microsoft, затем добавляет цены и индикаторы. Для корпоративных событий
-Tesla используются раскрытия SEC. Укажите новый каталог для каждого снимка.
-При необходимости передайте контактный User-Agent SEC через
+По умолчанию локальная команда сбора передаёт в research 13 компаний из
+технологического и платформенного списка. Подмножество задаётся через
+`-Symbols`. Команда собирает раскрытия и показатели SEC, а для NVIDIA,
+Apple и Microsoft также использует официальные ленты компаний. Затем
+добавляются цены и индикаторы. Укажите новый каталог для каждого снимка
+и контактный User-Agent SEC через
 `TRADINGBOT_SEC_USER_AGENT` или `-SecUserAgent`.
 
 ```powershell
@@ -1300,7 +1339,9 @@ $archivePath = Join-Path $capturePath 'snapshot/data-archive.json'
 $portfolioPath = Join-Path $capturePath 'snapshot/portfolio.json'
 $outputPath = Join-Path $capturePath 'result'
 $archiveSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-uv --directory services/research run --offline --frozen tradingbot analyze --portfolio $portfolioPath --symbols NVDA TSLA AAPL MSFT --data-archive $archivePath --data-sha256 $archiveSha --max-calls 1 --output $outputPath
+$symbols = @((Get-Content -Raw -LiteralPath $archivePath | ConvertFrom-Json).records |
+    Where-Object kind -eq 'bar' | Select-Object -ExpandProperty symbol -Unique)
+uv --directory services/research run --offline --frozen tradingbot analyze --portfolio $portfolioPath --symbols @symbols --data-archive $archivePath --data-sha256 $archiveSha --max-calls 1 --output $outputPath
 ```
 
 `max-calls` — shared thread-safe ограничение provider calls, не гарантированная сумма USD. SDK retries выключены; tool rounds/output tokens ограничены. Usage сохраняется где provider возвращает metadata; USD cost пока null. Structured output failure/unknown evidence/risk mismatch → error, без BUY по умолчанию и без free-text fallback в наш contract.
@@ -1326,31 +1367,34 @@ uv --directory services/research run --offline --frozen tradingbot analyze --por
 контейнера, вставьте адрес последней страницы в терминал, где запущен вход.
 
 ```powershell
-docker compose -f deploy/research/compose.yaml --profile research-provider run --rm --no-deps --entrypoint tradingagents provider-research login chatgpt
-docker compose -f deploy/research/compose.yaml --profile research-provider --profile paper-entry --profile paper-review-cycles --profile paper-identity up -d --build
+docker compose -f deploy/research/compose.yaml run --rm --build --no-deps research-worker-provider provider-login
+docker compose -f deploy/research/compose.yaml up -d --build research-worker-provider research-paper-entry trading-api-paper-orders-identity
 ```
+
+Когда настроен план пересмотра, запустите `research-paper-review`.
 
 Укажите те же пины реестра и данных в настройках Trading API и планов. Планы
 содержат конечный набор окон. Данные и котировки публикует владелец плана.
 Профиль выделяет подготовленные задания `0.3` для отдельного воркера,
 который получает durable permit до запроса модели и сохраняет квитанцию
 использования. Go принимает результат `0.4` после сверки с сохранённой
-квитанцией и привязкой к снимку. `orders-identity` применяет
+квитанцией и привязкой к снимку. `trading-api-paper-orders-identity` применяет
 допущенное решение к виртуальному счёту. [Архитектура](docs/architecture.md)
 
 Офлайн-проверка использует временную PostgreSQL и тестовую модель на
 границе провайдера. Для проверки доставки тех же исполнений создайте
 пустую схему PostgreSQL `provider_paper_check`, добавьте
 `search_path=provider_paper_check` к URL тестовой базы и установите
-`TRADINGBOT_TEST_PROVIDER_NOTIFICATIONS=1`. Отдельный тест Jupiter
-проверяет таймаут, повтор диспетчера и учёт результата с имитатором площадки.
+`TRADINGBOT_TEST_PROVIDER_NOTIFICATIONS=1`. Тест `TestScheduledPaperDispatch`
+проверяет окна планирования, очередь research, виртуальные исполнения и
+перезапуск штатного диспетчера.
 
 ```powershell
 $env:TRADINGBOT_PROVIDER_TEST_DATABASE_URL = $testDatabaseUrl
 uv --directory services/research run --offline --frozen pytest -v tests/test_provider_postgres.py
 $env:TRADINGBOT_TEST_DATABASE_URL = $testDatabaseUrl
 $env:TRADINGBOT_TEST_JUPITER_NOTIFICATIONS = '1'
-go -C services/trading-api test -mod=readonly -count=1 -v -run '^TestScheduledPaperJupiterRehearsal$' ./cmd/paper
+go -C services/trading-api test -mod=readonly -count=1 -v -run '^TestScheduledPaperDispatch$' ./cmd/paper
 ```
 
 По умолчанию проверка уведомлений поднимает локальную реализацию протокола

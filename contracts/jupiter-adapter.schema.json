@@ -9,6 +9,7 @@
     {"$ref": "#/$defs/ExecutionApproval"},
     {"$ref": "#/$defs/ExecutionRequest"},
     {"$ref": "#/$defs/ExecutionReceipt"},
+    {"$ref": "#/$defs/Settlement"},
     {"$ref": "#/$defs/TransactionStatus"},
     {"$ref": "#/$defs/Error"}
   ],
@@ -16,6 +17,7 @@
     "Address": {"type": "string", "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"},
     "USDC": {"const": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
     "AssetMint": {"$ref": "#/$defs/Address", "not": {"$ref": "#/$defs/USDC"}},
+    "SettlementMint": {"$ref": "#/$defs/Address", "not": {"const": "So11111111111111111111111111111111111111112"}},
     "RawAmount": {
       "type": "string",
       "pattern": "^(0|[1-9][0-9]{0,19})$",
@@ -171,7 +173,7 @@
       "else": {"properties": {"input_mint": {"$ref": "#/$defs/AssetMint"}, "output_mint": {"$ref": "#/$defs/USDC"}}}
     },
     "ExecutionApproval": {
-      "description": "Canonical JSON signed by the independent approval key. Encoded inside ExecutionRequest.approval.",
+      "description": "Canonical JSON signed by the independent approval key and encoded inside ExecutionRequest.approval. Version 1 supports replay of existing attempts. Version 2 requires a settlement expectation with the same signed transaction SHA-256.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -179,7 +181,7 @@
         "signed_transaction_sha256", "provider_request_id", "last_valid_block_height", "expires_at"
       ],
       "properties": {
-        "schema_version": {"const": "1"},
+        "schema_version": {"enum": ["1", "2"]},
         "network": {"const": "solana-mainnet"},
         "owner": {"$ref": "#/$defs/Address"},
         "intent_id": {"$ref": "#/$defs/UUID"},
@@ -188,8 +190,66 @@
         "signed_transaction_sha256": {"$ref": "#/$defs/Hash"},
         "provider_request_id": {"$ref": "#/$defs/RequestID"},
         "last_valid_block_height": {"$ref": "#/$defs/PositiveRawAmount"},
-        "expires_at": {"$ref": "#/$defs/Time"}
+        "expires_at": {"$ref": "#/$defs/Time"},
+        "settlement": {"$ref": "#/$defs/SettlementExpectation"}
+      },
+      "if": {"properties": {"schema_version": {"const": "2"}}},
+      "then": {"required": ["settlement"]},
+      "else": {"not": {"required": ["settlement"]}}
+    },
+    "SettlementExpectation": {
+      "description": "Exact input, minimum output and fee cap for two distinct pre-existing associated token accounts of the approval owner. The optional lookup profile supports native USDC and NVDAx. The settlement read verifies canonical accounts, token programs and ordered lookup keys.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "signed_transaction_sha256", "input_account", "input_mint", "input_decimals",
+        "output_account", "output_mint", "output_decimals", "input_amount",
+        "minimum_output_amount", "maximum_fee_lamports"
+      ],
+      "properties": {
+        "signed_transaction_sha256": {"$ref": "#/$defs/Hash"},
+        "input_account": {"$ref": "#/$defs/Address"},
+        "input_mint": {"$ref": "#/$defs/SettlementMint"},
+        "input_decimals": {"$ref": "#/$defs/Decimals"},
+        "output_account": {"$ref": "#/$defs/Address"},
+        "output_mint": {"$ref": "#/$defs/SettlementMint"},
+        "output_decimals": {"$ref": "#/$defs/Decimals"},
+        "input_amount": {"$ref": "#/$defs/PositiveRawAmount"},
+        "minimum_output_amount": {"$ref": "#/$defs/PositiveRawAmount"},
+        "maximum_fee_lamports": {"$ref": "#/$defs/PositiveRawAmount"},
+        "loaded_addresses": {"$ref": "#/$defs/SettlementLoadedAddresses"}
+      },
+      "if": {"required": ["loaded_addresses"]},
+      "then": {
+        "oneOf": [
+          {"properties": {
+            "input_mint": {"const": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+            "input_decimals": {"const": 6},
+            "output_mint": {"const": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"},
+            "output_decimals": {"const": 8}
+          }},
+          {"properties": {
+            "input_mint": {"const": "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"},
+            "input_decimals": {"const": 8},
+            "output_mint": {"const": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+            "output_decimals": {"const": 6}
+          }}
+        ]
       }
+    },
+    "SettlementLoadedAddresses": {
+      "description": "Optional approved order of lookup-table keys for the NVDAx/USDC profile.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["writable", "readonly"],
+      "properties": {
+        "writable": {"type": "array", "maxItems": 63, "uniqueItems": true, "items": {"$ref": "#/$defs/Address"}},
+        "readonly": {"type": "array", "maxItems": 63, "uniqueItems": true, "items": {"$ref": "#/$defs/Address"}}
+      },
+      "anyOf": [
+        {"properties": {"writable": {"minItems": 1}}},
+        {"properties": {"readonly": {"minItems": 1}}}
+      ]
     },
     "ExecutionRequest": {
       "type": "object",
@@ -224,6 +284,25 @@
         "claimed_at": {"$ref": "#/$defs/Time"},
         "provider_observed_at": {"anyOf": [{"$ref": "#/$defs/Time"}, {"type": "null"}]},
         "chain_status": {"anyOf": [{"$ref": "#/$defs/TransactionStatus"}, {"type": "null"}]}
+      }
+    },
+    "Settlement": {
+      "description": "Amounts and fee observed for the exact finalized transaction. The adapter checks that the context slot covers the transaction slot.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "signature", "signed_transaction_sha256", "transaction_slot", "context_slot",
+        "input_amount", "output_amount", "fee_lamports", "observed_at"
+      ],
+      "properties": {
+        "signature": {"$ref": "#/$defs/Signature"},
+        "signed_transaction_sha256": {"$ref": "#/$defs/Hash"},
+        "transaction_slot": {"$ref": "#/$defs/Slot"},
+        "context_slot": {"$ref": "#/$defs/Slot"},
+        "input_amount": {"$ref": "#/$defs/PositiveRawAmount"},
+        "output_amount": {"$ref": "#/$defs/PositiveRawAmount"},
+        "fee_lamports": {"$ref": "#/$defs/PositiveRawAmount"},
+        "observed_at": {"$ref": "#/$defs/Time"}
       }
     },
     "TransactionStatus": {
@@ -265,7 +344,9 @@
             "minimum_output_not_met", "provider_rate_limited", "provider_timeout", "provider_unavailable",
             "invalid_execution_request", "invalid_transaction_status_request", "transaction_status_not_configured",
             "swap_execution_disabled", "executor_authentication_required", "swap_approval_rejected",
-            "swap_attempt_conflict", "swap_approval_expired", "swap_attempt_not_found", "swap_execution_unavailable"
+            "swap_attempt_conflict", "swap_approval_expired", "swap_attempt_not_found", "swap_execution_unavailable",
+            "swap_settlement_pending", "swap_settlement_mismatch", "swap_settlement_failed",
+            "swap_settlement_unverifiable"
           ]
         }
       }

@@ -11,18 +11,34 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 )
 
 var issuers = map[string]string{
-	"NVDA": "0001045810", "TSLA": "0001318605", "AAPL": "0000320193", "MSFT": "0000789019",
+	"AAPL":  "0000320193",
+	"AMD":   "0000002488",
+	"AMZN":  "0001018724",
+	"AVGO":  "0001730168",
+	"GOOGL": "0001652044",
+	"INTC":  "0000050863",
+	"META":  "0001326801",
+	"MSFT":  "0000789019",
+	"MU":    "0000723125",
+	"NFLX":  "0001065280",
+	"NVDA":  "0001045810",
+	"PLTR":  "0001321655",
+	"TSLA":  "0001318605",
 }
+
+var defaultResearchSymbols = strings.Join(slices.Sorted(maps.Keys(issuers)), ",")
 
 type record struct {
 	Kind        string         `json:"kind"`
@@ -53,7 +69,7 @@ func main() {
 
 func run(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("research-sec-capture", flag.ContinueOnError)
-	symbols := flags.String("symbols", "NVDA,TSLA,AAPL,MSFT", "comma-separated supported US equity symbols")
+	symbols := flags.String("symbols", defaultResearchSymbols, "comma-separated US technology and platform research symbols")
 	agent := flags.String("user-agent", os.Getenv("TRADINGBOT_SEC_USER_AGENT"), "truthful SEC User-Agent identifying the requesting organization/contact")
 	path := flags.String("out", "", "new archive JSON file; omitted writes the archive to stdout")
 	cutoff := flags.String("as-of", "", "UTC cutoff in RFC3339; defaults to capture start")
@@ -71,13 +87,9 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		asOf = parsed.UTC()
 	}
-	selected := strings.Split(*symbols, ",")
-	seen := map[string]bool{}
-	for _, symbol := range selected {
-		if issuers[symbol] == "" || seen[symbol] {
-			return errors.New("symbols must be unique members of NVDA,TSLA,AAPL,MSFT")
-		}
-		seen[symbol] = true
+	selected, err := parseSymbols(*symbols)
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -113,8 +125,21 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	}
 	digest := sha256.Sum256(raw)
 	return json.NewEncoder(output).Encode(map[string]any{
-		"archive_path": *path, "sha256": hex.EncodeToString(digest[:]), "records": len(result.Records), "source_mode": result.Source,
+		"archive_path": *path, "sha256": hex.EncodeToString(digest[:]), "records": len(result.Records),
+		"source_mode": result.Source, "symbols": selected,
 	})
+}
+
+func parseSymbols(symbols string) ([]string, error) {
+	selected := strings.Split(symbols, ",")
+	seen := map[string]bool{}
+	for _, symbol := range selected {
+		if issuers[symbol] == "" || seen[symbol] {
+			return nil, fmt.Errorf("symbols must be unique members of %s", defaultResearchSymbols)
+		}
+		seen[symbol] = true
+	}
+	return selected, nil
 }
 
 func publish(path string, raw []byte) error {

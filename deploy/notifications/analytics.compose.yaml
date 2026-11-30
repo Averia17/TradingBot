@@ -43,7 +43,7 @@ services:
     command: [-paper-account]
     environment:
       TRADINGBOT_DATABASE_URL: postgresql://notifications@postgres:5432/notifications?sslmode=disable
-      TRADINGBOT_ACCOUNTS_URL: ${TRADINGBOT_ANALYTICS_ACCOUNTS_URL:-http://accounts:8081}
+      TRADINGBOT_ACCOUNTS_URL: ${TRADINGBOT_ANALYTICS_ACCOUNTS_URL:-http://trading-api-accounts:8081}
       TRADINGBOT_ACCOUNTS_OUTBOX_TOKEN_FILE: /run/tradingbot/outbox/token
       TRADINGBOT_KAFKA_BROKERS: kafka:9092
       TRADINGBOT_TRADE_TOPIC: tradingbot.portfolio.account.paper.v1

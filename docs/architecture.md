@@ -19,13 +19,13 @@
 | Fixture worker | Go | Claim, heartbeat и публикация синтетического результата по выданному снимку | `services/trading-api/cmd/research-fixture-worker`, отдельная офлайн-команда |
 | Research worker | Python | TradingAgents graph, provider SDK/callbacks, portfolio arbitration, evidence, usage; выдаёт research batch | `tradingbot worker` забирает job, продлевает lease и публикует результат офлайн-графа |
 | Evaluation worker | Python | Nautilus replay/backtest/paper evaluation, execution-cost models, benchmarks | `services/evaluation` с собственным lock; native probe и синтетический хронологический replay |
-| Accounts | Go | Виртуальные деньги, позиции, резервы и журнал исполнений | Процесс `accounts` владеет PostgreSQL счёта и обслуживает торговые операции по HTTP |
-| Paper workflow | Go | Снимки счёта, планирование входов и применение сохранённых решений по политике владельца | `services/trading-api/internal/paper_workflow` связывает research с учётом. Compose-сервисы `orders` и `orders-identity` запускают `paper orders` |
+| Accounts | Go | Виртуальные деньги, позиции, резервы и журнал исполнений | Процесс `accounts` обслуживает торговые операции по HTTP и владеет PostgreSQL счёта. В Compose это `trading-api-accounts` |
+| Paper workflow | Go | Снимки счёта, планирование входов и применение сохранённых решений по политике владельца | `services/trading-api/internal/paper_workflow` связывает research с учётом. Профиль `paper` запускает `paper orders` по устойчивому ID |
 | Paper quote collector | Go | Проверяет ответы локального тестового HTTP-источника и формирует ленту котировок `0.3` | Команда `paper-quote-collect` возвращает SHA-256 для закрепления ленты владельцем |
 | Venue quotes | Go | Читает публичные рыночные наблюдения через HTTP v1 | `services/venue-quotes`, [стаканы Binance Spot и Dzengi](../contracts/venue-order-book.schema.json) и [котировки Jupiter Swap v2](../contracts/venue-quote.schema.json) |
-| Jupiter Adapter | Go | Котировки и цены Jupiter, остатки Solana, подготовка, отправка одобренного BUY/SELL и наблюдение статуса | `services/venue-quotes/cmd/jupiter-adapter`, [HTTP v1](../contracts/jupiter-adapter.schema.json), [ADR-004](decisions/004-jupiter-adapter.md) |
+| Jupiter Adapter | Go | Котировки и цены Jupiter, остатки Solana, подготовка, отправка одобренного BUY/SELL и сверка исполнения | `services/venue-quotes/cmd/jupiter-adapter`, [HTTP v1](../contracts/jupiter-adapter.schema.json), [ADR-004](decisions/004-jupiter-adapter.md) |
 | Execution worker | Go | Allowed venue quotes/build/submit/status; без ключа и права менять policy | Будущий модуль Trading API, затем отдельный процесс |
-| Independent verifier/signer | Go | Decode transaction, owner limits/allowlists, approval exact hash, signing | Отдельный future live host/identity |
+| Independent verifier/signer | Go | Подписанная политика владельца, проверка резерва и байтов, подпись и независимое одобрение | `internal/jupiter_signing` и `internal/solana_kms` в venue-quotes. Отдельный live host и интеграция с account writer открыты |
 | Trade events | Go | Публикует события через pgqueue и Kafka | `services/trade-events/` с тестовым входом и отдельным relay для outbox paper ledger |
 | Notifications | Go | Читает исполнения из Kafka, отправляет уведомления и обрабатывает аналитические команды владельца | `services/notifications/`, команды включаются при наличии URL Analytics |
 | Portfolio analytics | Go | Читает события счёта и оценки из Kafka, считает NAV, P&L и доходность, предоставляет read-only API для Telegram | `services/portfolio-analytics/`, локальный paper-счёт USD. [ADR-003](decisions/003-portfolio-analytics.md) |
@@ -60,6 +60,7 @@ Docker-образ собирается целью `jupiter-adapter` в `services
 | `POST /v1/swaps/prepare` | `BUY` обменивает USDC на заданный mint, `SELL` задаёт обратную пару. `in_amount` указывается в raw units входного mint, `min_out_amount` — выходного. Ответ содержит кандидат транзакции, комиссии и высоту истечения. [Вход](../contracts/valid-jupiter-swap-request.json) · [Ответ](../contracts/valid-jupiter-prepared-swap.json) |
 | `POST /v1/swaps/execute` | Принять подписанный Metis v0 swap с отдельным подтверждением verifier. `202` возвращает зафиксированную в PostgreSQL попытку. [Контракт отправки](../contracts/jupiter-adapter.schema.json#/$defs/ExecutionRequest) · [Квитанция](../contracts/valid-jupiter-execution-receipt.json) |
 | `GET /v1/swaps/attempts/{intent_id}` | Квитанция попытки и доступное наблюдение Solana по сохранённой подписи. |
+| `GET /v1/swaps/attempts/{intent_id}/settlement` | Защищённое чтение результата сверки. Возвращает фактические input, output и сетевую комиссию по конкретной финализированной транзакции. [Ответ](../contracts/valid-jupiter-settlement.json) |
 | `GET /v1/swaps/status?signature=<signature>` | Наблюдение Solana для Metis v0 с подтверждением финализации и фактической комиссией. [Ответ](../contracts/valid-jupiter-transaction-status.json) |
 
 `TRADINGBOT_JUPITER_LISTEN` задаёт адрес HTTP. `TRADINGBOT_JUPITER_API_KEY`
@@ -77,8 +78,9 @@ Docker-образ собирается целью `jupiter-adapter` в `services
 Локальные тесты используют имитацию Jupiter и RPC, а журнал проверяется
 на PostgreSQL.
 
-Маршруты отправки и квитанций выключены по умолчанию. Для разрешённого live
-контура применяется [миграция журнала попыток](../services/venue-quotes/internal/jupiter_execution/001_attempts.sql).
+Маршруты отправки, квитанций и сверки выключены по умолчанию. До запуска
+адаптера с журналом применяются [001](../services/venue-quotes/internal/jupiter_execution/001_attempts.sql)
+и [002](../services/venue-quotes/internal/jupiter_execution/002_settlement.sql).
 Роль адаптера использует SELECT, INSERT и UPDATE. При включении
 `TRADINGBOT_JUPITER_ENABLE_EXECUTE=true` необходимы Jupiter API key, mainnet RPC,
 loopback HTTP, `TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL`,
@@ -88,46 +90,156 @@ loopback HTTP, `TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL`,
 Формат подписи одобрения описан в [ADR-004](decisions/004-jupiter-adapter.md).
 Изолированный verifier/signer и live-резервы находятся за границей адаптера.
 
+`jupiter_signing` получает активный резерв у доверенного account writer.
+Резерв связывает хеш подготовленного свапа с разрешённым маршрутом и
+политикой. Signer независимо сверяет профиль маршрута, предел входной
+суммы, минимальное отношение raw выхода ко входу, slippage и комиссию с
+[подписанной политикой владельца](../contracts/jupiter-owner-policy.schema.json).
+Политика закрепляется отдельным Ed25519-ключом через префикс
+`TradingBot Jupiter Owner Policy v1\n` и канонический JSON.
+Перед выдачей байтов account writer атомарно закрепляет резерв за подписью
+и хешем транзакции.
+
+Миграция `internal/jupiter_signing/001_reservations.sql` рассчитана на
+отдельную базу account writer. Свежий финализированный снимок кошелька
+обеспечивает резерв exact-in и верхний предел комиссии SOL. После
+успешной сверки резерв освобождается, когда обновлённый снимок уже
+содержит эффект этой транзакции на всех нужных слотах. Подписанные резервы
+при неопределённом исходе остаются удержанными.
+Торговый ключ и ключ одобрения v2 различны. `solana_kms` закрепляет ARN
+и публичный Ed25519-ключ, подписывает в RAW и локально проверяет подпись.
+Для live остаются открыты развёртывание signer и account writer, настройка
+IAM, выпуск политики реальным ключом владельца и доказанная обработка
+неисполненных подписанных заявок. [AWS KMS Sign](https://docs.aws.amazon.com/kms/latest/APIReference/API_Sign.html)
+
+Декодеры Solana читают адреса lookup tables и состояние Token-2022 для NVDAx
+и TSLAx из финализированных данных. Отдельная проверка вычисляет приоритетную
+комиссию из ComputeBudget. Для USDC ↔ NVDAx на Raydium CLMM подписант
+проверяет два заранее утверждённых профиля Metis, точный порядок ALT и
+текущее состояние mint Token-2022. Сверка использует точные изменения raw
+балансов на обоих ATA. Исполнение TSLAx остаётся за пределами этого профиля.
+Изменение данных mint, включая supply, требует нового согласования профиля.
+
 #### Сквозной офлайн-прогон Jupiter
 
-Для прогона нужен локальный тестовый PostgreSQL, где роль может создать и
-удалить отдельную схему. Укажите его в `TRADINGBOT_TEST_DATABASE_URL`
-и запустите команду из корня репозитория.
+Интеграционный тест обращается к штатным HTTP-маршрутам адаптера.
+Go проверяет транзакцию и подпись, PostgreSQL хранит попытку и квитанцию,
+а локальный Surfpool исполняет программы Jupiter и Raydium CPMM и выдаёт
+метаданные расчёта. Подмена Jupiter HTTP создаёт котировку и кандидат для
+локального blockhash и передаёт подписанные байты в локальный RPC.
+В тесте используются временный кошелёк и пара USDC/USDT с обычным SPL Token.
+
+Для запуска требуются тестовый PostgreSQL и отдельный экземпляр Surfpool
+с программами и состоянием пула `By3gjE18rtuqSXdjefh9oTDjyaswYrjL3mqG53tkWjYR`.
+Публичный снимок локального прогона хранится в игнорируемом Git каталоге
+`services/venue-quotes/runtime/jupiter-integration`. Из корня репозитория
+загрузите его в офлайн-инстанс на loopback.
 
 ```powershell
-go -C services/venue-quotes test -mod=readonly -count=1 -v ./internal/jupiter_rehearsal
+surfpool start --offline --host 127.0.0.1 --port 19899 --ws-port 19900 --tpu-quic-port 0 --no-studio --no-tui --no-deploy --airdrop-amount 0 --strict-snapshot --snapshot services/venue-quotes/runtime/jupiter-integration/cpmm-public-snapshot.json
 ```
 
-Прогон запускает Trading API на loopback, использует обычные ручки адаптера
-и удаляет созданную схему по завершении. Тестовый транспорт отвечает на
-запросы Jupiter и Solana внутри процесса. Подписание использует временный
-кошелёк и отдельный ключ одобрения. Подписывается только заранее определённая
-тестовая Memo v0. BUY проверяет таймаут, удержание резерва, восстановление
-попытки и `paper reconcile`. SELL проверяет резерв токенов до финализации.
-В обоих случаях exact raw amounts берутся из изменения тестовых остатков
-после подтверждённого слота. USDC учитывается по синтетическому паритету
-с USD, сетевые комиссии наблюдаются отдельно в lamports.
-[Результаты прогона](verification.md#сквозной-офлайн-прогон-jupiter)
-
-#### Jupiter в периодическом paper-цикле
-
-`paper orders --jupiter-fixture-url` подключает локальный тестовый
-расчёт Jupiter через числовой loopback-адрес. Закреплённая котировка с
-`execution: "jupiter_fixture"` выбирает этот режим и связывается с заявкой
-при резервировании. Запрос на расчёт привязан к исследованию, ордеру,
-котировке и точным суммам. Квитанция подтверждает хеш исходного запроса.
-При `pending` диспетчер сохраняет резерв и продолжает проверять ту же
-попытку. При финализации ledger учитывает подтверждённый объём и сумму
-в пределах исходного лимита. Обычная симуляция с этим видом котировки
-отклоняется. [Контракт расчёта](../contracts/paper-jupiter-fixture.schema.json)
-
-Сквозной тест запускает штатные команды планирования и диспетчеризации,
-Trading API и worker с заданными тестовыми решениями через обычный протокол
-аренды и публикации результатов. Он использует локальный тестовый PostgreSQL
-из `TRADINGBOT_TEST_DATABASE_URL` и дочерний тестовый сервер Jupiter.
+Для теста укажите `TRADINGBOT_TEST_DATABASE_URL`, числовой loopback URL
+`TRADINGBOT_TEST_SOLANA_RPC_URL` и genesis локальной сети
+`TRADINGBOT_TEST_SOLANA_GENESIS_HASH` из `getGenesisHash`. Тест проверяет genesis,
+исполняемые программы и владельцев счетов до пополнения тестового кошелька.
+Штатная конфигурация адаптера требует genesis Solana mainnet.
+[Surfpool](https://github.com/solana-foundation/surfpool#usage)
 
 ```powershell
-go -C services/trading-api test -mod=readonly -count=1 -v -run '^TestScheduledPaperJupiterRehearsal$' ./cmd/paper
+go -C services/venue-quotes test -mod=readonly -count=1 -v -run '^TestLocalSolanaJupiterHTTPRoundTrip$' ./internal/jupiter_runtime_integration
+```
+
+BUY проверяет таймаут после передачи в локальную Solana и восстановление
+попытки по PostgreSQL без второй отправки. После SELL тест сопоставляет
+фактические суммы и комиссию из метаданных каждой финализированной
+транзакции с итоговым состоянием кошелька.
+[Результаты прогона](verification.md#сквозной-офлайн-прогон-jupiter)
+
+##### NVDAx через Raydium CLMM
+
+Для NVDAx нужен отдельный офлайн-экземпляр Surfpool 1.8.0. Снимок
+`services/venue-quotes/runtime/jupiter-integration/nvdax-clmm-public-snapshot.json`
+содержит 52 публичных аккаунта из одного ответа Solana `getMultipleAccounts`
+на финализированном слоте `475914574`. JSON с байтами программ и состояния
+в base64 хранится локально в игнорируемом Git каталоге. В первом терминале
+из корня репозитория проверьте хеш файла и загрузите снимок.
+[Surfpool 1.8.0](https://github.com/solana-foundation/surfpool/releases/tag/v1.8.0)
+
+```powershell
+$snapshot = 'services/venue-quotes/runtime/jupiter-integration/nvdax-clmm-public-snapshot.json'
+$expectedSHA = '202a254e3895fc069a6a4009535a33b062c0f026b0f0155b277c7599f96147db'
+if ((Get-FileHash -LiteralPath $snapshot -Algorithm SHA256).Hash -ne $expectedSHA) {
+    throw 'Unexpected NVDAx snapshot hash'
+}
+$genesis = '9f48HcGGwSjddrv9Je4YnYJzu97qUM5d2pwXBPVxmrK2'
+$env:NO_DNA = '1'
+surfpool start --offline --genesis-hash $genesis --host 127.0.0.1 --port 19899 --ws-port 19900 --tpu-quic-port 0 --no-studio --no-tui --no-deploy --airdrop-amount 0 --strict-snapshot --snapshot $snapshot
+```
+
+ALT из снимка обновлялась на слоте `399554788`. Во втором терминале
+поднимите слот локального Surfpool до слота снимка и дождитесь, пока
+`getSlot` с commitment `finalized` достигнет этого уровня. Сдвиг меняет
+симулированный `Clock`, поэтому результат исполнения учитывается в raw units.
+Для запуска теста задайте `TRADINGBOT_TEST_DATABASE_URL` тестового PostgreSQL.
+[Surfpool time travel](https://github.com/solana-foundation/solana-dev-skill/blob/main/skills/solana-dev/references/surfpool/overview.md)
+
+```powershell
+$rpc = 'http://127.0.0.1:19899'
+$genesis = '9f48HcGGwSjddrv9Je4YnYJzu97qUM5d2pwXBPVxmrK2'
+$slot = 475914574
+function Invoke-LocalSolanaRPC($method, [object[]]$params) {
+    $body = @{jsonrpc='2.0'; id=1; method=$method; params=$params} | ConvertTo-Json -Compress -Depth 6
+    $reply = Invoke-RestMethod -Uri $rpc -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 5
+    if ($reply.error) { throw $reply.error.message }
+    $reply.result
+}
+if ((Invoke-LocalSolanaRPC 'getGenesisHash' @()) -ne $genesis) { throw 'Unexpected local genesis' }
+if ((Invoke-LocalSolanaRPC 'getSlot' @(@{commitment='processed'})) -lt $slot) {
+    Invoke-LocalSolanaRPC 'surfnet_timeTravel' @(@{absoluteSlot=$slot}) | Out-Null
+}
+for ($attempt = 0; $attempt -lt 60; $attempt++) {
+    $finalized = Invoke-LocalSolanaRPC 'getSlot' @(@{commitment='finalized'})
+    if ($finalized -ge $slot) { break }
+    Start-Sleep -Milliseconds 250
+}
+if ($finalized -lt $slot) { throw 'Local finalized slot did not reach the snapshot' }
+$env:TRADINGBOT_TEST_SOLANA_RPC_URL = $rpc
+$env:TRADINGBOT_TEST_SOLANA_GENESIS_HASH = $genesis
+go -C services/venue-quotes test -mod=readonly -count=1 -v -run '^TestLocalSolanaNVDAxHTTPRoundTrip$' ./internal/jupiter_runtime_integration
+```
+
+При сборе снимка публичная Solana RPC использовалась для чтения. Набор
+ключей включает пул `49iMatQtoyabsYAQc8GafVq6aeBFVDxSRH44oiatyyw6`, его
+конфигурацию, оба vault, observation, bitmap extension, mint USDC и NVDAx,
+Jupiter event authority и ALT `GQqGAHmgcyP6UE5LPJZi1C3vfPKr8izRsH5YUPMSfWi7`.
+Вошли шесть исполняемых аккаунтов Jupiter, Raydium CLMM, SPL Token,
+Token-2022, Associated Token и Memo и четыре связанных `ProgramData`.
+Для tick arrays проверялись PDA `tick_array` вокруг активного массива
+`3600` с диапазоном 18 массивов в каждую сторону и шагом `600`. Снимок
+включил 32 существовавших аккаунта tick arrays. Формат Surfpool хранит
+`lamports`, `owner`, `executable`, `rentEpoch` и строку `data` из первого
+элемента RPC-кортежа `[base64, "base64"]`. Произвольный новый finalized
+ответ даст другой снимок. Повтор исходного хеша требует сохранённых
+байтов или архивного состояния слота `475914574`.
+[Solana RPC](https://solana.com/developers/docs/rpc/http/getmultipleaccounts) ·
+[PDA Raydium CLMM](https://github.com/raydium-io/raydium-clmm/blob/master/programs/amm/src/states/tick_array.rs)
+
+#### Периодический paper-цикл
+
+`paper orders` работает с виртуальным счётом и закреплёнными котировками.
+Архивные котировки `execution: "jupiter_fixture"` можно прочитать.
+Применение такого документа отклоняется до резервирования. Старые
+незавершённые резервы удерживаются для отдельного разбора. Сохранённая
+квитанция по завершённой операции читается из ledger.
+
+`TestScheduledPaperDispatch` запускает штатные команды планирования и
+диспетчеризации, Trading API и worker с заданными тестовыми решениями.
+Он использует обычный протокол аренды и публикации результатов и локальный
+PostgreSQL из `TRADINGBOT_TEST_DATABASE_URL`.
+
+```powershell
+go -C services/trading-api test -mod=readonly -count=1 -v -run '^TestScheduledPaperDispatch$' ./cmd/paper
 ```
 
 ### Paper
@@ -442,15 +554,31 @@ research независимо сверяет архив и реестр. Каж�
 оценки. [Команды запуска](../README.md#виртуальный-paper-счёт).
 
 Локальный процесс `entry_cycles` обрабатывает хешированный план и сохраняет
-входы Go в журнале до отправки. Профиль `paper-entry` монтирует архив для
-чтения и сохраняет журнал в отдельном томе. Очередь обслуживает research
-worker через Trading API. Профиль `paper-quote` читает хешированную синтетическую
-ленту счёта и сохраняет закреплённые котировки для завершённых заданий.
-Диспетчер читает ту же директорию. После смены политики продолжение
+входы Go в журнале до отправки. Сервис `research-paper-entry` монтирует архив
+для чтения и сохраняет журнал в отдельном томе. Очередь обслуживает research
+worker через Trading API. Профиль `paper` запускает `research-paper-entry`,
+`research-worker-identity` и `trading-api-paper-orders-identity`. Диспетчер
+выбирает котировку из ленты `0.3` в архиве, доступном только для чтения.
+В профиле совместимости `paper-legacy` диспетчер по тикерам получает
+закреплённые файлы от `trading-api-paper-quote-pin`.
+Ссылка на ленту закреплена в задании, её хеш сверяется с конфигурацией владельца.
+Временные границы выбора задают завершение исследования, часы Trading API и
+срок действия решения. Accounts сохраняет выбранные байты при резервировании.
+После смены политики продолжение
 зарезервированного ордера сверяет исходное применение и закреплённую
 котировку с ledger. Для нового резерва требуется действующая политика.
 
-Профиль `research-provider` берёт только подготовленные задания `0.3` по
+Команда `capture-market` принимает нормализованные рыночные наблюдения от
+указанного владельцем HTTPS-источника. Она фиксирует точный ответ, время
+получения и хеш PIT-архива для скрининга. План и ленту исполнения владелец
+закрепляет отдельно.
+
+Compose запускает `research-worker-offline` по явному выбору сервиса или
+профилю `research-offline`. Планируемые пересмотры включаются отдельно по
+закреплённому плану. Планировщики входов и пересмотров используют общий образ
+с зависимостями расчёта отбора и бинарником `paper`.
+
+`research-worker-provider` берёт только подготовленные задания `0.3` по
 пину реестра и режиму `prepared_provider`. Подготовленный архив
 `local_archive` проходит ту же проекцию устойчивых ID. Перед одним вызовом
 портфельной модели worker получает разрешение Trading API, после ответа отправляет
@@ -460,10 +588,12 @@ worker через Trading API. Профиль `paper-quote` читает хеш�
 обычный paper risk и котировку с наблюдением после сохранения результата.
 [Команды и исходные данные](../README.md#ai-по-расписанию-с-виртуальным-исполнением)
 
-Профиль `paper-notifications` читает из того же ledger подтверждённые
-fills через outbox, переносит в выделенный Kafka-топик
-`tradingbot.trade.filled.paper.v1` и доставляет paper-сообщения через
-отдельную группу потребителя. Фиксация смещения Kafka следует за
+В профиле `paper-notifications` сервис `trade-events-paper-fill-relay` читает
+подтверждённые fills из outbox ledger и публикует их в Kafka-топик
+`tradingbot.trade.filled.paper.v1` через промежуточную pgqueue. Профиль
+`paper-notifications-direct` публикует из outbox напрямую и подтверждает
+событие в Accounts после Kafka ACK. Сервис `notifications-paper` доставляет
+paper-сообщения через отдельную группу потребителя. Фиксация смещения Kafka следует за
 подтверждением Telegram. [Гарантии доставки](decisions/002-trade-notifications.md)
 
 Вход с устойчивым ID использует расписание `0.2`. Go проверяет активный
@@ -488,7 +618,7 @@ fills через outbox, переносит в выделенный Kafka-топ
 остаются только сверенные FIFO-исполнения, записанные к cutoff. Источник и
 комиссии передаются вместе с исходом. [Порядок запуска](../README.md#виртуальный-paper-счёт).
 
-В профиле `paper-review-cycles` локальный оркестратор получает снимок на
+В профиле `paper-review-cycles` сервис `research-paper-review` получает снимок на
 каждое окно хешированного плана и фиксирует собранный запрос в отдельном
 томе журнала. Go отслеживает принятый триггер в PostgreSQL. Повтор после
 сбоя использует сохранённые байты, а более поздний срез уже обработанного
@@ -616,10 +746,20 @@ trust boundary. Kubernetes/service mesh не требуются текущим s
 
 ## Независимые обновления
 
-TradingAgents — библиотека внутри нашего research service. Репозиторий остаётся
-clean checkout, адаптер находится в `services/research/tradingbot/adapters/tradingagents.py`.
-Service artifact фиксирует exact source SHA, Python lock hash и contract version.
-Go consumer знает наш protocol; имена upstream Python functions для него закрыты.
+Research worker запускает движок TradingAgents 1.0.1 из чистого checkout
+через Node.js. Адаптер `tradingagents_worker` обменивается ограниченными
+JSONL-сообщениями с локальным дочерним процессом. Для архивного прогона Python
+проверяет SHA и видимость записей к `as_of`, передаёт только проекцию нужной
+бумаги и фиксирует часы движка. В движке доступен только внедрённый модельный
+клиент. Перед каждым вызовом Python получает durable permit и сохраняет
+квитанцию через Trading API. В профиле `prepared_provider` клиент модели из
+того же релиза делает один структурированный вызов по всему портфелю.
+
+Образ фиксирует SHA upstream, хеши npm и Python lock, хеш скомпилированного
+движка, версию Node.js и версию адаптера. Go принимает существующие версии
+результата `0.2`, `0.3` и `0.4`.
+Команда `upstream-report` отдельно запускает официальный CLI для ручных отчётов.
+[Процедура обновления](upstream-updates.md#обновление-research-worker).
 
 Обновление проходит так:
 

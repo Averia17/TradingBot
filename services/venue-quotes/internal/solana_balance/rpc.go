@@ -194,7 +194,7 @@ func (client *Client) checkGenesis(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if hash != mainnetGenesisHash {
+	if hash != client.genesis {
 		return ErrUnavailable
 	}
 	return nil

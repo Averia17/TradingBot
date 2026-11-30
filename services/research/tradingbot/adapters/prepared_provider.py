@@ -2,22 +2,26 @@
 
 import hashlib
 import json
+import os
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, LLMResult
+from langchain_core.runnables import RunnableLambda
 from langsmith import tracing_context
 from pydantic import Field
 
-from tradingbot.adapters.offline import Identifier, IdentityOfflineJob, _verified_upstream
-from tradingbot.adapters.tradingagents import research_config
+from tradingbot.adapters.offline import Identifier, IdentityOfflineJob
+from tradingbot.adapters.tradingagents_worker import configured_runtime, run_engine_bridge
 from tradingbot.budget import CallBudget, CallBudgetExceeded
-from tradingbot.contracts import Contract, DecisionBatch
+from tradingbot.contracts import DECIMAL_PATTERN, Contract, DecisionBatch
 from tradingbot.llm_usage import LLMCall
 from tradingbot.prepared_analysis import build_prepared_reports
 from tradingbot.research import create_decisions
@@ -26,6 +30,7 @@ from tradingbot.snapshots import ArchiveReference
 
 _OPENAI_ENDPOINT = "https://api.openai.com/v1"
 _MAX_REQUEST_SECONDS = 60
+_REASONING_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "provider-default"}
 
 
 class ProviderConfig(Contract):
@@ -87,10 +92,117 @@ class _LeasedBudget(CallBudget):
             raise RuntimeError("prepared-provider research requires a completed usage receipt")
 
 
-def _create_model(config: dict, *, callbacks: list, timeout: float):
-    from tradingagents.llm_clients import create_tier_client
+def _chatgpt_auth_file() -> Path:
+    filename = "chatgpt-auth.json"
+    if home := os.environ.get("TRADINGAGENTS_HOME"):
+        path = Path(home) / filename
+        if not path.is_absolute():
+            raise ValueError("TRADINGAGENTS_HOME must be absolute")
+    else:
+        path = Path.home() / ".tradingagents" / filename
+        if not path.exists():
+            path = Path.home() / ".tauric" / "tradingagents" / filename
+    if not path.is_file():
+        raise ValueError("TradingAgents ChatGPT sign-in is missing. Run tradingbot provider-login.")
+    return path
 
-    return create_tier_client(config, "deep", callbacks=callbacks, timeout=timeout).get_llm()
+
+def _provider_response(result: dict) -> LLMResult:
+    usage = result.get("usage", {})
+    if not isinstance(usage, dict):
+        raise ValueError("TradingAgents returned invalid model usage")
+    input_tokens, output_tokens = usage.get("inputTokens"), usage.get("outputTokens")
+    usage_metadata = None
+    # The upstream client uses zero as a placeholder when no usage was reported.
+    # This request always has a nonempty prompt and a completed text response.
+    if all(type(count) is int and count > 0 for count in (input_tokens, output_tokens)):
+        usage_metadata = {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": input_tokens + output_tokens,
+            "input_token_details": {
+                target: usage[source]
+                for source, target in (("cacheReadTokens", "cache_read"), ("cacheWriteTokens", "cache_creation"))
+                if type(usage.get(source)) is int
+            },
+            "output_token_details": (
+                {"reasoning": usage["reasoningTokens"]}
+                if type(usage.get("reasoningTokens")) is int else {}
+            ),
+        }
+    return LLMResult(generations=[[ChatGeneration(message=AIMessage(
+        content="", usage_metadata=usage_metadata,
+    ))]])
+
+
+class _PreparedProviderModel:
+    def __init__(self, config: dict, budget: _LeasedBudget, timeout: float):
+        self.config = config
+        self.budget = budget
+        self.timeout = timeout
+
+    def with_structured_output(self, schema):
+        return RunnableLambda(lambda prompt: self._invoke(schema, prompt))
+
+    def _invoke(self, schema, prompt):
+        provider = self.config["llm_provider"]
+        request = {
+            "provider": provider,
+            "model": self.config["deep_think_llm"],
+            "system": prompt[0]["content"],
+            "prompt": prompt[1]["content"],
+            "schema": schema.model_json_schema(mode="serialization"),
+            "reasoning": self.config["reasoning_effort"],
+            "timeout_ms": max(1, int(self.timeout * 1_000)),
+            "max_output_tokens": self.config["max_output_tokens"],
+        }
+        env = {}
+        if provider == "chatgpt":
+            request["chatgpt_auth_path"] = str(_chatgpt_auth_file())
+        elif key := os.environ.get("OPENAI_API_KEY", "").strip():
+            env["OPENAI_API_KEY"] = key
+        else:
+            raise ValueError("Set OPENAI_API_KEY for the selected provider")
+
+        run_id = uuid4()
+        admitted = False
+
+        def authorize(call):
+            nonlocal admitted
+            if call != {"kind": "authorize_model_call"}:
+                raise ValueError("TradingAgents requested an unsupported operation")
+            self.budget.on_chat_model_start(None, [], run_id=run_id)
+            admitted = True
+            return {"authorized": True}
+
+        try:
+            result = run_engine_bridge(
+                "provider.mjs", request, authorize,
+                ensure_active=self.budget._ensure_active, timeout=self.timeout, env=env,
+            )
+            if not admitted:
+                raise RuntimeError("TradingAgents did not request authorization to call the model")
+            response = _provider_response(result)
+        except Exception as exc:
+            if admitted:
+                self.budget.on_llm_error(exc, run_id=run_id)
+            raise
+
+        self.budget.on_llm_end(response, run_id=run_id)
+        proposal = json.loads(result["text"])
+        validated = schema.model_validate(proposal)
+        if any(
+            not isinstance(intent["notional_usd"], str)
+            or re.fullmatch(DECIMAL_PATTERN, intent["notional_usd"]) is None
+            for intent in proposal["intents"]
+        ):
+            raise ValueError("TradingAgents returned a noncanonical notional")
+        return validated
+
+
+def _create_model(config: dict, *, callbacks: list, timeout: float):
+    (budget,) = callbacks
+    return _PreparedProviderModel(config, budget, timeout)
 
 
 def analyze_prepared_provider(
@@ -120,23 +232,17 @@ def analyze_prepared_provider(
     if snapshot.source_mode != "local_archive":
         raise ValueError("prepared-provider research requires a local archive")
     reports = build_prepared_reports(snapshot, job.requested_symbols)
-    upstream_version, upstream_sha = _verified_upstream()
-    settings = provider_config.model_dump()
-    with TemporaryDirectory(prefix="tradingbot-prepared-") as runtime, tracing_context(enabled=False):
-        config = research_config(Path(runtime), settings | {
-            "quick_think_llm": provider_config.deep_think_llm,
-            "quick_think_provider": provider_config.llm_provider,
-            "deep_think_provider": provider_config.llm_provider,
-            "backend_url": _OPENAI_ENDPOINT,
-            "quick_think_backend_url": None,
-            "deep_think_backend_url": None,
-        })
-        stable_config = {
-            key: value for key, value in config.items()
-            if key not in {"results_dir", "data_cache_dir", "memory_log_path"}
-        }
+    upstream = configured_runtime()
+    reasoning = os.environ.get("TRADINGAGENTS_OPENAI_REASONING_EFFORT", "provider-default")
+    if reasoning not in _REASONING_LEVELS:
+        raise ValueError("Invalid TRADINGAGENTS_OPENAI_REASONING_EFFORT")
+    config = provider_config.model_dump() | {
+        "backend_url": _OPENAI_ENDPOINT, "reasoning_effort": reasoning, "llm_max_retries": 0,
+        "max_output_tokens": 1_500 if provider_config.llm_provider == "openai" else 32_000,
+    }
+    with tracing_context(enabled=False):
         config_hash = hashlib.sha256(json.dumps(
-            {"analysis_mode": job.analysis_mode, "config": stable_config},
+            {"analysis_mode": job.analysis_mode, "config": config},
             sort_keys=True, separators=(",", ":"), allow_nan=False,
         ).encode()).hexdigest()
         budget = _LeasedBudget(provider_config, ensure_active, authorize_call, record_call)
@@ -164,8 +270,8 @@ def analyze_prepared_provider(
                 "policy_version": job.policy_version,
                 "data_manifest": job.data_manifest.model_dump(mode="json"),
                 "worker_version": version("self-custody-ai-trader"),
-                "upstream_version": upstream_version,
-                "upstream_sha": upstream_sha,
+                "upstream_version": upstream.version,
+                "upstream_sha": upstream.commit,
                 "config_sha256": config_hash,
                 "model_id": provider_config.deep_think_llm,
                 "model_provider": provider_config.llm_provider,

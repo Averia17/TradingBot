@@ -26,25 +26,31 @@ import (
 func main() {
 	requeue := flag.Int64("requeue-task", 0, "requeue a failed trade outbox task by ID and exit")
 	paperLedger := flag.Bool("paper-ledger", false, "relay authoritative virtual paper fills from Accounts")
+	paperLedgerDirect := flag.Bool("paper-ledger-direct", false, "publish paper fills from Accounts directly to Kafka; requires a fresh setup or fully drained legacy queue")
 	paperAccount := flag.Bool("paper-account", false, "relay authoritative paper account events and publish account heads")
 	replayAccount := flag.String("replay-paper-account", "", "republish the retained source events of one paper account and exit")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *requeue, *paperLedger, *paperAccount, *replayAccount); err != nil && ctx.Err() == nil {
+	if err := run(ctx, *requeue, *paperLedger, *paperLedgerDirect, *paperAccount, *replayAccount); err != nil && ctx.Err() == nil {
 		slog.Error("trade events stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, requeue int64, paperLedger, paperAccount bool, replayAccount string) error {
+func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, paperAccount bool, replayAccount string) error {
 	dsn := os.Getenv("TRADINGBOT_DATABASE_URL")
-	if dsn == "" && replayAccount == "" {
-		return errors.New("TRADINGBOT_DATABASE_URL is required")
-	}
+	fillMode := paperLedger || paperLedgerDirect
 	accountMode := paperAccount || replayAccount != ""
-	if accountMode && (paperLedger || requeue != 0 || paperAccount && replayAccount != "") {
+	if accountMode && (fillMode || requeue != 0 || paperAccount && replayAccount != "") ||
+		paperLedgerDirect && (paperLedger || requeue != 0) {
 		return errors.New("trade-events relay and maintenance modes are mutually exclusive")
+	}
+	if paperLedgerDirect && dsn != "" {
+		return errors.New("-paper-ledger-direct requires an unset TRADINGBOT_DATABASE_URL; drain any legacy queue before switching")
+	}
+	if dsn == "" && !paperLedgerDirect && replayAccount == "" {
+		return errors.New("TRADINGBOT_DATABASE_URL is required")
 	}
 	if requeue != 0 {
 		if requeue < 0 {
@@ -57,11 +63,11 @@ func run(ctx context.Context, requeue int64, paperLedger, paperAccount bool, rep
 		return err
 	}
 	address := os.Getenv("TRADINGBOT_TEST_EXCHANGE_ADDR")
-	if paperLedger && (address != "" || kafkaConfig.Topic != fill_event.PaperTopic) {
-		return errors.New("-paper-ledger requires the dedicated paper topic and an unset TRADINGBOT_TEST_EXCHANGE_ADDR")
+	if fillMode && (address != "" || kafkaConfig.Topic != fill_event.PaperTopic) {
+		return errors.New("paper fill relay requires the dedicated paper topic and an unset TRADINGBOT_TEST_EXCHANGE_ADDR")
 	}
-	if !paperLedger && kafkaConfig.Topic == fill_event.PaperTopic {
-		return errors.New("dedicated paper topic requires -paper-ledger")
+	if !fillMode && kafkaConfig.Topic == fill_event.PaperTopic {
+		return errors.New("dedicated paper topic requires -paper-ledger or -paper-ledger-direct")
 	}
 	if accountMode && (address != "" || kafkaConfig.Topic != outbox.PaperAccountTopic) {
 		return errors.New("paper account relay and replay require the dedicated portfolio account topic and an unset TRADINGBOT_TEST_EXCHANGE_ADDR")
@@ -77,7 +83,7 @@ func run(ctx context.Context, requeue int64, paperLedger, paperAccount bool, rep
 		}
 	}
 	var paperSource *outbox.PaperSource
-	if paperLedger || accountMode {
+	if fillMode || accountMode {
 		paperSource, err = loadPaperSource()
 		if err != nil {
 			return err
@@ -102,6 +108,11 @@ func run(ctx context.Context, requeue int64, paperLedger, paperAccount bool, rep
 		}
 		slog.Info("paper account replay published", "account_id", replayAccount, "events", count)
 		return nil
+	}
+	if paperLedgerDirect {
+		cancel()
+		slog.Info("direct paper fill relay started", "topic", kafkaConfig.Topic)
+		return outbox.RelayPaperFillsDirect(ctx, producer, paperSource)
 	}
 	queue, err := outbox.Open(startup, dsn)
 	if err != nil {

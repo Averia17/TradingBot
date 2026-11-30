@@ -6,7 +6,10 @@
     "SHA256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "Quantity": {"type": "string", "pattern": "^[1-9][0-9]{0,37}$"},
     "Side": {"enum": ["BUY", "SELL"]},
-    "Execution": {"enum": ["fill", "reject", "timeout", "partial", "jupiter_fixture"]},
+    "Execution": {
+      "description": "Historical jupiter_fixture documents remain readable. Paper execution accepts fill, reject, timeout and partial.",
+      "enum": ["fill", "reject", "timeout", "partial", "jupiter_fixture"]
+    },
     "Intent": {
       "type": "object",
       "additionalProperties": false,

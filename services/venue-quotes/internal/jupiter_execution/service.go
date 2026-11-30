@@ -35,12 +35,15 @@ type Receipt struct {
 type record struct {
 	Receipt
 	approvalHash string
+	expectation  *solana_balance.SettlementExpectation
+	settlement   *solana_balance.Settlement
 }
 
 type journal interface {
 	lookup(context.Context, string, string) (record, error)
 	claim(context.Context, record) (record, bool, error)
 	observe(context.Context, record, jupiter.ExecuteObservation, time.Time) (record, error)
+	saveSettlement(context.Context, record, solana_balance.Settlement) (solana_balance.Settlement, error)
 }
 
 type executor interface {
@@ -50,6 +53,7 @@ type executor interface {
 type chain interface {
 	CheckSubmission(context.Context, string, uint64) error
 	TransactionStatus(context.Context, string) (solana_balance.TransactionStatus, error)
+	ObserveSettlement(context.Context, string, solana_balance.SettlementExpectation) (solana_balance.Settlement, error)
 	Invalidate()
 }
 
@@ -90,6 +94,13 @@ func (service *Service) Submit(ctx context.Context, request Request) (Receipt, e
 	if !errors.Is(err, ErrNotFound) {
 		return Receipt{}, err
 	}
+	if approval.Settlement == nil {
+		// A legacy authorization can replay a durable claim but cannot create one.
+		return Receipt{}, ErrUnauthorized
+	}
+	if !approval.Settlement.MatchesSignedTransaction(request.SignedTransaction, transaction.Signature, approval.Owner) {
+		return Receipt{}, ErrInvalid
+	}
 	if !time.Now().Before(approval.ExpiresAt) {
 		return Receipt{}, ErrExpired
 	}
@@ -112,6 +123,7 @@ func (service *Service) Submit(ctx context.Context, request Request) (Receipt, e
 			LastValidBlockHeight: approval.LastValidBlockHeight, ProviderStatus: "unknown", ClaimedAt: now,
 		},
 		approvalHash: approvalHash,
+		expectation:  approval.Settlement,
 	})
 	if err != nil {
 		return Receipt{}, err
@@ -139,7 +151,7 @@ func (service *Service) Submit(ctx context.Context, request Request) (Receipt, e
 }
 
 func (service *Service) Receipt(ctx context.Context, intentID string) (Receipt, error) {
-	if !validID(intentID) {
+	if !ValidID(intentID) {
 		return Receipt{}, ErrInvalid
 	}
 	attempt, err := service.journal.lookup(ctx, service.owner, intentID)
@@ -154,6 +166,30 @@ func (service *Service) Receipt(ctx context.Context, intentID string) (Receipt, 
 		}
 	}
 	return attempt.Receipt, nil
+}
+
+// Settlement verifies the finalized ledger evidence against the authorization
+// saved before submission, using the original signature even after a timeout.
+func (service *Service) Settlement(ctx context.Context, intentID string) (solana_balance.Settlement, error) {
+	if !ValidID(intentID) {
+		return solana_balance.Settlement{}, ErrInvalid
+	}
+	attempt, err := service.journal.lookup(ctx, service.owner, intentID)
+	if err != nil {
+		return solana_balance.Settlement{}, err
+	}
+	if attempt.expectation == nil {
+		return solana_balance.Settlement{}, ErrUnverifiable
+	}
+	if attempt.settlement != nil {
+		return *attempt.settlement, nil
+	}
+	observed, err := service.chain.ObserveSettlement(ctx, attempt.Signature, *attempt.expectation)
+	if err != nil {
+		return solana_balance.Settlement{}, err
+	}
+	service.chain.Invalidate()
+	return service.journal.saveSettlement(ctx, attempt, observed)
 }
 
 func (attempt record) match(approvalHash string) (Receipt, error) {

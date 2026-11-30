@@ -81,7 +81,7 @@ def enqueue(origin, label, archive_root=None):
     return job
 
 
-def completed_result(origin, job):
+def completed_result(origin, job, *, result_version="0.2"):
     path = f"{JOBS}/{job['job_id']}/result"
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
@@ -99,7 +99,7 @@ def completed_result(origin, job):
     else:
         raise RuntimeError(f"timed out waiting for research job {job['job_id']}")
     result = receipt["result"]
-    checked(result["result_schema_version"] == "0.2", "unexpected result version")
+    checked(result["result_schema_version"] == result_version, "unexpected result version")
     checked(
         result["batch"]["portfolio_snapshot_id"] == job["portfolio"]["snapshot_id"],
         "snapshot mismatch",
@@ -347,9 +347,9 @@ def write_paper_entry_plan(root, account_id, first):
     )
 
 
-def check_paper_relay(compose, account_id):
+def check_paper_relay(compose, account_id, *, build):
     profile = ("--profile", "paper-notifications")
-    compose(*profile, "up", "-d", "--build", "paper-fill-relay")
+    compose(*profile, "up", "-d", "--build" if build else "--no-build", "trade-events-paper-fill-relay")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         offset = compose(
@@ -378,7 +378,68 @@ def check_paper_relay(compose, account_id):
     )
 
 
-def check_scheduled_paper(compose, origin, root, env):
+def write_identity_entry_plan(root, account_id, first, registry):
+    def put(name, value):
+        raw = json.dumps(value).encode()
+        path = root / name
+        path.write_bytes(raw)
+        path.chmod(0o644)
+        return {"ref": name, "sha256": hashlib.sha256(raw).hexdigest()}
+
+    entry_root = ROOT / "services/research/examples/entry-cycles"
+    selection_root = ROOT / "services/research/examples/selection"
+    sample_job = json.loads((selection_root / "identity-request.json").read_bytes())
+    sample_at = datetime.fromisoformat(sample_job["portfolio"]["as_of"])
+    screening = json.loads((entry_root / "identity-screening.json").read_bytes())
+    marks = json.loads((entry_root / "marks.json").read_bytes())
+    occurrences = []
+    for number, at in enumerate((first, first + timedelta(seconds=20)), 1):
+        market = json.loads((selection_root / "identity-market.json").read_bytes())
+        for record in market["records"]:
+            for field in ("event_time", "available_at", "ingested_at"):
+                recorded = datetime.fromisoformat(record[field])
+                record[field] = (recorded + (at - sample_at)).isoformat()
+            if record["kind"] == "listing":
+                record["payload"]["effective_at"] = record["event_time"]
+        manifest = put(f"entry-market-{number}.json", market)
+        observed = (at - timedelta(seconds=5)).isoformat()
+        occurrences.append(
+            {
+                "scheduled_at": at.isoformat(),
+                "max_lateness_seconds": 60,
+                "marks": put(
+                    f"entry-marks-{number}.json",
+                    [mark | {"at": observed, "available_at": observed} for mark in marks],
+                ),
+                "screening": put(
+                    f"entry-screening-{number}.json", screening | {"data_manifest": manifest}
+                ),
+            }
+        )
+    tape = json.loads((entry_root / "identity-tape.json").read_bytes())
+    tape.update(account_id=account_id, identity_registry_sha256=registry["sha256"])
+    (observation,) = tape["observations"]
+    quote_at = first + timedelta(seconds=25)
+    observation["available_at"] = (quote_at + timedelta(milliseconds=1)).isoformat()
+    observation["quote"].update(
+        identity_registry_sha256=registry["sha256"],
+        observed_at=quote_at.isoformat(),
+        expires_at=(quote_at + timedelta(seconds=30)).isoformat(),
+    )
+    tape_pin = put("identity-tape.json", tape)
+    plan = json.loads((ROOT / "contracts/valid-paper-identity-entry-cycle-plan.json").read_bytes())
+    policy = json.loads((ROOT / "contracts/valid-paper-policy.json").read_bytes())
+    plan.update(
+        account_id=account_id,
+        identity_registry=registry,
+        quote_tape=tape_pin,
+        policy=put("policy.json", policy),
+        occurrences=occurrences,
+    )
+    return put("entry-plan.json", plan), tape_pin
+
+
+def check_scheduled_paper(compose, origin, root, env, registry):
     def sql(query):
         return compose(
             "exec", "-T", "postgres", "psql", "-U", "research_control", "-d", "tradingbot",
@@ -408,45 +469,34 @@ def check_scheduled_paper(compose, origin, root, env):
     )
     # Use the same clock as durable job admission.
     first = datetime.fromisoformat(sql("SELECT clock_timestamp()::text")) + timedelta(seconds=12)
-    plan, tape = write_paper_entry_plan(root, account_id, first)
-    quote_root = root / "quotes"
-    quote_root.mkdir()
-    quote_root.chmod(0o777)
+    plan, tape = write_identity_entry_plan(root, account_id, first, registry)
     env.update(
         TRADINGBOT_PAPER_ACCOUNT_ID=account_id,
         TRADINGBOT_PAPER_CONFIG_DIR=str(root),
-        TRADINGBOT_PAPER_QUOTES_DIR=str(quote_root),
         TRADINGBOT_PAPER_ENTRY_PLAN_REF=plan["ref"],
         TRADINGBOT_PAPER_ENTRY_PLAN_SHA256=plan["sha256"],
         TRADINGBOT_PAPER_QUOTE_TAPE_SHA256=tape["sha256"],
     )
-    compose(
-        "--profile", "paper-entry", "--profile", "paper-quote", "--profile", "paper",
-        "up", "-d", "--no-build", "paper-entry", "paper-quote", "orders",
-    )
+    compose("--profile", "paper", "up", "-d", "--no-build", "--pull", "never")
     initial = await_dispatch(lambda rows: bool(rows))
     checked(len(initial) == 1, "did not observe first admission before the second window")
     compose(
-        "--profile", "paper-entry", "up", "-d", "--no-build", "--no-deps", "--force-recreate",
-        "paper-entry",
+        "--profile", "paper", "up", "-d", "--no-build", "--no-deps", "--force-recreate",
+        "research-paper-entry",
     )
     finished = await_dispatch(lambda rows: len(rows) == 2 and all(row["status"] for row in rows))
     checked(finished[0]["job_id"] == initial[0]["job_id"], "entry restart changed the first job")
     for number, row in enumerate(finished, 1):
         job = request(origin, f"{JOBS}/{row['job_id']}", 200)["request"]
-        receipt = completed_result(origin, job)
+        receipt = completed_result(origin, job, result_version="0.3")
         checked(
             row["status"] == "hold"
             and receipt["result"]["metadata"]["provenance"]["data_manifest"]["ref"]
-            == f"entry-market-{number}.json",
+            == f"entry-market-{number}.json"
+            and receipt["result"]["metadata"]["provenance"]["identity_registry"] == registry,
             "scheduled paper result did not acknowledge HOLD from the pinned archive",
         )
     checked(request(origin, account_path, 200) == account, "scheduled HOLD changed paper balances")
-    checked(not list(quote_root.iterdir()), "quote producer published a pin for a HOLD")
-    quote_process = compose(
-        "--profile", "paper-quote", "ps", "-q", "--status", "running", "paper-quote", capture=True
-    ).strip()
-    checked(quote_process, "packaged account quote producer is not running")
     return finished
 
 
@@ -475,7 +525,19 @@ def main():
     )
     args = parser.parse_args()
     project = f"tradingbot-smoke-{uuid4().hex[:10]}"
-    env = os.environ | {"TRADINGBOT_CONTROL_PORT": str(free_port())}
+    selection_root = ROOT / "services/research/examples/selection"
+    registry_path = selection_root / "identity-registry.json"
+    registry_data = json.loads(registry_path.read_bytes())
+    for entry in registry_data["entries"]:
+        entry.update(available_at="2000-01-01T00:00:00Z", effective_at="2000-01-01T00:00:00Z")
+    registry_raw = json.dumps(registry_data).encode()
+    registry = {"ref": registry_path.name, "sha256": hashlib.sha256(registry_raw).hexdigest()}
+    env = os.environ | {
+        "COMPOSE_PROFILES": "",
+        "TRADINGBOT_CONTROL_PORT": str(free_port()),
+        "TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF": registry["ref"],
+        "TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256": registry["sha256"],
+    }
     images = {
         name: env.setdefault(
             variable,
@@ -486,6 +548,7 @@ def main():
             ("research", "TRADINGBOT_RESEARCH_IMAGE"),
             ("evaluation", "TRADINGBOT_EVALUATION_IMAGE"),
             ("paper-entry", "TRADINGBOT_PAPER_ENTRY_IMAGE"),
+            ("trade-events", "TRADINGBOT_TRADE_EVENTS_IMAGE"),
         )
     }
     original = images["research"]
@@ -501,11 +564,37 @@ def main():
         return docker("image", "inspect", "--format", "{{.Id}}", tag, capture=True).strip()
 
     try:
+        workers = {
+            "research-offline": "research-worker-offline",
+            "paper": "research-worker-identity",
+            "paper-legacy": "research-worker-archive",
+            "research-identity": "research-worker-identity",
+            "research-provider": "research-worker-provider",
+        }
+        canonical_paper = {
+            "research-worker-identity", "research-paper-entry", "trading-api-paper-orders-identity",
+        }
+        legacy_paper = {
+            "research-worker-archive", "research-paper-entry", "trading-api-paper-orders",
+            "trading-api-paper-quote-pin", "trading-api-paper-review",
+        }
+        paper_processes = canonical_paper | legacy_paper | {"research-paper-review"}
+        paper_profiles = {"paper": canonical_paper, "paper-legacy": legacy_paper}
+        for profile, worker in workers.items():
+            services = set(compose("--profile", profile, "config", "--services", capture=True).splitlines())
+            checked(
+                services.intersection(workers.values()) == {worker},
+                f"{profile} enables unexpected research workers",
+            )
+            if profile in paper_profiles:
+                checked(
+                    services.intersection(paper_processes) == paper_profiles[profile],
+                    f"{profile} enables unexpected paper processes",
+                )
         if not args.skip_build:
-            compose("--profile", "evaluation", "--profile", "paper-entry", "build")
+            compose("--profile", "research-offline", "--profile", "evaluation", "--profile", "paper", "build")
         compose(
-            "--profile", "paper", "--profile", "paper-entry", "--profile", "paper-quote",
-            "--profile", "paper-review-cycles",
+            "--profile", "paper", "--profile", "paper-legacy", "--profile", "paper-review-cycles",
             "config", "--quiet",
         )
         for binary, arguments in (
@@ -545,7 +634,10 @@ def main():
             packaged_review_schema == json.loads(review_plan_schema.read_text(encoding="utf-8")),
             "packaged review cycle schema differs from the published contract",
         )
-        compose("up", "-d", "--wait", "--wait-timeout", "60", "--no-build", "postgres", "accounts", "trading-api")
+        compose(
+            "up", "-d", "--wait", "--wait-timeout", "60", "--no-build",
+            "postgres", "trading-api-accounts", "trading-api",
+        )
         capabilities = request(origin, "/v1/capabilities", 200)
         checked(capabilities["research_job_call_budget"], "missing durable budget capability")
         checked(capabilities["research_call_usage"], "missing durable model usage capability")
@@ -575,7 +667,7 @@ def main():
             request(origin, paper_path, 503, timeout=8)
             reject_incompatible_result(origin)
         finally:
-            compose("up", "-d", "--wait", "--wait-timeout", "60", "--no-build", "accounts")
+            compose("up", "-d", "--wait", "--wait-timeout", "60", "--no-build", "trading-api-accounts")
         checked(request(origin, paper_path, 200) == paper_account, "accounts state changed after restarting its database")
         paper_health = json.loads(
             compose(
@@ -588,7 +680,7 @@ def main():
             and paper_health["pipeline"]["fill_relay"]["pending_fills"] == 1,
             "paper pipeline check did not report its pending fill",
         )
-        check_paper_relay(compose, paper_account["account_id"])
+        check_paper_relay(compose, paper_account["account_id"], build=not args.skip_build)
         daily_budget = json.loads(
             compose("exec", "-T", "trading-api", "research-budget", "show", capture=True)
         )
@@ -599,7 +691,7 @@ def main():
         trading_api_id = compose("ps", "-q", "trading-api", capture=True).strip()
         database_id = compose("ps", "-q", "postgres", capture=True).strip()
         initial_job = enqueue(origin, "before")
-        compose("up", "-d", "--no-build", "--no-deps", "research")
+        compose("up", "-d", "--no-build", "--no-deps", "research-worker-offline")
         initial_result = completed_result(origin, initial_job)
 
         # Exercise artifact replacement with a different image identity and the same protocol.
@@ -615,15 +707,15 @@ def main():
             image_id(original) != image_id(candidate), "candidate image identity did not change"
         )
         evaluation_id = image_id(images["evaluation"])
-        compose("stop", "research")
+        compose("--profile", "research-offline", "stop", "research-worker-offline")
         queued = enqueue(origin, "replacement")
         env["TRADINGBOT_RESEARCH_IMAGE"] = candidate
-        compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "research")
+        compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "research-worker-offline")
         candidate_result = completed_result(origin, queued)
-        compose("stop", "research")
+        compose("--profile", "research-offline", "stop", "research-worker-offline")
         queued_again = enqueue(origin, "rollback")
         env["TRADINGBOT_RESEARCH_IMAGE"] = original
-        compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "research")
+        compose("up", "-d", "--no-build", "--no-deps", "--force-recreate", "research-worker-offline")
         completed_result(origin, queued_again)
         checked(
             compose("ps", "-q", "trading-api", capture=True).strip() == trading_api_id,
@@ -646,14 +738,20 @@ def main():
             request(origin, paper_path, 200) == paper_account,
             "paper account changed after worker rollback",
         )
-        compose("stop", "research")
+        compose("--profile", "research-offline", "stop", "research-worker-offline")
         with tempfile.TemporaryDirectory(prefix="tradingbot-paper-archive-") as scratch:
             archive_root = Path(scratch)
             archive_root.chmod(0o755)
-            env["TRADINGBOT_PAPER_ARCHIVE_DIR"] = str(archive_root)
+            env.update(
+                TRADINGBOT_PAPER_ARCHIVE_DIR=str(archive_root),
+                TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR=str(archive_root),
+            )
+            registry_file = archive_root / registry["ref"]
+            registry_file.write_bytes(registry_raw)
+            registry_file.chmod(0o644)
             archive_job = enqueue(origin, "paper-profile", archive_root)
             try:
-                compose("--profile", "paper", "up", "-d", "--no-build", "paper-research")
+                compose("--profile", "paper-legacy", "up", "-d", "--no-build", "research-worker-archive")
                 archive_receipt = completed_result(origin, archive_job)
                 archive_result = archive_receipt["result"]
                 checked(
@@ -666,12 +764,12 @@ def main():
                 recorded_calls = check_research_call_usage(
                     compose, archive_root, archive_job, archive_receipt
                 )
-                scheduled_paper = check_scheduled_paper(compose, origin, archive_root, env)
             finally:
-                compose(
-                    "--profile", "paper", "--profile", "paper-entry", "--profile", "paper-quote",
-                    "stop", "paper-research", "orders", "paper-entry", "paper-quote",
-                )
+                compose("--profile", "paper-legacy", "stop", "research-worker-archive")
+            try:
+                scheduled_paper = check_scheduled_paper(compose, origin, archive_root, env, registry)
+            finally:
+                compose("--profile", "paper", "stop", *sorted(canonical_paper))
         compose("--profile", "evaluation", "run", "--rm", "--pull", "never", "evaluation")
         evaluation = json.loads(
             compose(
@@ -701,7 +799,15 @@ def main():
             )
         )
         observed = initial_result["result"]["metadata"]["provenance"]
-        checked(provenance["upstream_sha"] == observed["upstream_sha"], "upstream commit mismatch")
+        engine_pin = json.loads(
+            (ROOT / "services/research/tradingbot/tradingagents_worker_lock.json").read_bytes()
+        )
+        checked(
+            provenance["upstream_sha"] == observed["upstream_sha"] == engine_pin["source_commit"]
+            and provenance["upstream_version"] == observed["upstream_version"] == engine_pin["ref"].removeprefix("v")
+            and provenance["package_lock_sha256"] == engine_pin["package_lock_sha256"],
+            "worker result and image must use the pinned TradingAgents engine",
+        )
         checked(
             provenance["worker_version"] == observed["worker_version"], "worker version mismatch"
         )
@@ -727,8 +833,8 @@ def main():
         )
     finally:
         compose(
-            "--profile", "evaluation", "--profile", "paper", "--profile", "paper-entry",
-            "--profile", "paper-quote", "--profile", "paper-review-cycles",
+            "--profile", "research-offline", "--profile", "evaluation", "--profile", "paper",
+            "--profile", "paper-legacy", "--profile", "paper-review-cycles",
             "--profile", "paper-notifications", "down", "--volumes",
         )
 

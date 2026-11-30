@@ -1,0 +1,213 @@
+package jupiter_verify
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"slices"
+	"strconv"
+	"time"
+
+	solana "github.com/solana-foundation/solana-go/v2"
+
+	"tradingbot/venue-quotes/internal/jupiter"
+	"tradingbot/venue-quotes/internal/quotes"
+	"tradingbot/venue-quotes/internal/solana_balance"
+)
+
+// NVDAxCLMMProfile pins a single authorized account and lookup layout, the
+// observed Token-2022 mint configuration and the owner's compute ceilings.
+type NVDAxCLMMProfile struct {
+	MessageLayoutSHA256 string                                   `json:"message_layout_sha256"`
+	MintDataSHA256      string                                   `json:"mint_data_sha256"`
+	LoadedAddresses     solana_balance.SettlementLoadedAddresses `json:"loaded_addresses"`
+	ComputeBudgetCaps   ComputeBudgetCaps                        `json:"compute_budget_caps"`
+}
+
+type nvdaSigningChain interface {
+	SigningPreflight
+	ResolveLookupTables(context.Context, solana.Message) (solana_balance.LookupTableResolution, error)
+	XStockTransferPolicy(context.Context, string) (solana_balance.XStockTransferPolicy, error)
+}
+
+// NVDAxMessageLayoutSHA256 excludes only the recent blockhash and instruction
+// payloads. Economic arguments and discriminators are checked separately.
+func NVDAxMessageLayoutSHA256(message solana.Message) (string, error) {
+	if message.GetVersion() != solana.MessageVersionV0 || message.IsResolved() || message.Sanitize() != nil {
+		return "", errors.New("invalid unresolved Jupiter v0 message")
+	}
+	message.RecentBlockhash = solana.Hash{}
+	message.Instructions = slices.Clone(message.Instructions)
+	for i := range message.Instructions {
+		message.Instructions[i].Data = nil
+	}
+	wire, err := message.MarshalBinary()
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(wire)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func verifyNVDAxForSigning(ctx context.Context, chain nvdaSigningChain, prepared jupiter.PreparedSwap, policy RoutePolicy, now time.Time) (VerifiedSwap, error) {
+	inputAmount, quoted, floor, err := verifyTerms(prepared, policy, now)
+	if err != nil {
+		return VerifiedSwap{}, err
+	}
+	if prepared.AssetMint != solana_balance.XStockNVDAMint ||
+		!((prepared.Side == "BUY" && policy.OutputDecimals == 8) || (prepared.Side == "SELL" && policy.InputDecimals == 8)) {
+		return VerifiedSwap{}, errors.New("only the NVDAx and native USDC CLMM pair is supported")
+	}
+	tx, raw, err := decodeUnsignedV0(prepared.TransactionBase64, true)
+	if err != nil {
+		return VerifiedSwap{}, err
+	}
+	message := tx.Message
+	profile := policy.NVDAxCLMM
+	layout, err := NVDAxMessageLayoutSHA256(message)
+	if err != nil || layout != profile.MessageLayoutSHA256 ||
+		message.Header.NumRequiredSignatures != 1 || message.Header.NumReadonlySignedAccounts != 0 ||
+		message.Header.NumReadonlyUnsignedAccounts != policy.ReadonlyUnsignedAccounts ||
+		len(message.AddressTableLookups) != 1 || message.AddressTableLookups[0].AccountKey != nvdaCLMMTable ||
+		!samePublicKeys(message.AccountKeys, policy.AccountKeys) || message.AccountKeys[0].String() != policy.Owner {
+		return VerifiedSwap{}, errors.New("NVDAx message differs from the authorized account layout")
+	}
+	if len(message.Instructions) != 3 {
+		return VerifiedSwap{}, errors.New("unexpected instructions in NVDAx transaction")
+	}
+	budget, err := EvaluateComputeBudget(message, profile.ComputeBudgetCaps)
+	maxFee, _ := quotes.PositiveAmount(policy.MaximumFeeLamports)
+	if err != nil || maxFee < nvdaCLMMBaseFeeLamports || budget.PriorityFeeLamports > maxFee-nvdaCLMMBaseFeeLamports ||
+		prepared.SignatureFeeLamports != strconv.Itoa(nvdaCLMMBaseFeeLamports) ||
+		prepared.PriorityFeeLamports != strconv.FormatUint(budget.PriorityFeeLamports, 10) {
+		return VerifiedSwap{}, errors.New("NVDAx compute and base fees differ from the authorized quote")
+	}
+	route := message.Instructions[2]
+	if len(route.Data) != nvdaCLMMRouteDataLength || !bytes.Equal(route.Data[:len(nvdaCLMMRoutePrefix)], nvdaCLMMRoutePrefix[:]) ||
+		binary.LittleEndian.Uint64(route.Data[16:24]) != inputAmount || binary.LittleEndian.Uint64(route.Data[24:32]) != quoted ||
+		binary.LittleEndian.Uint16(route.Data[32:34]) != prepared.SlippageBPS || route.Data[34] != 0 ||
+		!slices.Equal(route.Accounts, policy.InstructionAccounts) {
+		return VerifiedSwap{}, errors.New("NVDAx instruction differs from its approved swap and amounts")
+	}
+	resolved, err := chain.ResolveLookupTables(ctx, message)
+	if err != nil {
+		return VerifiedSwap{}, err
+	}
+	if !samePublicKeys(resolved.Writable, profile.LoadedAddresses.Writable) ||
+		!samePublicKeys(resolved.Readonly, profile.LoadedAddresses.Readonly) {
+		return VerifiedSwap{}, errors.New("NVDAx lookup-table addresses changed")
+	}
+	input, output, err := checkNVDAxCLMMAccounts(message, resolved, policy, prepared.Side)
+	if err != nil {
+		return VerifiedSwap{}, err
+	}
+	mint, err := chain.XStockTransferPolicy(ctx, solana_balance.XStockNVDAMint)
+	if err != nil {
+		return VerifiedSwap{}, err
+	}
+	if mint.MintDataSHA256 != profile.MintDataSHA256 || mint.Permissions.Paused ||
+		mint.Permissions.TransferHookProgram != nil || mint.Permissions.DefaultAccountState != "initialized" {
+		return VerifiedSwap{}, errors.New("NVDAx mint permissions or transfers differ from the authorized state")
+	}
+	return VerifiedSwap{
+		unsigned: raw, owner: policy.Owner,
+		settlement: solana_balance.SettlementExpectation{
+			InputAccount: input.String(), InputMint: policy.InputMint, InputDecimals: policy.InputDecimals,
+			OutputAccount: output.String(), OutputMint: policy.OutputMint, OutputDecimals: policy.OutputDecimals,
+			InputAmount: policy.InputAmount, MinimumOutputAmount: strconv.FormatUint(floor, 10),
+			MaximumFeeLamports: policy.MaximumFeeLamports,
+			LoadedAddresses: &solana_balance.SettlementLoadedAddresses{
+				Writable: slices.Clone(profile.LoadedAddresses.Writable), Readonly: slices.Clone(profile.LoadedAddresses.Readonly),
+			},
+		},
+	}, nil
+}
+
+func samePublicKeys(actual solana.PublicKeySlice, expected []string) bool {
+	if len(actual) != len(expected) {
+		return false
+	}
+	for i, key := range actual {
+		if key.String() != expected[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func checkNVDAxCLMMAccounts(message solana.Message, resolved solana_balance.LookupTableResolution, policy RoutePolicy, side string) (solana.PublicKey, solana.PublicKey, error) {
+	invalid := errors.New("unexpected NVDAx wallet, program, vault or tick account roles")
+	inMint, outMint := nvdaCLMMUSDC, nvdaCLMMMint
+	inProgram, outProgram := solana.TokenProgramID, solana.Token2022ProgramID
+	inVault, outVault := nvdaCLMMWritable[1], nvdaCLMMWritable[4]
+	if side == "SELL" {
+		inMint, outMint = outMint, inMint
+		inProgram, outProgram = outProgram, inProgram
+		inVault, outVault = outVault, inVault
+	}
+	owner := message.AccountKeys[0]
+	input, _, inErr := solana.FindAssociatedTokenAddressWithProgram(owner, inMint, inProgram)
+	output, _, outErr := solana.FindAssociatedTokenAddressWithProgram(owner, outMint, outProgram)
+	if inErr != nil || outErr != nil || !message.IsWritableStatic(input) || !message.IsWritableStatic(output) {
+		return solana.PublicKey{}, solana.PublicKey{}, invalid
+	}
+	type role struct {
+		key      solana.PublicKey
+		writable bool
+	}
+	// Legacy Jupiter Route, followed by the named Raydium SwapV2 CPI roles.
+	roles := []role{
+		{solana.Token2022ProgramID, false}, {owner, true}, {input, true}, {output, true}, {jupiterProgram, false},
+		{outMint, false}, {jupiterProgram, false}, {eventAuthority, false}, {jupiterProgram, false},
+		{nvdaCLMMProgram, false}, {owner, true}, {nvdaCLMMReadonly[5], false}, {nvdaCLMMWritable[0], true},
+		{input, true}, {output, true}, {inVault, true}, {outVault, true}, {nvdaCLMMWritable[3], true},
+		{solana.TokenProgramID, false}, {solana.Token2022ProgramID, false}, {solana.MemoProgramID, false},
+		{inMint, false}, {outMint, false},
+	}
+	indices := policy.InstructionAccounts
+	if len(indices) < len(roles)+2 || len(indices) > len(roles)+5 {
+		return solana.PublicKey{}, solana.PublicKey{}, invalid
+	}
+	keys := slices.Concat(message.AccountKeys, resolved.Writable, resolved.Readonly)
+	static := len(message.AccountKeys)
+	writableStatic := static - int(message.Header.NumReadonlyUnsignedAccounts)
+	match := func(index uint16, expected role) bool {
+		i := int(index)
+		if i >= len(keys) {
+			return false
+		}
+		writable := i < writableStatic || (i >= static && i < static+len(resolved.Writable))
+		return keys[i] == expected.key && writable == expected.writable
+	}
+	for i, expected := range roles {
+		if !match(indices[i], expected) {
+			return solana.PublicKey{}, solana.PublicKey{}, invalid
+		}
+	}
+	if !match(indices[len(indices)-1], role{jupiterProgram, false}) {
+		return solana.PublicKey{}, solana.PublicKey{}, invalid
+	}
+	seen := make(map[solana.PublicKey]bool, len(roles))
+	for _, expected := range roles {
+		seen[expected.key] = true
+	}
+	seen[solana.ComputeBudget] = true
+	ticks := 0
+	for _, index := range indices[len(roles) : len(indices)-1] {
+		i := int(index)
+		if i >= len(keys) || seen[keys[i]] || !match(index, role{keys[i], true}) {
+			return solana.PublicKey{}, solana.PublicKey{}, invalid
+		}
+		seen[keys[i]] = true
+		if keys[i] != nvdaCLMMWritable[2] {
+			ticks++
+		}
+	}
+	if ticks == 0 || ticks > 3 || len(seen) != len(keys) {
+		return solana.PublicKey{}, solana.PublicKey{}, invalid
+	}
+	return input, output, nil
+}

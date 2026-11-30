@@ -3,13 +3,18 @@
 import argparse
 import hashlib
 import json
+import os
+import subprocess
 import sys
+from contextlib import suppress
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from tradingbot.adapters.tradingagents import UpstreamCompatibilityError
+from tradingbot.adapters.tradingagents_cli import TradingAgentsCLIError
 from tradingbot.contracts import DecisionBatch, PortfolioSnapshot
+from tradingbot.upstream import UpstreamError
 
 
 def write_json(path: Path, value) -> None:
@@ -22,6 +27,24 @@ def save_run(output: Path, batch, reports, book, metadata) -> None:
     write_json(output / "reports.json", reports)
     write_json(output / "intents.json", batch.model_dump(mode="json"))
     write_json(output / "metadata.json", metadata)
+
+
+def _upstream_report(args) -> None:
+    from tradingbot.adapters.tradingagents_cli import run_report
+
+    args.output.mkdir(parents=True, exist_ok=False)
+    pending = args.output / ".report.json.tmp"
+    destination = args.output / "report.json"
+    try:
+        report = run_report(args.binary, model=args.model, prompt=args.prompt)
+        write_json(pending, report)
+        pending.replace(destination)
+    except BaseException:
+        with suppress(OSError):
+            pending.unlink(missing_ok=True)
+            args.output.rmdir()
+        raise
+    print(json.dumps({"report": str(destination.resolve())}))
 
 
 def analyze(args):
@@ -102,6 +125,25 @@ def _identity_pin(args) -> dict[str, str] | None:
     return {"ref": args.identity_registry_ref, "sha256": args.identity_registry_sha256}
 
 
+def _provider_login() -> int:
+    from tradingbot.adapters.tradingagents_worker import configured_runtime
+
+    runtime = configured_runtime()
+    home = Path(os.environ.get("TRADINGAGENTS_HOME") or Path.home() / ".tradingagents")
+    if not home.is_absolute():
+        raise ValueError("TRADINGAGENTS_HOME must be absolute")
+    env = {
+        name: os.environ[name]
+        for name in ("PATH", "HOME", "USERPROFILE", "SystemRoot", "WINDIR", "TMPDIR", "TMP", "TEMP")
+        if name in os.environ
+    }
+    env.update(TRADINGAGENTS_HOME=str(home), TRADINGAGENTS_NO_UPDATE_CHECK="1", TRADINGAGENTS_SYNC="off")
+    return subprocess.run(
+        [str(runtime.node), str(runtime.source / "dist/cli/main.js"), "login", "chatgpt"],
+        env=env, check=False,
+    ).returncode
+
+
 def _serve_worker(args) -> None:
     import logging
     import signal
@@ -152,7 +194,9 @@ def main(argv=None) -> int:
         "--document", choices=("decision-batch", "llm-usage", "perp-screen"),
         default="decision-batch",
     )
-    commands.add_parser("doctor", help="Show installed component versions without credentials")
+    doctor = commands.add_parser("doctor", help="Verify the pinned worker without credentials")
+    doctor.add_argument("--legacy-python", action="store_true", help="Verify the legacy analysis tools")
+    commands.add_parser("provider-login", help="Sign in the worker's pinned ChatGPT provider")
     commands.add_parser(
         "probe-engine", help="Nautilus synthetic cash/positions compatibility probe"
     )
@@ -215,6 +259,19 @@ def main(argv=None) -> int:
     prepared.add_argument("--source", action="append", nargs=2, required=True, metavar=("PATH", "SHA256"))
     prepared.add_argument("--cash-usd", default="1000", help="Cash for the virtual research portfolio")
     prepared.add_argument("--output", type=Path, required=True)
+    capture = commands.add_parser(
+        "capture-market", help="Capture a normalized HTTPS equity feed for scheduled research"
+    )
+    capture.add_argument("--archive-root", type=Path, required=True)
+    capture.add_argument("--output", required=True, help="New directory relative to the archive root")
+    capture.add_argument("--url", required=True, help="Owner-approved HTTPS normalized market source")
+    capture.add_argument("--provider", required=True, help="Source name in the pinned registry")
+    capture.add_argument("--security-id", action="append", required=True)
+    capture.add_argument("--identity-registry-ref", required=True)
+    capture.add_argument("--identity-registry-sha256", required=True)
+    capture.add_argument("--max-bar-age-seconds", type=int, required=True)
+    capture.add_argument("--manifest-ref", help="Optional existing local PIT capture manifest")
+    capture.add_argument("--manifest-sha256")
     real = commands.add_parser(
         "analyze", help="Run actual TradingAgents; requires provider API credentials"
     )
@@ -227,6 +284,13 @@ def main(argv=None) -> int:
     real.add_argument("--max-calls", type=int, default=64)
     real.add_argument("--output", type=Path, required=True)
     real.add_argument("--usage-output", type=Path, help="Write local model-callback evidence")
+    upstream_report = commands.add_parser(
+        "upstream-report", help="Run the pinned TradingAgents CLI for a standalone research report"
+    )
+    upstream_report.add_argument("--binary", type=Path, required=True)
+    upstream_report.add_argument("--model", required=True, metavar="PROVIDER/MODEL")
+    upstream_report.add_argument("--prompt", required=True)
+    upstream_report.add_argument("--output", type=Path, required=True)
     perp = commands.add_parser("perp-research", help="Select a perpetual entry for research")
     perp.add_argument("--study", type=Path, required=True)
     perp.add_argument("--screen-binary", type=Path, required=True)
@@ -258,15 +322,32 @@ def main(argv=None) -> int:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             write_json(args.output, document.model_json_schema(mode="serialization"))
         elif args.command == "doctor":
-            from tradingbot.adapters.tradingagents import check_compatibility
-
             components = {}
-            for name in ("self-custody-ai-trader", "tradingagents", "nautilus_trader"):
+            for name in ("self-custody-ai-trader", "nautilus_trader"):
                 try:
                     components[name] = version(name)
                 except PackageNotFoundError:
                     components[name] = "not installed"
-            components["tradingagents_adapter"] = check_compatibility()
+            if args.legacy_python:
+                from tradingbot.adapters.tradingagents import check_compatibility
+
+                adapter = check_compatibility()
+            else:
+                from tradingbot.tradingagents_worker_runtime import (
+                    ADAPTER_CONTRACT,
+                    verify_worker_runtime,
+                )
+
+                runtime = verify_worker_runtime()
+                adapter = {
+                    "compatible": True,
+                    "adapter_contract": ADAPTER_CONTRACT,
+                    "version": runtime.version,
+                    "source_commit": runtime.commit,
+                    "node_version": runtime.node_version,
+                }
+            components["tradingagents"] = adapter["version"]
+            components["tradingagents_adapter"] = adapter
             print(json.dumps(components, indent=2))
         elif args.command == "probe-engine":
             from tradingbot.nautilus_probe import run_synthetic_probe
@@ -280,6 +361,10 @@ def main(argv=None) -> int:
             from tradingbot.equity_thesis import run_equity_theses
 
             print(json.dumps(run_equity_theses(args), indent=2))
+        elif args.command == "upstream-report":
+            _upstream_report(args)
+        elif args.command == "provider-login":
+            return _provider_login()
         elif args.command == "worker":
             _serve_worker(args)
         elif args.command == "historical-step":
@@ -303,6 +388,10 @@ def main(argv=None) -> int:
             from tradingbot.prepare_identity_review import prepare_from_args
 
             print(json.dumps(prepare_from_args(args), separators=(",", ":")))
+        elif args.command == "capture-market":
+            from tradingbot.capture_market_archive import capture_from_args
+
+            print(json.dumps(capture_from_args(args), separators=(",", ":")))
         elif args.command == "prepare-research":
             from tradingbot.prepare_research import prepare
 
@@ -335,8 +424,11 @@ def main(argv=None) -> int:
                 batch = analyze(args)
             print(batch.model_dump_json(indent=2))
             print(f"Artifacts: {args.output.resolve()}", file=sys.stderr)
-    except UpstreamCompatibilityError as exc:
+    except (UpstreamCompatibilityError, UpstreamError) as exc:
         print(f"Upstream compatibility check failed: {exc}", file=sys.stderr)
+        return 2
+    except TradingAgentsCLIError as exc:
+        print(f"TradingAgents report failed: {exc}", file=sys.stderr)
         return 2
     except (OSError, ValueError, RuntimeError) as exc:
         print(

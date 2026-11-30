@@ -25,6 +25,50 @@ const (
 	maxAmount   = "18446744073709551615"
 )
 
+func TestPinnedLoopbackRequiresDistinctGenesis(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID     uint64 `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Method != "getGenesisHash" {
+			t.Errorf("unexpected RPC request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":%q}`, request.ID, testAccount)
+	}))
+	defer server.Close()
+	fork, err := NewPinnedLoopback(server.URL, testOwner, testAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fork.CloseIdleConnections()
+	if err := fork.checkGenesis(t.Context()); err != nil {
+		t.Fatalf("pinned local genesis rejected: %v", err)
+	}
+	mainnet, err := New(server.URL, testOwner, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mainnet.CloseIdleConnections()
+	if err := mainnet.checkGenesis(t.Context()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("mainnet client accepted local genesis: %v", err)
+	}
+	for _, invalid := range []struct{ endpoint, genesis string }{
+		{"https://example.com:8899", testAccount},
+		{"http://localhost:8899", testAccount},
+		{"http://127.0.0.1", testAccount},
+		{server.URL + "/?key=value", testAccount},
+		{server.URL, mainnetGenesisHash},
+		{server.URL, "bad"},
+	} {
+		if _, err := NewPinnedLoopback(invalid.endpoint, testOwner, invalid.genesis); err == nil {
+			t.Error("unsafe loopback configuration accepted")
+		}
+	}
+}
+
 func TestBalancesPreservesRawUnitsAndIndividualSlots(t *testing.T) {
 	var calls atomic.Int32
 	client := fixtureClient(t, 0, func(w http.ResponseWriter, r *http.Request) {

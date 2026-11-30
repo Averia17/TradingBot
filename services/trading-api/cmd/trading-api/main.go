@@ -47,7 +47,8 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 	if err != nil {
 		return err
 	}
-	if fixtureDSN != "" {
+	switch {
+	case fixtureDSN != "":
 		if accountsURL != "" || dsn != "" && dsn != fixtureDSN {
 			return errors.New("offline fixture storage cannot be combined with service storage")
 		}
@@ -60,8 +61,7 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 		}
 		defer paperStore.Close()
 		paper = paperStore
-	}
-	if accountsURL != "" {
+	case accountsURL != "":
 		accountClient, err := accounts_http.NewClient(accountsURL, token)
 		if err != nil {
 			return err
@@ -78,8 +78,11 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 		}
 		defer store.Close()
 	}
-	handler, err := trading_api.NewHandlerWithResearchIdentity(maxResearchAge, time.Now, nil, paper, identityRegistrySHA256)
-	if store != nil {
+	var handler http.Handler
+	if store == nil {
+		// A nil *jobs.Store would still be a non-nil interface in the handler.
+		handler, err = trading_api.NewHandlerWithResearchIdentity(maxResearchAge, time.Now, nil, paper, identityRegistrySHA256)
+	} else {
 		handler, err = trading_api.NewHandlerWithResearchIdentity(maxResearchAge, time.Now, store, paper, identityRegistrySHA256)
 	}
 	if err != nil {

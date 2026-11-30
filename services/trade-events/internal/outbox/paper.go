@@ -30,26 +30,38 @@ func (o *Outbox) RelayPaper(ctx context.Context, producer *kgo.Client, source *P
 }
 
 func (o *Outbox) queueOnePaper(ctx context.Context, source *PaperSource) (bool, error) {
-	entry, err := source.next(ctx, "fills")
-	if err != nil || entry == nil {
+	event, payload, err := nextPaperFill(ctx, source)
+	if err != nil || event == nil {
 		return false, err
-	}
-	event, err := fill_event.DecodePaper(entry.Payload)
-	if err != nil || entry.AccountVersion != 0 || event.AccountID != entry.AccountID || event.FillEventID != entry.EventID {
-		return false, errors.New("invalid account outbox fill identity")
-	}
-	payload, err := json.Marshal(event)
-	if err != nil {
-		return false, fmt.Errorf("encode paper fill outbox task: %w", err)
 	}
 	if err := o.handoff(ctx, paperQueueName, event.ID, payload); err != nil {
 		return false, err
 	}
 	// After a lost ACK the source may return the same entry. The durable exact queue key handles retries.
-	if err := source.ack(ctx, "/fills/"+event.AccountID+"/"+event.FillEventID); err != nil {
+	if err := source.ack(ctx, paperFillPath(event)); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func nextPaperFill(ctx context.Context, source *PaperSource) (*fill_event.PaperEvent, []byte, error) {
+	entry, err := source.next(ctx, "fills")
+	if err != nil || entry == nil {
+		return nil, nil, err
+	}
+	event, err := fill_event.DecodePaper(entry.Payload)
+	if err != nil || entry.AccountVersion != 0 || event.AccountID != entry.AccountID || event.FillEventID != entry.EventID {
+		return nil, nil, errors.New("invalid account outbox fill identity")
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode paper fill outbox task: %w", err)
+	}
+	return &event, payload, nil
+}
+
+func paperFillPath(event *fill_event.PaperEvent) string {
+	return "/fills/" + event.AccountID + "/" + event.FillEventID
 }
 
 type paperRelay struct{ relay }

@@ -7,15 +7,11 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from heapq import nlargest
 from importlib.metadata import version
-from importlib.util import find_spec
 from itertools import chain
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from time import monotonic
-from types import SimpleNamespace
 from typing import Annotated, Literal, Self
-from unittest.mock import patch
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from langchain_core.language_models import SimpleChatModel
@@ -23,11 +19,7 @@ from langchain_core.runnables import RunnableLambda
 from langsmith import tracing_context
 from pydantic import Field, TypeAdapter, model_validator
 
-from tradingbot.adapters.tradingagents import (
-    TradingAgentsAdapter,
-    UpstreamCompatibilityError,
-    research_config,
-)
+from tradingbot.adapters.tradingagents import UpstreamCompatibilityError
 from tradingbot.budget import CallBudget, CallBudgetExceeded, capture_usage
 from tradingbot.contracts import Contract, DecisionBatch, IntentProposals, PortfolioSnapshot, Symbol
 from tradingbot.llm_usage import LLMCall
@@ -38,20 +30,23 @@ from tradingbot.paper_memory import (
     PAPER_REFLECTION_METHOD,
     build_contexts,
 )
-from tradingbot.research import collect_reports, create_decisions
+from tradingbot.research import create_decisions
 from tradingbot.security_identity import (
     SecurityBinding,
     StablePointInTimeSnapshot,
     load_identity_snapshot,
 )
 from tradingbot.snapshots import ArchiveRecord, ArchiveReference, PointInTimeSnapshot, load_snapshot
-from tradingbot.upstream import verify
 
 MODEL_ID = "scripted-offline-v1"
-ANALYSTS = ("market", "fundamentals", "news")
+ANALYSTS = {
+    "market": "Assess price and market evidence available at the snapshot cutoff.",
+    "fundamentals": "Assess filings and issuer fundamentals available at the snapshot cutoff.",
+    "news": "Assess timestamped news and material events available at the snapshot cutoff.",
+}
+FINAL_RESEARCH = "Summarize research evidence and risks for a separate portfolio allocator."
 SCRIPTED_REPORT = "Scripted offline evidence. No market data or market forecast was observed."
 SCRIPTED_ARCHIVE_REPORT = "Scripted offline evidence uses archived prompt context. No forecast was generated."
-GRAPH_CONSTRUCTION = Lock()
 ARCHIVE_CONTEXT_BYTES = 2048
 ARCHIVE_CONTEXT_RECORDS = 8
 HISTORICAL_STEP_TIMEOUT = timedelta(seconds=60)
@@ -171,61 +166,34 @@ class ScriptedModel(SimpleChatModel):
         return self
 
     def with_structured_output(self, schema, **kwargs):
-        from tradingagents.agents.schemas import PortfolioDecision, ResearchPlan, TraderProposal
-
-        if schema is IntentProposals:
-            data = {
-                "intents": [
-                    {
-                        "symbol": symbol,
-                        "action": "HOLD",
-                        "notional_usd": "0",
-                        "confidence": None,
-                        "expected_return_pct": None,
-                        "horizon": {"min_hours": 24, "max_hours": 24},
-                        "thesis": [self.report_text],
-                        "invalidation_conditions": ["Offline fixture has no market thesis."],
-                        "evidence_ids": [f"{symbol}:final_trade_decision"],
-                        "max_execution_cost_bps": 0,
-                    }
-                    for symbol in self.symbols
-                ]
-            }
-        elif schema is PortfolioDecision:
-            data = {
-                "rating": "Hold",
-                "executive_summary": self.report_text,
-                "investment_thesis": self.report_text,
-            }
-        elif schema is ResearchPlan:
-            data = {
-                "recommendation": "Hold",
-                "rationale": self.report_text,
-                "strategic_actions": self.report_text,
-            }
-        elif schema is TraderProposal:
-            data = {"action": "Hold", "reasoning": self.report_text}
-        else:
+        if schema is not IntentProposals:
             raise UpstreamCompatibilityError("unrecognized offline model schema")
-        parsed = schema.model_validate(data)
+        parsed = schema.model_validate({
+            "intents": [
+                {
+                    "symbol": symbol,
+                    "action": "HOLD",
+                    "notional_usd": "0",
+                    "confidence": None,
+                    "expected_return_pct": None,
+                    "horizon": {"min_hours": 24, "max_hours": 24},
+                    "thesis": [self.report_text],
+                    "invalidation_conditions": ["Offline fixture has no market thesis."],
+                    "evidence_ids": [f"{symbol}:final_trade_decision"],
+                    "max_execution_cost_bps": 0,
+                }
+                for symbol in self.symbols
+            ]
+        })
         # A regular LangChain call still goes through the shared budget and callbacks.
         return self | RunnableLambda(lambda _: parsed)
 
 
 def _verified_upstream() -> tuple[str, str]:
-    root = Path(__file__).resolve().parents[2]
-    (pin,) = verify(root, distribution="tradingagents")
-    installed_version = version("tradingagents")
-    expected = root / "vendor" / pin["name"] / "tradingagents" / "__init__.py"
-    spec = find_spec("tradingagents")
-    if (
-        installed_version != pin["ref"].removeprefix("v")
-        or spec is None
-        or not spec.origin
-        or Path(spec.origin).resolve() != expected.resolve()
-    ):
-        raise UpstreamCompatibilityError("offline graph requires the verified upstream checkout")
-    return installed_version, pin["source_commit"]
+    from tradingbot.adapters.tradingagents_worker import configured_runtime
+
+    runtime = configured_runtime()
+    return runtime.version, runtime.commit
 
 
 def _recent_archive_records(records: list[ArchiveRecord]) -> Iterator[ArchiveRecord]:
@@ -307,43 +275,71 @@ def _build_archive_contexts(
     return contexts
 
 
-def _offline_graph(
-    config: dict,
+def _collect_archived_reports(
+    portfolio: PortfolioSnapshot,
+    symbols: list[str],
     model: ScriptedModel,
-    budget: OfflineBudget,
     archive_contexts: dict[str, str],
     memory_contexts: dict[str, str],
     analysts: tuple[str, ...],
-):
-    from tradingagents.graph import trading_graph
+    *,
+    ensure_active: Callable[[], None],
+    timeout: float,
+) -> dict[str, dict[str, str]]:
+    from tradingbot.adapters.tradingagents_worker import run_archived_engine
 
-    class OfflineGraph(trading_graph.TradingAgentsGraph):
-        def resolve_instrument_context(self, ticker, asset_type="stock", trade_date=None):
-            if archive_contexts:
-                return archive_contexts[ticker]
-            return f"Offline fixture: {ticker} ({asset_type}) as of {trade_date}. No market lookup."
+    as_of = portfolio.as_of.astimezone(UTC).isoformat()
+    questions = []
+    for symbol in symbols:
+        account = {
+            "symbol": symbol,
+            "as_of": as_of,
+            "available_cash_usd": str(portfolio.available_cash_usd),
+            "equity_usd": str(portfolio.equity_usd),
+            "positions": [
+                position.model_dump(mode="json") for position in portfolio.positions
+                if position.symbol == symbol
+            ],
+        }
+        observations = archive_contexts.get(symbol, "Synthetic fixture without market observations.")
+        context = json.dumps(account, ensure_ascii=False, sort_keys=True) + "\n\n" + observations
+        evidence_keys = []
+        for analyst in analysts:
+            key = f"{symbol}:{analyst}_report"
+            questions.append({"key": key, "instruction": ANALYSTS[analyst], "input": context})
+            evidence_keys.append(key)
+        memory = memory_contexts.get(symbol)
+        questions.append({
+            "key": f"{symbol}:final_trade_decision",
+            "instruction": FINAL_RESEARCH,
+            "input": f"{context}\n\n{memory}" if memory else context,
+            "evidence_keys": evidence_keys,
+        })
 
-        def _memory_step(self, state):
-            past = memory_contexts.get(state["company_of_interest"], "")
-            return {
-                "past_context": past,
-                "memory_note": "Offline fixture reads eligible paper outcomes from the pinned archive." if past else "",
-            }
+    def invoke(request: dict) -> dict:
+        messages = request["messages"]
+        if any(
+            message.get("role") != "user" or not isinstance(message.get("text"), str)
+            for message in messages
+        ):
+            raise UpstreamCompatibilityError("unexpected archived-engine message shape")
+        reply = model.invoke([
+            {"role": "system", "content": request["system"]},
+            *({"role": "user", "content": message["text"]} for message in messages),
+        ])
+        if not isinstance(reply.content, str) or not reply.content.strip():
+            raise UpstreamCompatibilityError("archived-engine model produced no research text")
+        return {"text": reply.content}
 
-        def record_decision(self, company_name, trade_date, final_state):
-            # Only the versioned result is published. Offline lessons are never stored.
-            return None
-
-    # This upstream release injects model clients only through a module factory.
-    # The dedicated offline process confines the override to graph construction.
-    with (
-        GRAPH_CONSTRUCTION,
-        patch.object(
-            trading_graph, "create_tier_client", return_value=SimpleNamespace(get_llm=lambda: model)
-        ),
-        patch.object(trading_graph, "set_config", return_value=None),
-    ):
-        return OfflineGraph(selected_analysts=analysts, config=config, callbacks=[budget])
+    answers = run_archived_engine(
+        {"as_of": as_of, "questions": questions}, invoke,
+        ensure_active=ensure_active, timeout=timeout,
+    )
+    reports = {symbol: {} for symbol in symbols}
+    for key, answer in answers.items():
+        symbol, result_field = key.split(":", 1)
+        reports[symbol][result_field] = answer
+    return reports
 
 
 def analyze_offline(
@@ -434,7 +430,7 @@ def _analyze_offline(
     usage_output: Path | None = None,
 ) -> dict:
     historical = historical_completed_at is not None
-    analysts = ("market",) if historical_variant == "single_analyst" else ANALYSTS
+    analysts = ("market",) if historical_variant == "single_analyst" else tuple(ANALYSTS)
     wall_limit = monotonic() + HISTORICAL_STEP_TIMEOUT.total_seconds() if historical else None
 
     def ensure_active():
@@ -498,29 +494,12 @@ def _analyze_offline(
         cache=False,
         report_text=SCRIPTED_ARCHIVE_REPORT if archive_contexts else SCRIPTED_REPORT,
     )
-    with (
-        capture_usage(usage_output, budget, "synthetic_fixture"),
-        TemporaryDirectory(prefix="tradingbot-offline-") as directory,
-        tracing_context(enabled=False),
-    ):
-        config = research_config(
-            Path(directory),
-            {
-                "llm_provider": MODEL_ID,
-                "quick_think_llm": MODEL_ID,
-                "deep_think_llm": MODEL_ID,
-                "quick_think_provider": None,
-                "deep_think_provider": None,
-                "backend_url": None,
-                "quick_think_backend_url": None,
-                "deep_think_backend_url": None,
-            },
-        )
-        config["data_vendors"] = {key: "disabled-offline" for key in config["data_vendors"]}
-        config["tool_vendors"] = {}
+    with capture_usage(usage_output, budget, "synthetic_fixture"), tracing_context(enabled=False):
         stable_config = {
-            key: value for key, value in config.items()
-            if key not in {"results_dir", "data_cache_dir", "memory_log_path"}
+            "adapter_contract": "tradingagents-worker/1",
+            "model": MODEL_ID,
+            "analyst_instructions": [ANALYSTS[analyst] for analyst in analysts],
+            "final_instruction": FINAL_RESEARCH,
         }
         if archive_contexts:
             stable_config["offline_archive_context_limits"] = [
@@ -544,13 +523,11 @@ def _analyze_offline(
         config_hash = hashlib.sha256(
             json.dumps({"config": stable_config, "analysts": analysts}, sort_keys=True).encode()
         ).hexdigest()
-        graph = _offline_graph(config, model, budget, archive_contexts, memory_contexts, analysts)
         with budget.role("research"):
-            reports = collect_reports(
-                TradingAgentsAdapter(graph),
-                symbols,
-                job.portfolio.as_of.date().isoformat(),
-                job.portfolio,
+            reports = _collect_archived_reports(
+                job.portfolio, symbols, model, archive_contexts, memory_contexts, analysts,
+                ensure_active=budget.check_active,
+                timeout=(attempt_deadline - datetime.now(UTC)).total_seconds(),
             )
         for symbol, context in archive_contexts.items():
             market = reports[symbol].get("market_report")

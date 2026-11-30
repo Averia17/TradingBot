@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,10 +59,11 @@ type TokenAccount struct {
 }
 
 type Client struct {
-	rpcURL string
-	owner  string
-	ttl    time.Duration
-	http   *http.Client
+	rpcURL  string
+	owner   string
+	genesis string
+	ttl     time.Duration
+	http    *http.Client
 
 	mu     sync.Mutex
 	cached *Snapshot
@@ -83,6 +85,30 @@ func New(rpcURL, owner string, ttl time.Duration) (*Client, error) {
 	return NewWithTransport(rpcURL, owner, ttl, transport)
 }
 
+// NewPinnedLoopback connects to a local validator with a known non-mainnet
+// genesis. The production adapter continues to use New's mainnet identity.
+func NewPinnedLoopback(rpcURL, owner, genesis string) (*Client, error) {
+	endpoint, err := url.Parse(rpcURL)
+	if err != nil || endpoint.Scheme != "http" || !net.ParseIP(endpoint.Hostname()).IsLoopback() ||
+		endpoint.User != nil || endpoint.Fragment != "" || endpoint.RawQuery != "" || endpoint.ForceQuery ||
+		(endpoint.Path != "" && endpoint.Path != "/") || endpoint.RawPath != "" {
+		return nil, errors.New("pinned Solana validator requires a numeric loopback HTTP endpoint")
+	}
+	port, err := strconv.ParseUint(endpoint.Port(), 10, 16)
+	if err != nil || port == 0 || !ValidAddress(genesis) || genesis == mainnetGenesisHash {
+		return nil, errors.New("pinned Solana validator requires a port and distinct genesis")
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.MaxResponseHeaderBytes = 16 << 10
+	client, err := NewWithTransport(rpcURL, owner, 0, transport)
+	if err != nil {
+		return nil, err
+	}
+	client.genesis = genesis
+	return client, nil
+}
+
 // NewWithTransport applies the same endpoint and wallet validation with a supplied HTTP transport.
 func NewWithTransport(rpcURL, owner string, ttl time.Duration, transport http.RoundTripper) (*Client, error) {
 	if !ValidAddress(owner) {
@@ -100,7 +126,7 @@ func NewWithTransport(rpcURL, owner string, ttl time.Duration, transport http.Ro
 		ttl = defaultTTL
 	}
 	return &Client{
-		rpcURL: endpoint.String(), owner: owner, ttl: ttl,
+		rpcURL: endpoint.String(), owner: owner, genesis: mainnetGenesisHash, ttl: ttl,
 		http: &http.Client{
 			Transport:     transport,
 			Timeout:       rpcTimeout,

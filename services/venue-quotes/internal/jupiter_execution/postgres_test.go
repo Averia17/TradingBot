@@ -30,7 +30,8 @@ func TestPostgresKeepsUnknownAttemptAcrossConcurrentReplayAndRestart(t *testing.
 	}
 	defer store.Close()
 	wallet := solana.NewWallet()
-	encoded := signedTestTransaction(t, wallet)
+	expectation := testSettlementExpectation("")
+	encoded := signedTestTransaction(t, wallet, &expectation)
 	transaction, err := jupiter.ValidateSignedSwap(encoded, wallet.PublicKey().String())
 	if err != nil {
 		t.Fatal(err)
@@ -39,11 +40,12 @@ func TestPostgresKeepsUnknownAttemptAcrossConcurrentReplayAndRestart(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	expectation.SignedTransactionSHA256 = transaction.SHA256
 	approval := Approval{
-		SchemaVersion: "1", Network: "solana-mainnet", Owner: wallet.PublicKey().String(), IntentID: intentID,
+		SchemaVersion: "2", Network: "solana-mainnet", Owner: wallet.PublicKey().String(), IntentID: intentID,
 		ReservationID: reservationID, PolicySHA256: strings.Repeat("1", 64),
 		SignedTransactionSHA256: transaction.SHA256, ProviderRequestID: "example-request",
-		LastValidBlockHeight: "312345678", ExpiresAt: time.Now().UTC().Add(time.Minute),
+		LastValidBlockHeight: "312345678", ExpiresAt: time.Now().UTC().Add(time.Minute), Settlement: &expectation,
 	}
 	req := signedApproval(t, key, approval)
 	req.SignedTransaction = encoded
@@ -77,15 +79,34 @@ func TestPostgresKeepsUnknownAttemptAcrossConcurrentReplayAndRestart(t *testing.
 		}
 	}}
 	service := Service{owner: approval.Owner, policyHash: approval.PolicySHA256, key: pub, journal: store, provider: provider, chain: rpc}
+	legacy := approval
+	legacy.SchemaVersion, legacy.Settlement = "1", nil
+	legacyRequest := signedApproval(t, key, legacy)
+	legacyRequest.SignedTransaction = encoded
+	if _, err := service.Submit(ctx, legacyRequest); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("legacy approval started a new submission: %v", err)
+	}
+	wrongAccount := approval
+	wrongAccountTerms := expectation
+	wrongAccountTerms.OutputAccount = wallet.PublicKey().String()
+	wrongAccount.Settlement = &wrongAccountTerms
+	invalid := signedApproval(t, key, wrongAccount)
+	invalid.SignedTransaction = encoded
+	if _, err := service.Submit(ctx, invalid); !errors.Is(err, ErrInvalid) || len(preflightEntered) != 0 {
+		t.Fatalf("incompatible account reached preflight: %v", err)
+	}
 	expired := approval
 	expired.ExpiresAt = time.Now().UTC().Add(-time.Second)
-	invalid := signedApproval(t, key, expired)
+	invalid = signedApproval(t, key, expired)
 	invalid.SignedTransaction = encoded
 	if _, err := service.Submit(ctx, invalid); !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired approval reached submission: %v", err)
 	}
 	wrongPayload := approval
 	wrongPayload.SignedTransactionSHA256 = strings.Repeat("3", 64)
+	wrongTerms := expectation
+	wrongTerms.SignedTransactionSHA256 = wrongPayload.SignedTransactionSHA256
+	wrongPayload.Settlement = &wrongTerms
 	invalid = signedApproval(t, key, wrongPayload)
 	invalid.SignedTransaction = encoded
 	if _, err := service.Submit(ctx, invalid); !errors.Is(err, ErrUnauthorized) || calls.Load() != 0 {
@@ -160,6 +181,89 @@ func TestPostgresKeepsUnknownAttemptAcrossConcurrentReplayAndRestart(t *testing.
 		receipt.ProviderStatus != "unknown" || rpc.invalidations.Load() != 3 {
 		t.Fatalf("chain observation did not reconcile uncertainty: %+v / %v", receipt, err)
 	}
+	if _, err := service.Settlement(ctx, intentID); !errors.Is(err, solana_balance.ErrSettlementPending) {
+		t.Fatalf("pending evidence produced a settlement: %v", err)
+	}
+	proof := solana_balance.Settlement{
+		Signature: transaction.Signature, SignedTransactionSHA256: transaction.SHA256,
+		TransactionSlot: 100, ContextSlot: 120, InputAmount: expectation.InputAmount, OutputAmount: "103",
+		FeeLamports: "5000", ObservedAt: time.Now().UTC(),
+	}
+	rpc.settlement = func(signature string, expected solana_balance.SettlementExpectation) (solana_balance.Settlement, error) {
+		if signature != transaction.Signature || expected != expectation {
+			t.Fatalf("settlement expectation lost after restart: %+v", expected)
+		}
+		return proof, nil
+	}
+	settled, err := service.Settlement(ctx, intentID)
+	if err != nil || settled != proof {
+		t.Fatalf("verified settlement was not recorded: %+v / %v", settled, err)
+	}
+	rpc.settlement = nil
+	service.journal = store
+	settled, err = service.Settlement(ctx, intentID)
+	if err != nil || settled != proof || calls.Load() != 1 {
+		t.Fatalf("durable settlement was not replayed: %+v / %v", settled, err)
+	}
+	claimed, err := store.lookup(ctx, approval.Owner, intentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.OutputAmount = "104"
+	if _, err := store.saveSettlement(ctx, claimed, proof); !errors.Is(err, solana_balance.ErrSettlementMismatch) {
+		t.Fatalf("conflicting finalized proof rewrote settlement: %v", err)
+	}
+}
+
+func TestPostgresReplaysLegacyAttemptWithoutSettlement(t *testing.T) {
+	store, err := OpenPostgres(t.Context(), prepareTestDatabase(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	wallet := solana.NewWallet()
+	encoded := signedTestTransaction(t, wallet, nil)
+	transaction, err := jupiter.ValidateSignedSwap(encoded, wallet.PublicKey().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval := Approval{
+		SchemaVersion: "1", Network: "solana-mainnet", Owner: wallet.PublicKey().String(),
+		IntentID: intentID, ReservationID: reservationID, PolicySHA256: strings.Repeat("1", 64),
+		SignedTransactionSHA256: transaction.SHA256, ProviderRequestID: "legacy-request",
+		LastValidBlockHeight: "312345678", ExpiresAt: time.Now().UTC().Add(-time.Minute),
+	}
+	request := signedApproval(t, key, approval)
+	request.SignedTransaction = encoded
+	_, hash, err := validateApproval(request, pub, approval.Owner, approval.PolicySHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := Receipt{
+		Owner: approval.Owner, IntentID: approval.IntentID, ReservationID: approval.ReservationID,
+		ProviderRequestID: approval.ProviderRequestID, Signature: transaction.Signature, ProviderStatus: "unknown",
+		LastValidBlockHeight: approval.LastValidBlockHeight, ClaimedAt: approval.ExpiresAt.Add(-time.Minute),
+	}
+	// Seed a row with exactly the pre-migration columns.
+	if _, err := store.pool.Exec(t.Context(), `INSERT INTO jupiter_execution_attempts
+		(owner, intent_id, reservation_id, provider_request_id, signature, approval_hash, last_valid_block_height, provider_status, claimed_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		receipt.Owner, receipt.IntentID, receipt.ReservationID, receipt.ProviderRequestID, receipt.Signature,
+		hash, receipt.LastValidBlockHeight, receipt.ProviderStatus, receipt.ClaimedAt); err != nil {
+		t.Fatalf("seed legacy attempt: %v", err)
+	}
+	service := Service{owner: approval.Owner, policyHash: approval.PolicySHA256, key: pub, journal: store}
+	replayed, err := service.Submit(t.Context(), request)
+	if err != nil || replayed.Signature != transaction.Signature || replayed.ProviderStatus != "unknown" {
+		t.Fatalf("legacy replay did not recover its receipt: %+v, %v", replayed, err)
+	}
+	if _, err := service.Settlement(t.Context(), approval.IntentID); !errors.Is(err, ErrUnverifiable) {
+		t.Fatalf("legacy attempt returned settlement: %v", err)
+	}
 }
 
 func TestPostgresRejectsMissingSignatureUniqueness(t *testing.T) {
@@ -202,10 +306,6 @@ func prepareTestDatabase(t *testing.T) string {
 	if err != nil {
 		t.Fatal("test PostgreSQL unavailable")
 	}
-	migration, err := os.ReadFile("001_attempts.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -215,8 +315,17 @@ func prepareTestDatabase(t *testing.T) string {
 		}
 		_ = db.Close(cleanup)
 	})
-	for _, statement := range []string{"CREATE SCHEMA " + schema, "SET search_path TO " + schema, string(migration)} {
+	for _, statement := range []string{"CREATE SCHEMA " + schema, "SET search_path TO " + schema} {
 		if _, err := db.Exec(ctx, statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{"001_attempts.sql", "002_settlement.sql"} {
+		migration, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(ctx, string(migration)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -226,9 +335,23 @@ func prepareTestDatabase(t *testing.T) string {
 	return uri.String()
 }
 
-func signedTestTransaction(t *testing.T, wallet *solana.Wallet) string {
+func signedTestTransaction(t *testing.T, wallet *solana.Wallet, expectation *solana_balance.SettlementExpectation) string {
 	t.Helper()
-	instruction := solana.NewInstruction(solana.SystemProgramID, nil, []byte{1, 2, 3, 4})
+	var accounts []*solana.AccountMeta
+	if expectation != nil {
+		for _, term := range []struct {
+			mint    string
+			account *string
+		}{{expectation.InputMint, &expectation.InputAccount}, {expectation.OutputMint, &expectation.OutputAccount}} {
+			account, _, err := solana.FindAssociatedTokenAddress(wallet.PublicKey(), solana.MustPublicKeyFromBase58(term.mint))
+			if err != nil {
+				t.Fatal(err)
+			}
+			*term.account = account.String()
+			accounts = append(accounts, solana.Meta(account).WRITE())
+		}
+	}
+	instruction := solana.NewInstruction(solana.SystemProgramID, accounts, []byte{1, 2, 3, 4})
 	tx, err := solana.NewTransaction([]solana.Instruction{instruction}, solana.Hash{1}, solana.TransactionPayer(wallet.PublicKey()))
 	if err != nil {
 		t.Fatal(err)
@@ -259,6 +382,7 @@ func (execute executeFunc) Execute(ctx context.Context, signed jupiter.SignedTra
 type stubChain struct {
 	invalidations atomic.Int32
 	preflight     func(context.Context) error
+	settlement    func(string, solana_balance.SettlementExpectation) (solana_balance.Settlement, error)
 }
 
 func (chain *stubChain) CheckSubmission(ctx context.Context, _ string, _ uint64) error {
@@ -267,6 +391,13 @@ func (chain *stubChain) CheckSubmission(ctx context.Context, _ string, _ uint64)
 
 func (chain *stubChain) TransactionStatus(_ context.Context, signature string) (solana_balance.TransactionStatus, error) {
 	return solana_balance.TransactionStatus{State: "finalized_success", Signature: signature}, nil
+}
+
+func (chain *stubChain) ObserveSettlement(_ context.Context, signature string, expected solana_balance.SettlementExpectation) (solana_balance.Settlement, error) {
+	if chain.settlement == nil {
+		return solana_balance.Settlement{}, solana_balance.ErrSettlementPending
+	}
+	return chain.settlement(signature, expected)
 }
 
 func (chain *stubChain) Invalidate() { chain.invalidations.Add(1) }

@@ -620,6 +620,10 @@ def run_worker(
 
         identity_registry = ArchiveReference.model_validate(identity_registry)
         load_identity_registry(archive_root, identity_registry)
+    if analyze is None:
+        from tradingbot.adapters.tradingagents_worker import configured_runtime
+
+        configured_runtime()
     control = ControlClient(control_url, request_timeout)
     _Worker(
         control,

@@ -6,7 +6,6 @@ from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
-import httpx2
 import pytest
 from langchain_core.language_models import SimpleChatModel
 from langchain_core.messages import AIMessage
@@ -107,9 +106,7 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
     def make_model(config, *, callbacks, timeout):
         assert config["llm_provider"] == "chatgpt"
         assert config["deep_think_llm"] == "gpt-5.4"
-        assert config["deep_think_provider"] == "chatgpt"
         assert config["backend_url"] == "https://api.openai.com/v1"
-        assert config["deep_think_backend_url"] is None
         assert config["llm_max_retries"] == 0
         assert 0 < timeout <= 30
         return MockProvider(callbacks=callbacks, observe_request=observe_request)
@@ -206,58 +203,165 @@ def test_provider_worker_requires_owner_pins_before_control(monkeypatch):
         worker.run_worker("http://127.0.0.1:8080", provider_config=CONFIG)
 
 
-def test_real_chatgpt_sdk_adapter_accepts_one_streamed_structured_response(tmp_path, monkeypatch):
-    from tradingagents.llm_clients import chatgpt_auth
-
+@pytest.mark.parametrize("output", ["typed", "number", "second_call", "interrupted"])
+def test_native_provider_bridge_accounts_for_one_dispatch(tmp_path, monkeypatch, output):
     request, registry = prepared_job(tmp_path, "local_archive")
-    authorized, receipts, sends = [], [], []
-    monkeypatch.setattr(chatgpt_auth, "credential", lambda: lambda: "synthetic-test-token")
-    monkeypatch.setenv("TRADINGAGENTS_OPENAI_REASONING_EFFORT", "medium")
+    events = []
 
-    def send(self, outbound, **kwargs):
-        assert len(authorized) == 1 and not receipts and not sends
-        sends.append(outbound.url)
-        assert str(outbound.url) == "https://api.openai.com/v1/responses"
-        payload = json.loads(outbound.content)
-        assert payload["model"] == CONFIG["deep_think_llm"]
-        assert [message["role"] for message in payload["input"]] == ["developer", "user"]
-        assert payload["stream"] is True and payload["store"] is False
-        assert len(payload["tools"]) == 1
-        assert payload["tools"][0]["name"] == "IntentProposals"
-        call = {"id": "func_fixture", "type": "function_call", "name": "IntentProposals",
-                "call_id": "call_fixture", "arguments": "", "status": "in_progress"}
-        arguments = json.dumps(PROPOSALS)
-        response = {
-            "id": "resp_fixture", "object": "response", "status": "completed",
-            "model": payload["model"], "created_at": datetime.now(UTC).timestamp(),
-            "error": None, "service_tier": "default",
-            "output": [call | {"arguments": arguments, "status": "completed"}],
-            "usage": {"input_tokens": 80, "output_tokens": 240, "total_tokens": 320,
-                      "input_tokens_details": {"cached_tokens": 0},
-                      "output_tokens_details": {"reasoning_tokens": 0}},
-        }
-        events = [
-            {"type": "response.output_item.added", "output_index": 0, "item": call},
-            {"type": "response.function_call_arguments.delta", "output_index": 0,
-             "item_id": call["id"], "delta": arguments},
-            {"type": "response.completed", "response": response},
+    def authorize(run_id):
+        events.append(("permit", run_id))
+
+    def record(call):
+        assert events == [("permit", call.run_id), ("transport", None)]
+        events.append((call.status, call.input_tokens))
+
+    def bridge(entrypoint, request, on_call, *, ensure_active, timeout, env=None):
+        assert entrypoint == "provider.mjs"
+        assert request["provider"] == "openai" and request["model"] == "gpt-5.4"
+        assert "RESEARCH-ONLY" in request["system"]
+        assert json.loads(request["prompt"])["evidence_ids"] == [
+            "TSLA:market_report", "TSLA:fundamentals_report", "TSLA:news_report",
         ]
-        body = "".join(
-            f"data: {json.dumps(event | {'sequence_number': index})}\n\n"
-            for index, event in enumerate(events)
-        ).encode()
-        return httpx2.Response(200, request=outbound, headers={"content-type": "text/event-stream"},
-                               content=body)
+        assert request["schema"]["$defs"]["IntentProposal"]["properties"]["notional_usd"]["type"] == "string"
+        assert env == {"OPENAI_API_KEY": "synthetic-test-api-key"}
+        assert 0 < timeout <= 60
+        assert on_call({"kind": "authorize_model_call"}) == {"authorized": True}
+        assert len(events) == 1 and events[0][0] == "permit"
+        events.append(("transport", None))
+        if output == "second_call":
+            on_call({"kind": "authorize_model_call"})
+        if output == "interrupted":
+            raise RuntimeError("provider did not finish")
+        proposal, = PROPOSALS["intents"]
+        answer = PROPOSALS if output == "typed" else {"intents": [proposal | {"notional_usd": 100}]}
+        return {"text": json.dumps(answer), "usage": {"inputTokens": 80, "outputTokens": 240}}
 
-    monkeypatch.setattr(httpx2.Client, "send", send)
-    result = prepared_provider.analyze_prepared_provider(
-        request, 1, datetime.now(UTC) + timedelta(seconds=30), Event(),
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-api-key")
+    monkeypatch.setattr(prepared_provider, "run_engine_bridge", bridge)
+    arguments = dict(
         archive_root=tmp_path, owner_identity_registry=ArchiveReference.model_validate(registry),
-        provider_config=prepared_provider.ProviderConfig.model_validate(CONFIG),
-        authorize_call=authorized.append, record_call=receipts.append,
+        provider_config=prepared_provider.ProviderConfig.model_validate(CONFIG | {"llm_provider": "openai"}),
+        authorize_call=authorize, record_call=record,
     )
-    assert len(sends) == 1
-    call, = receipts
-    assert call.run_id == authorized[0] and call.status == "completed"
+    deadline = datetime.now(UTC) + timedelta(minutes=2)
+    if output != "typed":
+        with pytest.raises(ValueError, match="typed portfolio output failed"):
+            prepared_provider.analyze_prepared_provider(request, 1, deadline, Event(), **arguments)
+        assert events[-1] == (("completed", 80) if output == "number" else ("failed", None))
+        return
+
+    result = prepared_provider.analyze_prepared_provider(request, 1, deadline, Event(), **arguments)
+    assert events[-1] == ("completed", 80)
+    assert result["batch"]["intents"][0]["notional_usd"] == "100"
+    assert result["metadata"]["provenance"]["upstream_version"] == "1.0.1"
+
+
+@pytest.mark.parametrize(
+    ("provider", "rejected"), [("chatgpt", False), ("openai", False), ("chatgpt", True)],
+)
+def test_native_tradingagents_provider_dispatches_at_most_once(
+    tmp_path, monkeypatch, provider, rejected,
+):
+    request, registry = prepared_job(tmp_path, "local_archive")
+    events = []
+    credential = "synthetic-test-provider-token"
+    auth_file = tmp_path / "chatgpt-auth.json"
+    auth_file.write_text(
+        json.dumps({
+            "account": {"client_id": "test-client", "subject": "test-subject"},
+            "tokens": {
+                "access_token": credential,
+                "refresh_token": "fixture-refresh-token",
+                "expires_at": datetime.now(UTC).timestamp() + 3600,
+                "scopes": ["chatgpt.tokens.use.direct"],
+            },
+        }), encoding="utf-8",
+    )
+    auth_file.chmod(0o600)
+    monkeypatch.setenv("TRADINGAGENTS_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", credential)
+    monkeypatch.setenv("TRADINGAGENTS_OPENAI_REASONING_EFFORT", "medium")
+    sent = tmp_path / "provider-dispatched"
+    sse = "".join(f"data: {json.dumps(event)}\n\n" for event in [
+        {"type": "response.output_item.added", "output_index": 0,
+         "item": {"id": "msg_fixture", "type": "message"}},
+        {"type": "response.output_text.delta", "item_id": "msg_fixture",
+         "output_index": 0, "delta": json.dumps(PROPOSALS)},
+        {"type": "response.completed", "response": {
+            "usage": {"input_tokens": 80, "output_tokens": 240, "total_tokens": 320,
+                      "input_tokens_details": {"cached_tokens": 10},
+                      "output_tokens_details": {"reasoning_tokens": 5}},
+        }},
+    ])
+    preload = tmp_path / "provider-fixture.mjs"
+    preload.write_text(f"""
+import assert from "node:assert/strict";
+import {{ appendFileSync }} from "node:fs";
+const rejected = {json.dumps(rejected)};
+const record = (operation) => appendFileSync({json.dumps(str(sent))}, operation + "\\n");
+globalThis.fetch = async (input, init) => {{
+    if (rejected && String(input) === "https://auth.openai.com/.well-known/jwks.json") {{
+        record("keys");
+        return Response.json({{ keys: [{{ kty: "RSA", kid: "fixture", n: "AQ", e: "AQAB" }}] }});
+    }}
+    if (rejected && String(input) === "https://auth.openai.com/api/accounts/oauth/token") {{
+        record("refresh");
+        assert.equal(init.body.get("grant_type"), "refresh_token");
+        return Response.json({{ access_token: "fixture-renewed-access", expires_in: 3600 }});
+    }}
+    assert.equal(String(input), "https://api.openai.com/v1/responses");
+    assert.equal(init.method, "POST");
+    assert.equal(new Headers(init.headers).get("authorization"), {json.dumps(f'Bearer {credential}')});
+    const body = JSON.parse(init.body);
+    assert.equal(body.model, "gpt-5.4");
+    assert.equal(body.stream, true);
+    assert.equal(body.store, false);
+    assert.equal(body.text.format.name, "IntentProposals");
+    assert.equal(body.text.format.schema.additionalProperties, false);
+    assert.equal(body.text.format.schema.$defs.IntentProposal.properties.notional_usd.type, "string");
+    assert.equal(body.input[0].role, "developer");
+    assert.equal(body.input[1].role, "user");
+    record("model");
+    if (rejected) return Response.json({{}}, {{ status: 401 }});
+    return new Response({json.dumps(sse)}, {{ headers: {{ "Content-Type": "text/event-stream" }} }});
+}};
+""".strip(), encoding="utf-8")
+
+    run_engine_bridge = prepared_provider.run_engine_bridge
+
+    def mock_network(*args, env=None, **kwargs):
+        return run_engine_bridge(*args, env=(env or {}) | {
+            "NODE_OPTIONS": f"--import={preload.as_uri()}",
+        }, **kwargs)
+
+    def authorize(run_id):
+        assert not sent.exists() and not events
+        events.append(run_id)
+
+    def record(call):
+        assert events == [call.run_id]
+        assert sent.read_text().splitlines() == (
+            ["model", "keys", "refresh"] if rejected else ["model"]
+        )
+        events.append(call)
+
+    monkeypatch.setattr(prepared_provider, "run_engine_bridge", mock_network)
+    attempt_deadline = datetime.now(UTC) + timedelta(minutes=2)
+    arguments = dict(
+        archive_root=tmp_path, owner_identity_registry=ArchiveReference.model_validate(registry),
+        provider_config=prepared_provider.ProviderConfig.model_validate(CONFIG | {"llm_provider": provider}),
+        authorize_call=authorize, record_call=record,
+    )
+    if rejected:
+        with pytest.raises(ValueError, match="typed portfolio output failed"):
+            prepared_provider.analyze_prepared_provider(request, 1, attempt_deadline, Event(), **arguments)
+        run_id, call = events
+        assert call.run_id == run_id and call.provider == provider and call.status == "failed"
+        assert call.usage_source == "unavailable"
+        return
+    result = prepared_provider.analyze_prepared_provider(request, 1, attempt_deadline, Event(), **arguments)
+    run_id, call = events
+    assert call.run_id == run_id and call.provider == provider and call.status == "completed"
     assert (call.input_tokens, call.output_tokens) == (80, 240)
+    assert (call.cache_read_tokens, call.reasoning_tokens) == (10, 5)
     assert result["batch"]["intents"][0]["action"] == "BUY"

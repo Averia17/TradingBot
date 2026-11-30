@@ -36,29 +36,33 @@ func runHandoff(ctx context.Context, worker *pgqueue.Worker, name string, queueO
 		return nil
 	})
 	group.Go(func() error {
-		for runCtx.Err() == nil {
-			moved, err := queueOne(runCtx)
-			if runCtx.Err() != nil {
-				return nil
-			}
-			delay := time.Second
-			if err != nil {
-				if !errors.Is(err, errPaperSourceUnavailable) {
-					return err
-				}
-				slog.Warn("account outbox handoff interrupted", "stream", name, "error", err)
-				delay = 5 * time.Second
-			}
-			if !moved {
-				select {
-				case <-runCtx.Done():
-				case <-time.After(delay):
-				}
-			}
-		}
-		return nil
+		return pollPaperOutbox(runCtx, name, queueOne)
 	})
 	return group.Wait()
+}
+
+func pollPaperOutbox(ctx context.Context, name string, transfer func(context.Context) (bool, error)) error {
+	for ctx.Err() == nil {
+		moved, err := transfer(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		delay := time.Second
+		if err != nil {
+			if !errors.Is(err, errPaperSourceUnavailable) && !errors.Is(err, errPaperKafkaUnavailable) {
+				return err
+			}
+			slog.Warn("account outbox transfer interrupted", "stream", name, "error", err)
+			delay = 5 * time.Second
+		}
+		if !moved {
+			select {
+			case <-ctx.Done():
+			case <-time.After(delay):
+			}
+		}
+	}
+	return nil
 }
 
 // handoff commits to this service's database before the caller acknowledges Accounts over HTTP.

@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from tradingbot.cli import main
 
@@ -38,6 +39,63 @@ def test_completed_run_is_not_overwritten(tmp_path):
     assert (output / "intents.json").read_bytes() == before
 
 
+def test_upstream_report_refuses_an_existing_output_before_running(monkeypatch, tmp_path):
+    from tradingbot.adapters import tradingagents_cli
+
+    def run_report(*args, **kwargs):
+        raise AssertionError("existing output must be refused before invoking the adapter")
+
+    monkeypatch.setattr(tradingagents_cli, "run_report", run_report)
+    output = tmp_path / "existing"
+    output.mkdir()
+    report = output / "report.json"
+    report.write_text("previous report", encoding="utf-8")
+    assert main([
+        "upstream-report", "--output", str(output), "--binary", str(tmp_path / "missing"),
+        "--model", "openai/gpt-test", "--prompt", "Summarize public market data",
+    ]) == 2
+    assert report.read_text(encoding="utf-8") == "previous report"
+
+
+def test_upstream_report_writes_only_the_completed_report(monkeypatch, tmp_path, capsys):
+    from tradingbot.adapters import tradingagents_cli
+
+    output = tmp_path / "run"
+    binary = tmp_path / "tradingagents"
+    report = {"report": "A standalone report", "provenance": {"upstream_version": "1.0.1"}}
+
+    def run_report(path, *, model, prompt):
+        assert path == binary
+        assert model == "openai/gpt-test"
+        assert prompt == "Summarize public market data"
+        return report
+
+    monkeypatch.setattr(tradingagents_cli, "run_report", run_report)
+    assert main([
+        "upstream-report", "--output", str(output), "--binary", str(binary),
+        "--model", "openai/gpt-test", "--prompt", "Summarize public market data",
+    ]) == 0
+    assert list(output.iterdir()) == [output / "report.json"]
+    assert json.loads((output / "report.json").read_text(encoding="utf-8")) == report
+    assert json.loads(capsys.readouterr().out) == {"report": str(output / "report.json")}
+
+
+def test_upstream_report_leaves_no_artifact_on_failure(monkeypatch, tmp_path, capsys):
+    from tradingbot.adapters import tradingagents_cli
+
+    def run_report(*args, **kwargs):
+        raise tradingagents_cli.TradingAgentsCLIError("unsupported binary digest")
+
+    monkeypatch.setattr(tradingagents_cli, "run_report", run_report)
+    output = tmp_path / "run"
+    assert main([
+        "upstream-report", "--output", str(output), "--binary", str(tmp_path / "missing"),
+        "--model", "openai/gpt-test", "--prompt", "Summarize public market data",
+    ]) == 2
+    assert list(tmp_path.iterdir()) == []
+    assert "unsupported binary digest" in capsys.readouterr().err
+
+
 def test_schema_export_uses_same_contract_as_adapter(tmp_path):
     output = tmp_path / "intent.schema.json"
     assert main(["schema", "--output", str(output)]) == 0
@@ -73,6 +131,7 @@ def test_doctor_exposes_actual_adapter_compatibility(capsys):
     assert main(["doctor"]) == 0
     components = json.loads(capsys.readouterr().out)
     assert components["tradingagents_adapter"]["compatible"] is True
+    assert components["tradingagents"] == "1.0.1"
 
 
 def test_doctor_identifies_an_incompatible_upstream_without_sensitive_config(monkeypatch, capsys):
@@ -82,8 +141,32 @@ def test_doctor_identifies_an_incompatible_upstream_without_sensitive_config(mon
         raise tradingagents.UpstreamCompatibilityError("TradingAgents propagate/portfolio changed")
 
     monkeypatch.setattr(tradingagents, "check_compatibility", incompatible)
-    assert main(["doctor"]) == 2
+    assert main(["doctor", "--legacy-python"]) == 2
     assert "propagate/portfolio changed" in capsys.readouterr().err
+
+
+def test_provider_login_uses_worker_runtime_and_existing_auth_directory(monkeypatch, tmp_path):
+    from tradingbot import cli
+    from tradingbot.adapters import tradingagents_worker
+
+    source = tmp_path / "trading-agents-worker"
+    binary = tmp_path / "node"
+    auth_home = tmp_path / "auth"
+    monkeypatch.setenv("TRADINGAGENTS_HOME", str(auth_home))
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-fixture-key")
+    monkeypatch.setattr(
+        tradingagents_worker, "configured_runtime", lambda: SimpleNamespace(node=binary, source=source)
+    )
+
+    def run(command, *, check, env):
+        assert command == [str(binary), str(source / "dist/cli/main.js"), "login", "chatgpt"]
+        assert not check
+        assert env["TRADINGAGENTS_HOME"] == str(auth_home)
+        assert "OPENAI_API_KEY" not in env
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    assert main(["provider-login"]) == 0
 
 
 def test_worker_cli_passes_explicit_archive_root(monkeypatch, tmp_path):

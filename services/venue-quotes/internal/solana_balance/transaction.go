@@ -3,6 +3,7 @@ package solana_balance
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -167,4 +168,30 @@ func (client *Client) CheckSubmission(ctx context.Context, recentBlockhash strin
 		return ErrExpired
 	}
 	return nil
+}
+
+// FeeForMessage returns the fee for the exact unsigned Solana message.
+func (client *Client) FeeForMessage(ctx context.Context, messageBase64 string) (uint64, error) {
+	const maxMessageBytes = 1232
+	if len(messageBase64) > base64.StdEncoding.EncodedLen(maxMessageBytes) {
+		return 0, ErrUnavailable
+	}
+	message, err := base64.StdEncoding.Strict().DecodeString(messageBase64)
+	if err != nil || len(message) == 0 || len(message) > maxMessageBytes ||
+		base64.StdEncoding.EncodeToString(message) != messageBase64 {
+		return 0, ErrUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	if err := client.checkGenesis(ctx); err != nil {
+		return 0, err
+	}
+	_, fee, err := rpcValue[uint64](ctx, client, "getFeeForMessage", messageBase64, rpcOptions{Commitment: "confirmed"})
+	if err != nil {
+		return 0, err
+	}
+	if fee == 0 {
+		return 0, ErrUnavailable
+	}
+	return fee, nil
 }

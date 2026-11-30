@@ -6,8 +6,9 @@ from uuid import UUID
 import pytest
 
 from tradingbot import worker
-from tradingbot.adapters import offline
+from tradingbot.adapters import offline, tradingagents_worker
 from tradingbot.llm_usage import NO_USAGE, LLMCall
+from tradingbot.upstream import UpstreamError
 
 JOB_ID = "00000000-0000-4000-8000-000000000001"
 TOKEN = "00000000-0000-4000-8000-000000000002"
@@ -15,6 +16,19 @@ WORKER_ID = "offline-worker-test"
 REQUEST = {"job_id": JOB_ID, "job_schema_version": "0.1"}
 RESULT = {"result_schema_version": "0.2", "batch": {}, "reports": {}, "metadata": {}}
 CALL_ID = UUID("00000000-0000-4000-8000-000000000003")
+
+
+def test_builtin_worker_checks_runtime_before_contacting_control(monkeypatch):
+    def missing_runtime():
+        raise UpstreamError("worker runtime missing")
+
+    def unexpected_control(*args, **kwargs):
+        pytest.fail("a worker without its runtime must not claim any jobs")
+
+    monkeypatch.setattr(tradingagents_worker, "configured_runtime", missing_runtime)
+    monkeypatch.setattr(worker, "ControlClient", unexpected_control)
+    with pytest.raises(UpstreamError, match="worker runtime missing"):
+        worker.run_worker("http://127.0.0.1:8080", WORKER_ID)
 
 
 def lease(claim_id, deadline, *, request=False, expires=None):

@@ -13,8 +13,8 @@ import (
 	"tradingbot/trading-api/internal/accounts"
 	"tradingbot/trading-api/internal/contract"
 	"tradingbot/trading-api/internal/jobs"
+	"tradingbot/trading-api/internal/paper_quotes"
 	"tradingbot/trading-api/internal/paper_risk"
-	"tradingbot/trading-api/internal/paper_sim"
 )
 
 var ErrQuoteMissing = errors.New("no pinned local paper quote is available")
@@ -90,6 +90,7 @@ type applicationFollower struct {
 	paper        FollowStore
 	input        accounts.ApplicationInput
 	recoveryOnly bool
+	openTape     func(Request) (*paper_quotes.Tape, error)
 }
 
 func (f applicationFollower) matchesDispatch(task jobs.PaperDispatchTask, body []byte) bool {
@@ -189,7 +190,10 @@ func (f applicationFollower) admit(ctx context.Context, application applicationP
 	}
 	var quote []byte
 	err := ErrQuoteMissing
-	if quotes != nil {
+	switch {
+	case f.openTape != nil:
+		quote, err = f.selectTapeQuote(ctx, application, now)
+	case quotes != nil:
 		quote, err = quotes(ctx, f.request.JobID)
 	}
 	if errors.Is(err, ErrQuoteMissing) {
@@ -208,7 +212,7 @@ func (f applicationFollower) admit(ctx context.Context, application applicationP
 	if len(quote) == 0 {
 		return FollowResult{}, ErrInvalid
 	}
-	if f.request.Identity != nil {
+	if f.request.Identity != nil && f.openTape == nil {
 		if verify == nil {
 			return FollowResult{}, fmt.Errorf("%w: no owner tape verifier configured", ErrInvalid)
 		}
@@ -294,10 +298,6 @@ func sameApplication(record accounts.ApplicationRecord, input accounts.Applicati
 type followedOrderStore struct {
 	FollowStore
 	input accounts.ApplicationInput
-}
-
-func (s followedOrderStore) JupiterFixtureSettlementEnabled() bool {
-	return paper_sim.JupiterFixtureSettlementEnabled(s.FollowStore)
 }
 
 func (s followedOrderStore) Reserve(ctx context.Context, order accounts.ReservationRequest) (accounts.Order, bool, error) {

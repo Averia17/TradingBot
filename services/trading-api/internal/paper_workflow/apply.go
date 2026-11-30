@@ -224,10 +224,6 @@ type researchOrderStore struct {
 	jobID string
 }
 
-func (s researchOrderStore) JupiterFixtureSettlementEnabled() bool {
-	return paper_sim.JupiterFixtureSettlementEnabled(s.Store)
-}
-
 func (s researchOrderStore) Reserve(ctx context.Context, request accounts.ReservationRequest) (accounts.Order, bool, error) {
 	request.ResearchJobID = s.jobID
 	return s.Store.Reserve(ctx, request)

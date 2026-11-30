@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,23 @@ import (
 )
 
 const testAgent = "TradingBot offline fixture contact@example.invalid"
+
+func TestResearchUniverseAndCustomSymbols(t *testing.T) {
+	defaultSymbols, err := parseSymbols(defaultResearchSymbols)
+	want := []string{"AAPL", "AMD", "AMZN", "AVGO", "GOOGL", "INTC", "META", "MSFT", "MU", "NFLX", "NVDA", "PLTR", "TSLA"}
+	if err != nil || !slices.Equal(defaultSymbols, want) {
+		t.Fatalf("default research symbols = %v, %v; want %v", defaultSymbols, err, want)
+	}
+	custom, err := parseSymbols("NVDA,TSLA,AMZN")
+	if err != nil || !slices.Equal(custom, []string{"NVDA", "TSLA", "AMZN"}) {
+		t.Fatalf("custom research symbols = %v, %v", custom, err)
+	}
+	for _, invalid := range []string{"", "NVDA,NVDA", "NVDA,TSM", "NVDA,ASML"} {
+		if _, err := parseSymbols(invalid); err == nil {
+			t.Errorf("unsupported research symbols accepted: %q", invalid)
+		}
+	}
+}
 
 func testSubmissions(t *testing.T, ticker string) []byte {
 	t.Helper()

@@ -1,7 +1,6 @@
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
-from importlib.metadata import version
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -10,32 +9,12 @@ import pytest
 
 from tradingbot.adapters import offline
 from tradingbot.adapters.offline import OfflineAnalysisCancelled, ScriptedModel, analyze_offline
+from tradingbot.adapters.tradingagents_cli import SOURCE_COMMIT, VERSION
 from tradingbot.budget import CallBudgetExceeded
 from tradingbot.contracts import DecisionBatch
 from tradingbot.security_identity import StablePointInTimeSnapshot
 from tradingbot.selection import plan_research
 from tradingbot.snapshots import load_snapshot
-from tradingbot.upstream import _git, _verify_repo
-
-
-@pytest.fixture(autouse=True)
-def upstream_pin(monkeypatch):
-    root = Path(__file__).resolve().parents[1]
-    lock = json.loads((root / "upstream.lock.json").read_text(encoding="utf-8"))
-    pin = next(repo for repo in lock["repositories"] if repo["name"] == "trading-agents")
-    if not (root / ".upstream-update.lock").is_file():
-        return pin
-    checkout = root / "vendor" / pin["name"]
-    head = _git(checkout, "rev-parse", "HEAD")
-    if head == pin["source_commit"]:
-        return pin
-    # The updater runs compatibility tests at the fetched candidate before
-    # publishing its pin. Exercise the same graph and checkout verification.
-    assert head == _git(checkout, "rev-parse", "FETCH_HEAD^{commit}")
-    pin = pin | {"ref": f"v{version('tradingagents')}", "source_commit": head}
-    _verify_repo(root, pin)
-    monkeypatch.setattr(offline, "verify", lambda *args, **kwargs: [pin])
-    return pin
 
 
 def job(max_llm_calls=64):
@@ -64,7 +43,7 @@ def job(max_llm_calls=64):
     }
 
 
-def test_offline_graph_produces_bound_portfolio_result_with_observed_usage(upstream_pin, monkeypatch):
+def test_offline_graph_produces_bound_portfolio_result_with_observed_usage(monkeypatch):
     request = job()
     deadline = datetime.now(UTC) + timedelta(minutes=5)
     authorized, invoked = set(), set()
@@ -108,8 +87,8 @@ def test_offline_graph_produces_bound_portfolio_result_with_observed_usage(upstr
     assert provenance["attempt"] == 2
     assert provenance["policy_version"] == request["policy_version"]
     assert provenance["data_manifest"] == request["data_manifest"]
-    assert provenance["upstream_version"] == upstream_pin["ref"].removeprefix("v")
-    assert provenance["upstream_sha"] == upstream_pin["source_commit"]
+    assert provenance["upstream_version"] == VERSION
+    assert provenance["upstream_sha"] == SOURCE_COMMIT
     assert len(provenance["config_sha256"]) == 64
     assert provenance["model_id"] == "scripted-offline-v1"
 

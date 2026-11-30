@@ -7,13 +7,21 @@ name = "self-custody-ai-trader"
 version = "0.1.0"
 description = "Portfolio-aware TradingAgents research boundary; no live execution"
 requires-python = ">=3.12,<3.13"
-dependencies = ["pandas>=3.0,<4", "pydantic>=2.10,<3", "stockstats>=0.6.9,<0.7", "tradingagents==0.7.1"]
+dependencies = [
+    "langchain-core>=1.6.6,<2",
+    "langsmith>=0.14.4,<1",
+    "pandas>=3.0,<4",
+    "pydantic>=2.10,<3",
+    "stockstats>=0.6.9,<0.7",
+]
 
 [project.optional-dependencies]
 evaluation = ["nautilus_trader==1.231.0"]
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "ruff>=0.12", "pytest-subtests>=0.13"]
+legacy-analysis = ["tradingagents==0.7.1"]
+paper = ["pandas", "pydantic", "stockstats"]
 
 [project.scripts]
 tradingbot = "tradingbot.cli:main"
@@ -23,6 +31,9 @@ packages = ["tradingbot"]
 
 [tool.hatch.build.targets.sdist]
 include = ["/tradingbot"]
+
+[tool.uv]
+default-groups = ["dev", "legacy-analysis"]
 
 [tool.uv.sources]
 tradingagents = {path = "vendor/trading-agents", editable = true}

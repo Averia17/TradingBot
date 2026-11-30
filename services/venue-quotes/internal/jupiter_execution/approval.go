@@ -14,9 +14,11 @@ import (
 	"filippo.io/edwards25519"
 
 	"tradingbot/venue-quotes/internal/quotes"
+	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 const approvalDomain = "TradingBot Jupiter Swap Approval v1\n"
+const settlementApprovalDomain = "TradingBot Jupiter Swap Approval v2\n"
 
 var (
 	ErrInvalid      = errors.New("invalid Jupiter execution request")
@@ -25,6 +27,7 @@ var (
 	ErrExpired      = errors.New("Jupiter execution approval or transaction expired")
 	ErrNotFound     = errors.New("Jupiter execution attempt not found")
 	ErrUnavailable  = errors.New("Jupiter execution service unavailable")
+	ErrUnverifiable = errors.New("Jupiter execution attempt predates settlement verification")
 
 	uuidPattern      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	hashPattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -40,20 +43,27 @@ type Request struct {
 // Approval is the independent verifier's authorization of an exact signed swap
 // against an active owner policy and a reservation issued by the account writer.
 type Approval struct {
-	SchemaVersion           string    `json:"schema_version"`
-	Network                 string    `json:"network"`
-	Owner                   string    `json:"owner"`
-	IntentID                string    `json:"intent_id"`
-	ReservationID           string    `json:"reservation_id"`
-	PolicySHA256            string    `json:"policy_sha256"`
-	SignedTransactionSHA256 string    `json:"signed_transaction_sha256"`
-	ProviderRequestID       string    `json:"provider_request_id"`
-	LastValidBlockHeight    string    `json:"last_valid_block_height"`
-	ExpiresAt               time.Time `json:"expires_at"`
+	SchemaVersion           string                                `json:"schema_version"`
+	Network                 string                                `json:"network"`
+	Owner                   string                                `json:"owner"`
+	IntentID                string                                `json:"intent_id"`
+	ReservationID           string                                `json:"reservation_id"`
+	PolicySHA256            string                                `json:"policy_sha256"`
+	SignedTransactionSHA256 string                                `json:"signed_transaction_sha256"`
+	ProviderRequestID       string                                `json:"provider_request_id"`
+	LastValidBlockHeight    string                                `json:"last_valid_block_height"`
+	ExpiresAt               time.Time                             `json:"expires_at"`
+	Settlement              *solana_balance.SettlementExpectation `json:"settlement,omitempty"`
 }
 
 // ApprovalMessage describes the bytes signed by the independent approval key.
 func ApprovalMessage(canonicalJSON []byte) []byte {
+	var header struct {
+		SchemaVersion string `json:"schema_version"`
+	}
+	if json.Unmarshal(canonicalJSON, &header) == nil && header.SchemaVersion == "2" {
+		return append([]byte(settlementApprovalDomain), canonicalJSON...)
+	}
 	return append([]byte(approvalDomain), canonicalJSON...)
 }
 
@@ -72,12 +82,24 @@ func validateApproval(req Request, publicKey ed25519.PublicKey, owner, policyHas
 		return Approval{}, "", ErrInvalid
 	}
 	canonical, err := json.Marshal(a)
-	if err != nil || !bytes.Equal(raw, canonical) || a.SchemaVersion != "1" || a.Network != quotes.SolanaMainnet ||
-		!validID(a.IntentID) || !validID(a.ReservationID) || !hashPattern.MatchString(a.SignedTransactionSHA256) ||
-		!requestIDPattern.MatchString(a.ProviderRequestID) || a.ExpiresAt.IsZero() {
+	if err != nil || !bytes.Equal(raw, canonical) || a.Network != quotes.SolanaMainnet ||
+		!ValidID(a.IntentID) || !ValidID(a.ReservationID) || !hashPattern.MatchString(a.SignedTransactionSHA256) ||
+		!ValidProviderRequestID(a.ProviderRequestID) || a.ExpiresAt.IsZero() {
 		return Approval{}, "", ErrInvalid
 	}
 	if _, valid := quotes.PositiveAmount(a.LastValidBlockHeight); !valid {
+		return Approval{}, "", ErrInvalid
+	}
+	switch a.SchemaVersion {
+	case "1":
+		if a.Settlement != nil {
+			return Approval{}, "", ErrInvalid
+		}
+	case "2":
+		if a.Settlement == nil || !a.Settlement.Valid() || a.Settlement.SignedTransactionSHA256 != a.SignedTransactionSHA256 {
+			return Approval{}, "", ErrInvalid
+		}
+	default:
 		return Approval{}, "", ErrInvalid
 	}
 	if a.Owner != owner || a.PolicySHA256 != policyHash {
@@ -109,6 +131,12 @@ func decodeBase64(encoded string, maxBytes int) ([]byte, bool) {
 	return decoded, err == nil && len(decoded) <= maxBytes && base64.StdEncoding.EncodeToString(decoded) == encoded
 }
 
-func validID(s string) bool {
+// ValidID checks canonical nonzero intent and reservation UUIDs.
+func ValidID(s string) bool {
 	return s != "00000000-0000-0000-0000-000000000000" && uuidPattern.MatchString(s)
+}
+
+// ValidProviderRequestID checks the request ID accepted by the execution contract.
+func ValidProviderRequestID(value string) bool {
+	return requestIDPattern.MatchString(value)
 }

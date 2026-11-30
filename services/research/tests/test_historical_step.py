@@ -210,12 +210,9 @@ def test_ablation_keeps_the_archive_and_changes_only_selected_graph_inputs(
     model_call = offline.ScriptedModel._call
 
     def capture_manager_prompt(self, messages, *args, **kwargs):
-        manager_prompts.extend(
-            message.content
-            for message in messages
-            if isinstance(message.content, str)
-            and message.content.startswith("As the Portfolio Manager,")
-        )
+        parts = [message.content for message in messages if isinstance(message.content, str)]
+        if any(offline.FINAL_RESEARCH in part for part in parts):
+            manager_prompts.append("\n".join(parts))
         return model_call(self, messages, *args, **kwargs)
 
     monkeypatch.setattr(offline.ScriptedModel, "_call", capture_manager_prompt)
@@ -231,7 +228,7 @@ def test_ablation_keeps_the_archive_and_changes_only_selected_graph_inputs(
     assert len({item["metadata"]["provenance"]["config_sha256"] for item in results.values()}) == 4
     assert len({item["batch"]["run_id"] for item in results.values()}) == 4
     assert len({item["reports"]["TSLA"]["market_report"] for item in results.values()}) == 1
-    assert [item["metadata"]["llm_calls"] for item in results.values()] == [12, 12, 10, 12]
+    assert [item["metadata"]["llm_calls"] for item in results.values()] == [5, 5, 3, 5]
     assert len(manager_prompts) == 5
     assert manager_prompts[-1] == manager_prompts[0]
     for (variant, item), prompt in zip(results.items(), manager_prompts[:-1], strict=True):

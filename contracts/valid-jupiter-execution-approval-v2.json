@@ -1,0 +1,24 @@
+{
+  "schema_version": "2",
+  "network": "solana-mainnet",
+  "owner": "FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z",
+  "intent_id": "7c4d4963-94e7-498b-8869-4e46feacbdd0",
+  "reservation_id": "7c4d4963-94e7-498b-8869-4e46feacbdd1",
+  "policy_sha256": "f1b3c23acf8f7cd6e632084076d898d9f552503c3b9effbbd8c720b48926a89c",
+  "signed_transaction_sha256": "8226284ddae9c89e94db579a55c8479532f5fb60a4005ef817b43e8edbdc7fc1",
+  "provider_request_id": "example-request",
+  "last_valid_block_height": "312345678",
+  "expires_at": "2026-11-30T20:01:00Z",
+  "settlement": {
+    "signed_transaction_sha256": "8226284ddae9c89e94db579a55c8479532f5fb60a4005ef817b43e8edbdc7fc1",
+    "input_account": "HU2S9ByyqbnCD2SVfvr9qoLtDTtyTnMZoMaw1xpr6cTb",
+    "input_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "input_decimals": 6,
+    "output_account": "3sTKiXLDbsHWM1ua4jMKb1n8TtTD3oagV42u9yLLvANR",
+    "output_mint": "BQ72nSv9f3PRyRKCBnHLVrerrv37CYTHm5h3s9VSGQDV",
+    "output_decimals": 0,
+    "input_amount": "200000000",
+    "minimum_output_amount": "100",
+    "maximum_fee_lamports": "5000"
+  }
+}

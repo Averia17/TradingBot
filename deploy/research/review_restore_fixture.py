@@ -124,7 +124,7 @@ def _queue_opening(compose, root, account_id, policy, registry, tape, start):
         "-T",
         "--pull",
         "never",
-        "paper-entry",
+        "research-paper-entry",
         "--root",
         "/archive",
         "--plan-ref",

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Jupiter Owner Policy v1",
+  "description": "Canonical JSON authenticated by a pinned Ed25519 owner policy key. The signer enforces raw uint64 bounds.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "owner", "expires_at", "routes"],
+  "properties": {
+    "schema_version": {"const": "1"},
+    "owner": {"$ref": "jupiter-adapter.schema.json#/$defs/Address"},
+    "expires_at": {"$ref": "jupiter-adapter.schema.json#/$defs/Time"},
+    "routes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {"$ref": "#/$defs/RouteLimits"}
+    }
+  },
+  "$defs": {
+    "RouteLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_sha256", "maximum_input_amount", "minimum_output_numerator",
+        "minimum_output_denominator", "maximum_fee_lamports", "maximum_slippage_bps"
+      ],
+      "properties": {
+        "profile_sha256": {"$ref": "jupiter-adapter.schema.json#/$defs/Hash"},
+        "maximum_input_amount": {"$ref": "jupiter-adapter.schema.json#/$defs/PositiveRawAmount"},
+        "minimum_output_numerator": {"$ref": "jupiter-adapter.schema.json#/$defs/PositiveRawAmount"},
+        "minimum_output_denominator": {"$ref": "jupiter-adapter.schema.json#/$defs/PositiveRawAmount"},
+        "maximum_fee_lamports": {"$ref": "jupiter-adapter.schema.json#/$defs/PositiveRawAmount"},
+        "maximum_slippage_bps": {"$ref": "jupiter-adapter.schema.json#/$defs/BasisPoints"}
+      }
+    }
+  }
+}

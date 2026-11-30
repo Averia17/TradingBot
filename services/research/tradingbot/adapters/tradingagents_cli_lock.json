@@ -1,0 +1,10 @@
+{
+  "version": "1.0.1",
+  "source_commit": "121265d18d467ac717f7af99cb0d669c15d2e73c",
+  "binary_sha256": {
+    "tradingagents-darwin-arm64": "22d15cd7fb1f1e5ab31abe2bac5f06c992e569583a9a79d376d2b16e9fffaaef",
+    "tradingagents-darwin-x64": "41cb7ab454af49b4d7c510fc8b6d3b183ca0f3a5687a88dd27406fefc96bc687",
+    "tradingagents-linux-arm64": "e2d77efb02c718f03a2007d35a469521bc569a5e31fab1c6938538aba94de30c",
+    "tradingagents-linux-x64": "6bf8f17a4fa02c74358c2943756038f840044c025a68329075c07497bae32717"
+  }
+}
