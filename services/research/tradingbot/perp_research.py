@@ -10,10 +10,10 @@ from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import AwareDatetime, Field
 
-from tradingbot.adapters.tradingagents import create_runtime, usage_model_identities
+from tradingbot.adapters.tradingagents import create_runtime
 from tradingbot.budget import CallBudget, capture_usage
 from tradingbot.contracts import DECIMAL_PATTERN, Contract, NonEmpty, PortfolioSnapshot, Symbol
-from tradingbot.research import DecisionError, collect_reports
+from tradingbot.research import DecisionError
 from tradingbot.snapshots import decode_pinned_json
 
 MAX_STUDY_BYTES = 128 * 1024
@@ -207,11 +207,8 @@ def run_perp_research(args) -> dict:
     screen = screen_study(args.screen_binary, _read(args.study))
     if screen.as_of > datetime.now(UTC):
         raise ValueError("perpetual study cutoff cannot be in the future")
-    fixture = args.fixture_forecast is not None
-    if fixture != (screen.source_mode == "synthetic_fixture"):
-        raise ValueError("synthetic studies require a fixture forecast, observed studies require AI")
-    if fixture and (args.config is not None or args.usage_output is not None):
-        raise ValueError("fixture uses no provider config or usage capture")
+    if screen.source_mode != "observed_market":
+        raise ValueError("perpetual forecasts require observed market data")
     symbols = sorted({market.symbol for market in screen.markets if market.options})
     budget = CallBudget(args.max_calls)
     report = {
@@ -244,22 +241,14 @@ def run_perp_research(args) -> dict:
         cash_asset="USD",
     )
     date = book.as_of.date().isoformat()
-    if fixture:
-        from tradingbot.demo import SyntheticGraph
-
-        reports = collect_reports(SyntheticGraph(), symbols, date, book)
-        proposal = PerpProposal.model_validate(decode_pinned_json(_read(args.fixture_forecast)))
+    overrides = decode_pinned_json(_read(args.config)) if args.config else None
+    with capture_usage(args.usage_output, budget, "provider_reported"):
+        runtime = create_runtime(overrides, budget=budget)
+        with budget.role("research"):
+            reports = runtime.collect_reports(symbols, date, book)
+        with budget.role("portfolio_allocator"):
+            proposal = allocate_perp(runtime, screen, reports)
         decision = assess_proposal(screen, reports, proposal)
-    else:
-        overrides = decode_pinned_json(_read(args.config)) if args.config else None
-        with capture_usage(args.usage_output, budget, "provider_reported"):
-            runtime = create_runtime(args.study.parent / "upstream-runtime", overrides, callbacks=[budget])
-            budget.configure_identities(usage_model_identities(runtime.config))
-            with budget.role("research"):
-                reports = collect_reports(runtime.adapter, symbols, date, book)
-            with budget.role("portfolio_allocator"):
-                proposal = allocate_perp(runtime.decision_model(), screen, reports)
-            decision = assess_proposal(screen, reports, proposal)
     return report | decision | budget.summary() | {
-        "forecast_source": "scripted_fixture" if fixture else "tradingagents_research_allocator",
+        "forecast_source": "tradingagents_research_allocator",
     }

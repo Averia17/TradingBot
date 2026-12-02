@@ -7,10 +7,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -24,7 +26,10 @@ type rpcProgram struct {
 	ProgramID string `json:"programId"`
 }
 
-const mainnetGenesisHash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+// MainnetGenesisHash identifies the Solana mainnet cluster.
+const MainnetGenesisHash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+
+const mainnetGenesisHash = MainnetGenesisHash
 
 type rpcTokenAccount struct {
 	Pubkey  string `json:"pubkey"`
@@ -146,6 +151,8 @@ func rpcCall[T any](ctx context.Context, client *Client, method string, params .
 
 // rpcLookup allows an explicit null response but requires a result member.
 func rpcLookup[T any](ctx context.Context, client *Client, method string, params ...any) (*T, error) {
+	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
 	body, err := json.Marshal(struct {
 		JSONRPC string `json:"jsonrpc"`
 		ID      int    `json:"id"`
@@ -159,10 +166,23 @@ func rpcLookup[T any](ctx context.Context, client *Client, method string, params
 	if err != nil {
 		return nil, ErrUnavailable
 	}
+	if method == "sendTransaction" {
+		request.GetBody = nil
+	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Cache-Control", "no-cache")
 	response, err := client.http.Do(request)
+	if err != nil && canRetryRPCRead(method, err) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// A connection reset before response headers can be replayed once for
+		// these reads. The replay uses the same bytes and deadline.
+		retry := request.Clone(ctx)
+		retry.Body = io.NopCloser(bytes.NewReader(body))
+		response, err = client.http.Do(retry)
+	}
 	if err != nil {
 		return nil, rpcError(err)
 	}
@@ -187,6 +207,17 @@ func rpcLookup[T any](ctx context.Context, client *Client, method string, params
 		return nil, ErrUnavailable
 	}
 	return result, nil
+}
+
+func canRetryRPCRead(method string, err error) bool {
+	switch method {
+	case "getGenesisHash", "getBalance", "getTokenAccountsByOwner", "getAccountInfo", "getMultipleAccounts",
+		"getSignatureStatuses", "getTransaction", "getBlockHeight", "isBlockhashValid", "getFeeForMessage":
+		const wsaConnectionReset = syscall.Errno(10054)
+		return errors.Is(err, syscall.ECONNRESET) || (runtime.GOOS == "windows" && errors.Is(err, wsaConnectionReset))
+	default:
+		return false
+	}
 }
 
 func (client *Client) checkGenesis(ctx context.Context) error {

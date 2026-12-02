@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"os"
 
 	"tradingbot/trading-api/internal/accounts"
@@ -27,14 +26,7 @@ type accountService interface {
 	Close()
 }
 
-func openPaperServices(ctx context.Context, fixtureDSN string) (researchService, accountService, func(), error) {
-	if fixtureDSN != "" {
-		research, paper, err := openFixtureStores(ctx, fixtureDSN)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		return research, paper, func() { paper.Close(); research.Close() }, nil
-	}
+func openPaperServices() (researchService, accountService, func(), error) {
 	token, err := accounts_http.InternalToken()
 	if err != nil {
 		return nil, nil, nil, err
@@ -51,29 +43,10 @@ func openPaperServices(ctx context.Context, fixtureDSN string) (researchService,
 	return research, paper, func() { paper.Close(); research.Close() }, nil
 }
 
-func openAccountService(ctx context.Context, fixtureDSN string) (accountService, error) {
-	if fixtureDSN != "" {
-		return accounts.Open(ctx, fixtureDSN)
-	}
+func openAccountService() (accountService, error) {
 	token, err := accounts_http.InternalToken()
 	if err != nil {
 		return nil, err
 	}
 	return accounts_http.NewClient(os.Getenv("TRADINGBOT_ACCOUNTS_URL"), token)
-}
-
-// openFixtureStores keeps direct Postgres fixtures isolated from the service configuration.
-func openFixtureStores(ctx context.Context, dsn string) (*jobs.Store, *accounts.Store, error) {
-	ctx, cancel := context.WithTimeout(ctx, paperOperationTimeout)
-	defer cancel()
-	research, err := jobs.Open(ctx, dsn)
-	if err != nil {
-		return nil, nil, errors.New("research job storage startup failed; check PostgreSQL configuration")
-	}
-	paper, err := accounts.Open(ctx, dsn)
-	if err != nil {
-		research.Close()
-		return nil, nil, errors.New("paper ledger startup failed; check PostgreSQL configuration")
-	}
-	return research, paper, nil
 }

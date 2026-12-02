@@ -1,0 +1,39 @@
+name: Deploy production
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_only:
+        description: Build the production images without starting services
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tradingbot-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: [self-hosted, tradingbot-prod]
+    environment: production
+    timeout-minutes: 45
+    steps:
+      - name: Check out the selected production revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Deploy production with Docker Compose
+        shell: bash
+        env:
+          BUILD_ONLY: ${{ inputs.build_only }}
+        run: |
+          if [ "$BUILD_ONLY" = false ]; then
+            sh ./deploy/deploy_prod.sh
+          else
+            sh ./deploy/deploy_prod.sh --build-only
+          fi

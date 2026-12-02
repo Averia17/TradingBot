@@ -2,10 +2,10 @@ import base64
 import json
 from datetime import datetime
 from hashlib import sha256
-from pathlib import Path
 
 import msgspec
 import pytest
+from service import TESTDATA
 
 from tradingbot_evaluation.__main__ import main
 from tradingbot_evaluation.ablation_evidence import derive_ablation_evidence
@@ -542,8 +542,7 @@ def test_export_rejects_wrong_source_and_cross_document_binding():
 
 
 def test_read_producer_contract_fixture_and_keep_both_intent_ids():
-    root = Path(__file__).resolve().parents[3]
-    exported = (root / "contracts" / "valid-research-replay-export.json").read_bytes()
+    exported = (TESTDATA / "valid-research-replay-export.json").read_bytes()
     before = "2026-10-04T12:00:00Z"
     after = "2026-10-04T12:02:00Z"
     quotes = [

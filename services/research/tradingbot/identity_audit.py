@@ -13,10 +13,14 @@ from pydantic import Field, TypeAdapter
 
 from tradingbot.contracts import (
     DECIMAL_PATTERN,
+    AddOnlyCashReserveBPS,
     Contract,
     DecisionBatch,
     PortfolioSnapshot,
+    StrategyProfile,
     Symbol,
+    add_only_cash_limits,
+    validate_strategy_horizons,
 )
 from tradingbot.prepared_analysis import REPORTS_BY_KIND, build_prepared_reports
 from tradingbot.security_identity import (
@@ -90,6 +94,8 @@ class _PreparedJob(_IdentityJobFields):
     job_schema_version: Literal["0.3"]
     analysis_mode: Literal["prepared_provider"]
     max_llm_calls: _SingleCall
+    strategy_profile: StrategyProfile = None
+    add_only_cash_reserve_bps: AddOnlyCashReserveBPS = None
 
 
 _Job = _OfflineJob | _PreparedJob
@@ -251,6 +257,10 @@ def _validate_record(row: _ExportRow, job: _Job, result: _Result, owner: Archive
         raise ValueError("stored result provenance differs from the accepted job or attempt")
 
     batch = result.batch
+    if isinstance(job, _PreparedJob):
+        validate_strategy_horizons(batch.intents, job.strategy_profile)
+        if job.add_only_cash_reserve_bps is not None:
+            add_only_cash_limits(job.portfolio, job.add_only_cash_reserve_bps).validate(batch.intents)
     if (
         batch.portfolio_snapshot_id != job.portfolio.snapshot_id
         or batch.as_of != job.portfolio.as_of

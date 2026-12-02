@@ -1,18 +1,17 @@
 import json
+import re
 from datetime import date, timedelta
 from decimal import Decimal
-from pathlib import Path
 
 import msgspec
 import pytest
+from service import command
 
 from tradingbot_evaluation.__main__ import main
 from tradingbot_evaluation.operating_costs import OperatingCosts
 from tradingbot_evaluation.statistics import (
     EvaluationEvidence,
     EvaluationProtocol,
-    evaluate_statistics,
-    load_evidence,
     load_protocol,
     protocol_sha256,
 )
@@ -113,20 +112,26 @@ def encode(value):
     return json.dumps(value).encode()
 
 
-def evaluate(manifest, evidence, *, expected=None):
-    protocol = load_protocol(encode(manifest))
-    return evaluate_statistics(
-        protocol,
-        load_evidence(encode(evidence)),
-        expected_protocol_sha256=expected or protocol_sha256(protocol),
-    )
+def statistics(tmp_path, manifest, evidence, *, expected=None):
+    protocol_file = tmp_path / "protocol.json"
+    evidence_file = tmp_path / "evidence.json"
+    protocol_file.write_bytes(encode(manifest))
+    evidence_file.write_bytes(encode(evidence))
+    pin = expected or protocol_sha256(load_protocol(encode(manifest)))
+    return command("statistics", protocol_file, evidence_file, "--protocol-sha256", pin)
 
 
-def test_purge_embargo_and_deterministic_paired_intervals_cover_registered_family():
+def evaluate(tmp_path, manifest, evidence):
+    result = statistics(tmp_path, manifest, evidence)
+    assert result.returncode == 0, result.stderr.decode()
+    return json.loads(result.stdout)
+
+
+def test_purge_embargo_and_deterministic_paired_intervals_cover_registered_family(tmp_path):
     manifest = protocol_document()
     evidence = evidence_document(manifest)
-    result = evaluate(manifest, evidence)
-    assert result == evaluate(manifest, evidence)
+    result = evaluate(tmp_path, manifest, evidence)
+    assert result == evaluate(tmp_path, manifest, evidence)
     assert result["protocol_sha256"] == evidence["protocol_sha256"]
     assert result["split_audit"]["retained"] == {
         "train": ["train"],
@@ -160,20 +165,21 @@ def test_purge_embargo_and_deterministic_paired_intervals_cover_registered_famil
 
 
 @pytest.mark.parametrize("kind", ["market_observation", "factual_memory"])
-def test_future_information_fails_even_when_decision_would_be_purged(kind):
+def test_future_information_fails_even_when_decision_would_be_purged(tmp_path, kind):
     manifest = protocol_document()
     evidence = evidence_document(manifest)
     evidence["decisions"][1]["inputs"] = [
         {"reference_id": "future", "kind": kind, "observed_at": at(1), "available_at": at(2, 1)}
     ]
-    with pytest.raises(ValueError, match="future"):
-        evaluate(manifest, evidence)
+    result = statistics(tmp_path, manifest, evidence)
+    assert result.returncode == 2
+    assert re.search(r"future", result.stderr.decode())
 
 
 @pytest.mark.parametrize(
     "problem", ["missing", "out_of_order", "absent_benchmark", "unequal_funding"]
 )
-def test_incomplete_or_incomparable_nav_is_rejected(problem):
+def test_incomplete_or_incomparable_nav_is_rejected(tmp_path, problem):
     manifest = protocol_document()
     evidence = evidence_document(manifest)
     days = evidence["daily_nav"]
@@ -185,25 +191,31 @@ def test_incomplete_or_incomparable_nav_is_rejected(problem):
         days[9]["nav_usd"].pop("baseline")
     else:
         days[0]["nav_usd"]["agent"] = "1000.01"
-    with pytest.raises(ValueError, match="NAV|funding"):
-        evaluate(manifest, evidence)
+    result = statistics(tmp_path, manifest, evidence)
+    assert result.returncode == 2
+    assert re.search(r"NAV|funding", result.stderr.decode())
 
 
-def test_protocol_change_is_detected_and_no_unregistered_compare_is_accepted():
+def test_protocol_change_is_detected_and_no_unregistered_compare_is_accepted(tmp_path):
     manifest = protocol_document()
     evidence = evidence_document(manifest)
     frozen = evidence["protocol_sha256"]
     manifest["bootstrap"]["seed"] += 1
-    with pytest.raises(ValueError, match="protocol SHA-256"):
-        evaluate(manifest, evidence, expected=frozen)
-    with pytest.raises(ValueError, match="protocol SHA-256"):
-        evaluate(manifest, evidence)
+    result = statistics(tmp_path, manifest, evidence, expected=frozen)
+    assert result.returncode == 2
+    assert re.search(r"protocol SHA-256", result.stderr.decode())
+    result = statistics(tmp_path, manifest, evidence)
+    assert result.returncode == 2
+    assert re.search(r"protocol SHA-256", result.stderr.decode())
     manifest["primary_comparison_id"] = "late-pick"
-    with pytest.raises(ValueError, match="registered"):
-        load_protocol(encode(manifest))
+    protocol_file = tmp_path / "invalid.json"
+    protocol_file.write_bytes(encode(manifest))
+    result = command("freeze-statistics", protocol_file)
+    assert result.returncode == 2
+    assert b"registered" in result.stderr
 
 
-def test_utc_boundary_purge_and_embargo_nav_does_not_enter_paired_returns():
+def test_utc_boundary_purge_and_embargo_nav_does_not_enter_paired_returns(tmp_path):
     manifest = protocol_document()
     original = evidence_document(manifest)
     changed = evidence_document(manifest)
@@ -211,31 +223,31 @@ def test_utc_boundary_purge_and_embargo_nav_does_not_enter_paired_returns():
     examples = changed["decisions"]
     examples.append(decision("offset_decision", 3, 5) | {"as_of": "2026-01-03T23:30:00-02:00"})
     examples.append(decision("end_on_boundary", 3, 4) | {"label_end": at(4)})
-    result = evaluate(manifest, changed)
-    assert result["comparisons"] == evaluate(manifest, original)["comparisons"]
+    result = evaluate(tmp_path, manifest, changed)
+    assert result["comparisons"] == evaluate(tmp_path, manifest, original)["comparisons"]
     exclusions = {row["decision_id"]: row for row in result["split_audit"]["excluded"]}
     assert exclusions["offset_decision"]["split"] == "validation"
     assert exclusions["offset_decision"]["reason"] == "embargo"
     assert exclusions["end_on_boundary"]["reason"] == "label_horizon_overlap"
 
 
-def test_insufficient_corrected_quantile_resolution_is_inconclusive():
+def test_insufficient_corrected_quantile_resolution_is_inconclusive(tmp_path):
     manifest = protocol_document()
     manifest["bootstrap"].update(family_alpha_bps=100, replications=100)
-    report = evaluate(manifest, evidence_document(manifest))
+    report = evaluate(tmp_path, manifest, evidence_document(manifest))
     assert report["bootstrap"]["corrected_tail_draws_floor"] == 0
     assert report["comparisons"][0]["daily_excess_bps_interval"] is None
     assert report["comparisons"][0]["inconclusive_reason"] == "too_few_corrected_tail_draws"
 
 
 @pytest.mark.parametrize("cutoff", [None, "2025-07-01"])
-def test_retrospective_evidence_and_weak_sample_cannot_claim_oos_or_power(cutoff):
+def test_retrospective_evidence_and_weak_sample_cannot_claim_oos_or_power(tmp_path, cutoff):
     manifest = protocol_document()
     manifest["source_mode"] = "retrospective"
     manifest["model_training_cutoff"] = cutoff
     manifest["bootstrap"]["minimum_blocks"] = 9
     evidence = evidence_document(manifest)
-    result = evaluate(manifest, evidence)
+    result = evaluate(tmp_path, manifest, evidence)
     suffix = "unknown" if cutoff is None else "unverified"
     assert result["evidence_classification"] == f"retrospective_training_cutoff_{suffix}"
     assert result["clean_out_of_sample"] is result["alpha_measured"] is False
@@ -243,12 +255,12 @@ def test_retrospective_evidence_and_weak_sample_cannot_claim_oos_or_power(cutoff
     assert all(row["status"] == "inconclusive" for row in result["comparisons"])
     assert result["comparisons"][0]["daily_excess_bps_interval"] is None
     evidence["clean_out_of_sample"] = True
-    with pytest.raises(ValueError, match="unknown field"):
-        evaluate(manifest, evidence)
+    result = statistics(tmp_path, manifest, evidence)
+    assert result.returncode == 2
+    assert re.search(r"unknown field", result.stderr.decode())
 
 
 def test_published_statistics_schemas_and_cli_use_frozen_protocol(tmp_path, capsys):
-    contracts = Path(__file__).resolve().parents[3] / "contracts"
     for name, dto in (
         ("protocol", EvaluationProtocol),
         ("evidence", EvaluationEvidence),
@@ -256,9 +268,6 @@ def test_published_statistics_schemas_and_cli_use_frozen_protocol(tmp_path, caps
     ):
         assert main(["statistics-schema", name]) == 0
         actual = json.loads(capsys.readouterr().out)
-        assert actual == json.loads(
-            (contracts / f"evaluation-{name}.schema.json").read_text("utf-8")
-        )
         assert actual.pop("$schema") == "https://json-schema.org/draft/2020-12/schema"
         assert actual == json.loads(msgspec.json.encode(msgspec.json.schema(dto)))
 
@@ -278,7 +287,7 @@ def test_published_statistics_schemas_and_cli_use_frozen_protocol(tmp_path, caps
     assert json.loads(capsys.readouterr().out)["protocol_sha256"] == frozen
 
 
-def test_paper_nav_provenance_must_be_bound_to_its_exclusive_protocol_source():
+def test_paper_nav_provenance_is_bound_to_protocol(tmp_path):
     manifest = protocol_document() | {
         "schema_version": "0.2",
         "nav_basis": "execution_net",
@@ -288,17 +297,19 @@ def test_paper_nav_provenance_must_be_bound_to_its_exclusive_protocol_source():
         "schema_version": "0.2",
         "daily_nav_basis": "execution_net",
     }
-    with pytest.raises(ValueError, match="paper NAV provenance"):
-        evaluate(manifest, evidence)
+    rejected = statistics(tmp_path, manifest, evidence)
+    assert rejected.returncode == 2
+    assert b"paper NAV provenance" in rejected.stderr
     evidence["paper_nav_provenance"] = {
         "method": "paper_ledger_export",
         "paper_nav_sha256": "c" * 64,
         "account_id": "paper-fixture",
     }
-    with pytest.raises(ValueError, match="paper NAV provenance"):
-        evaluate(manifest, evidence)
+    rejected = statistics(tmp_path, manifest, evidence)
+    assert rejected.returncode == 2
+    assert b"paper NAV provenance" in rejected.stderr
     evidence["paper_nav_provenance"]["paper_nav_sha256"] = manifest["paper_nav_sha256"]
-    result = evaluate(manifest, evidence)
+    result = evaluate(tmp_path, manifest, evidence)
     assert result["comparisons_nav_basis"] == "execution_net"
     assert result["paper_nav_provenance_declared"] == evidence["paper_nav_provenance"]
     assert result["verification_scope"]["ledger_provenance_verified"] is False
@@ -306,11 +317,14 @@ def test_paper_nav_provenance_must_be_bound_to_its_exclusive_protocol_source():
         "replay_sha256": "c" * 64,
         "benchmarks": [{"kind": "cash", "series_id": "baseline"}],
     }
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        load_protocol(encode(manifest))
+    file = tmp_path / "conflicting.json"
+    file.write_bytes(encode(manifest))
+    result = command("freeze-statistics", file)
+    assert result.returncode == 2
+    assert b"mutually exclusive" in result.stderr
 
 
-def risk_sample(days, strategy, benchmark):
+def risk_sample(tmp_path, days, strategy, benchmark):
     manifest = protocol_document()
     manifest.update(
         nav_basis="execution_net",
@@ -327,12 +341,12 @@ def risk_sample(days, strategy, benchmark):
             )
         ],
     }
-    return evaluate(manifest, evidence)
+    return evaluate(tmp_path, manifest, evidence)
 
 
-def test_risk_uses_matched_paths_and_declares_unequal_mark_intervals():
+def test_risk_uses_matched_paths_and_declares_unequal_mark_intervals(tmp_path):
     report = risk_sample(
-        (8, 9, 11, 12), ("100", "110", "99", "108.9"), ("100", "120", "108", "108")
+        tmp_path, (8, 9, 11, 12), ("100", "110", "99", "108.9"), ("100", "120", "108", "108")
     )
     method = report["risk_method"]
     assert method["mark_count"] == 4 and method["return_count"] == 3
@@ -369,9 +383,9 @@ def test_risk_uses_matched_paths_and_declares_unequal_mark_intervals():
     ],
 )
 def test_risk_ratios_need_observations_and_nonzero_variation(
-    days, strategy, volatility, downside, drawdown
+    tmp_path, days, strategy, volatility, downside, drawdown
 ):
-    report = risk_sample(days, strategy, ("100",) * len(days))
+    report = risk_sample(tmp_path, days, strategy, ("100",) * len(days))
     risk = report["comparisons"][0]["risk"]["strategy"]
     assert risk["volatility_bps"] == volatility
     assert risk["downside_deviation_bps"] == downside

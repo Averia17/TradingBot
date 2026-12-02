@@ -1,0 +1,280 @@
+package trading_api
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"tradingbot/trading-api/internal/contract"
+	"tradingbot/trading-api/internal/jobs"
+)
+
+const PortfolioRefreshPath = "/v1/research/portfolio-refresh"
+
+var errRefreshInputUnavailable = errors.New("portfolio refresh input unavailable")
+
+type portfolioRefreshStore interface {
+	StartPortfolioRefresh(context.Context, string, string, string, *jobs.RefreshInput, time.Duration) (jobs.RefreshJob, error)
+	GetPortfolioRefresh(context.Context, string, string, string) (jobs.Job, jobs.Result, time.Time, error)
+}
+
+// PortfolioRefreshInput is produced from the owner-published archive and
+// Accounts. None of these fields are accepted from the Telegram caller.
+type PortfolioRefreshInput struct {
+	Portfolio             contract.Portfolio
+	MarketAsOf            time.Time
+	PolicyVersion         string
+	StrategyProfile       contract.ResearchStrategyProfile
+	AddOnlyCashReserveBPS contract.AddOnlyCashReserveBPS
+	RegistryRef           string
+	DataRef               string
+	DataSHA256            string
+	Securities            []jobs.ReportTarget
+}
+
+type PortfolioRefresher struct {
+	accountID string
+	registry  string
+	maxAge    time.Duration
+	store     portfolioRefreshStore
+	prepare   func(context.Context) (PortfolioRefreshInput, error)
+}
+
+type portfolioRefreshResponse struct {
+	SchemaVersion string                   `json:"schema_version"`
+	Status        string                   `json:"status"`
+	JobID         string                   `json:"job_id"`
+	Report        *portfolioResearchReport `json:"report,omitempty"`
+}
+
+func NewPortfolioRefresher(accountID, registry string, maxAge time.Duration, store portfolioRefreshStore,
+	prepare func(context.Context) (PortfolioRefreshInput, error)) (*PortfolioRefresher, error) {
+	if !jobUUID.MatchString(accountID) || !sha256Hex.MatchString(registry) ||
+		maxAge <= 0 || store == nil || prepare == nil {
+		return nil, errors.New("invalid portfolio research refresh configuration")
+	}
+	return &PortfolioRefresher{accountID, registry, maxAge, store, prepare}, nil
+}
+
+func (h *PortfolioRefresher) Handler(token string) (http.Handler, error) {
+	if !sha256Hex.MatchString(token) {
+		return nil, errors.New("invalid Telegram research refresh token")
+	}
+	authorization := []byte("Bearer " + token)
+	slots := make(chan struct{}, 2)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+PortfolioRefreshPath, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			writeError(w, http.StatusServiceUnavailable, "report_busy")
+			return
+		}
+		h.start(w, r)
+	})
+	mux.HandleFunc("GET "+PortfolioRefreshPath+"/{id}", h.status)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare(authorization, []byte(r.Header.Get("Authorization"))) != 1 {
+			writeError(w, http.StatusUnauthorized, "refresh_unauthorized")
+			return
+		}
+		if r.URL.RawQuery != "" || r.URL.ForceQuery {
+			writeError(w, http.StatusBadRequest, "invalid_refresh_query")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}), nil
+}
+
+func (h *PortfolioRefresher) start(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1024)
+	body, ok := readJSONBody(w, r)
+	if !ok {
+		return
+	}
+	var request struct {
+		ID string `json:"request_id"`
+	}
+	if contract.Decode(body, nil, &request) != nil || !jobUUID.MatchString(request.ID) {
+		writeError(w, http.StatusBadRequest, "invalid_refresh_request")
+		return
+	}
+	job, err := h.Start(r.Context(), request.ID)
+	if err != nil {
+		writePortfolioRefreshError(w, err)
+		return
+	}
+	status := http.StatusOK
+	if job.Status == "queued" || job.Status == "leased" {
+		status = http.StatusAccepted
+	}
+	w.Header().Set("Location", PortfolioRefreshPath+"/"+job.JobID)
+	writeJSON(w, status, portfolioRefreshResponse{SchemaVersion: "1.0", Status: job.Status, JobID: job.JobID})
+}
+
+// Start admits a research-only job through the same path for manual and scheduled refreshes.
+func (h *PortfolioRefresher) Start(ctx context.Context, requestID string) (jobs.RefreshJob, error) {
+	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	job, err := h.store.StartPortfolioRefresh(ctx, h.accountID, h.registry, requestID, nil, h.maxAge)
+	if !errors.Is(err, jobs.ErrNotFound) {
+		return job, err
+	}
+	prepared, err := h.prepare(ctx)
+	if err != nil {
+		return jobs.RefreshJob{}, fmt.Errorf("%w: %w", errRefreshInputUnavailable, err)
+	}
+	input, err := buildPortfolioRefreshJob(h.registry, prepared)
+	if err != nil {
+		return jobs.RefreshJob{}, fmt.Errorf("%w: %w", errRefreshInputUnavailable, err)
+	}
+	return h.store.StartPortfolioRefresh(ctx, h.accountID, h.registry, requestID, &input, h.maxAge)
+}
+
+func writePortfolioRefreshError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, jobs.ErrConflict):
+		writeError(w, http.StatusConflict, "refresh_conflict")
+	case errors.Is(err, jobs.ErrAdmissionDeadline):
+		writeError(w, http.StatusServiceUnavailable, "research_input_unavailable")
+	case errors.Is(err, errRefreshInputUnavailable):
+		slog.Warn("portfolio refresh input unavailable", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "research_input_unavailable")
+	default:
+		slog.Warn("portfolio refresh could not be queued", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "storage_unavailable")
+	}
+}
+
+func buildPortfolioRefreshJob(registry string, prepared PortfolioRefreshInput) (jobs.RefreshInput, error) {
+	snapshot, err := json.Marshal(prepared.Portfolio)
+	if err != nil {
+		return jobs.RefreshInput{}, err
+	}
+	var random [16]byte
+	rand.Read(random[:])
+	random[6] = (random[6] & 0x0f) | 0x40
+	random[8] = (random[8] & 0x3f) | 0x80
+	id := fmt.Sprintf("%x-%x-%x-%x-%x", random[:4], random[4:6], random[6:8], random[8:10], random[10:])
+	request := jobRequest{
+		ID: id, Version: providerJobSchemaVersion, AnalysisMode: jobs.ProviderAnalysisMode, MaxLLMCalls: 1,
+		Portfolio: snapshot, PolicyVersion: prepared.PolicyVersion, StrategyProfile: prepared.StrategyProfile,
+		AddOnlyCashReserveBPS: prepared.AddOnlyCashReserveBPS,
+		DataManifest:          manifest{Ref: prepared.DataRef, SHA256: prepared.DataSHA256},
+		IdentityRegistry:      &manifest{Ref: prepared.RegistryRef, SHA256: registry},
+	}
+	for _, target := range prepared.Securities {
+		request.RequestedSymbols = append(request.RequestedSymbols, target.Symbol)
+		request.SecurityBindings = append(request.SecurityBindings, securityBinding{Symbol: target.Symbol, SecurityID: target.SecurityID})
+	}
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return jobs.RefreshInput{}, err
+	}
+	if len(request.RequestedSymbols) > jobs.MaxPortfolioResearchTargets || !fs.ValidPath(prepared.DataRef) ||
+		prepared.MarketAsOf.IsZero() || prepared.MarketAsOf.After(prepared.Portfolio.AsOf) ||
+		!CheckArchivedIdentityRequest(jobs.Job{ID: id, Request: payload}, registry) {
+		return jobs.RefreshInput{}, errors.New("invalid prepared refresh job")
+	}
+	return jobs.RefreshInput{CreateJob: jobs.CreateJob{ID: id, Request: payload,
+		SnapshotID: prepared.Portfolio.ID, Snapshot: snapshot}, MarketAsOf: prepared.MarketAsOf}, nil
+}
+
+func (h *PortfolioRefresher) status(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if r.Method != http.MethodGet || !jobUUID.MatchString(id) {
+		writeError(w, http.StatusBadRequest, "invalid_refresh_job")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), jobStoreTimeout)
+	defer cancel()
+	job, result, mark, err := h.store.GetPortfolioRefresh(ctx, h.accountID, h.registry, id)
+	if errors.Is(err, jobs.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "refresh_job_not_found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "storage_unavailable")
+		return
+	}
+	response := portfolioRefreshResponse{SchemaVersion: "1.0", Status: job.Status, JobID: job.ID}
+	if job.Status == "completed" {
+		report, err := renderPortfolioRefresh(job, result, mark)
+		if err != nil {
+			slog.Warn("portfolio refresh result unavailable", "job_id", job.ID, "error", err)
+			writeError(w, http.StatusServiceUnavailable, "report_unavailable")
+			return
+		}
+		response.Report = &report
+	}
+	raw, err := encodePortfolioRefreshJSON(response)
+	if err != nil || len(raw) > maxPortfolioReportBytes {
+		writeError(w, http.StatusServiceUnavailable, "report_unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(raw)
+}
+
+func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Time) (portfolioResearchReport, error) {
+	document, err := decodeArchivedResearchResult(job, result)
+	metadata, ok := document.Metadata.(workerResultMetadata)
+	if err != nil || !ok || document.SchemaVersion != providerResultVersion {
+		return portfolioResearchReport{}, errors.New("invalid refresh result")
+	}
+	var request jobRequest
+	if contract.Decode(job.Request, contract.ResearchProviderJob, &request) != nil {
+		return portfolioResearchReport{}, errors.New("invalid stored refresh request")
+	}
+	portfolio, err := contract.ParsePortfolio(request.Portfolio)
+	if err != nil {
+		return portfolioResearchReport{}, err
+	}
+	var overview strings.Builder
+	fmt.Fprintf(&overview, "Снимок счёта на %s\nПоследние ценовые бары по всем бумагам не старше %s\nКэш %s USD, в резерве %s USD\n",
+		portfolio.AsOf.UTC().Format(time.RFC3339), marketAsOf.UTC().Format(time.RFC3339), portfolio.Cash, portfolio.Reserved)
+	if len(portfolio.Positions) == 0 {
+		overview.WriteString("Открытых позиций нет.\n")
+	}
+	for _, position := range portfolio.Positions {
+		fmt.Fprintf(&overview, "%s • позиция %s · оценка единицы %s USD\n", position.Symbol, position.Quantity, position.Mark)
+	}
+	fmt.Fprintf(&overview, "\nБумаги в анализе\n%s", strings.Join(request.RequestedSymbols, ", "))
+	analysis := archivedPortfolioResearch{resultDocument: document, metadata: metadata, completedAt: result.CompletedAt}
+	decisions := analysis.portfolioSection()
+	decisions.Title = "Решения по этому анализу"
+	sections := []researchSection{{Title: "Снимок PAPER-портфеля", Text: overview.String()}, decisions}
+	for _, symbol := range request.RequestedSymbols {
+		sections = append(sections, analysis.securitySections(symbol)...)
+	}
+	asOf := portfolio.AsOf.UTC()
+	report := portfolioResearchReport{SchemaVersion: portfolioReportVersion, Status: "ready", AsOf: &asOf, Sections: sections}
+	raw, err := encodePortfolioRefreshJSON(report)
+	if err != nil {
+		return portfolioResearchReport{}, err
+	}
+	digest := sha256.Sum256(raw)
+	report.ReportID = hex.EncodeToString(digest[:])
+	return report, nil
+}
+
+func encodePortfolioRefreshJSON(value any) ([]byte, error) {
+	var raw bytes.Buffer
+	encoder := json.NewEncoder(&raw)
+	encoder.SetEscapeHTML(false)
+	err := encoder.Encode(value)
+	return raw.Bytes(), err
+}

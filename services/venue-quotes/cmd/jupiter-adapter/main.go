@@ -15,12 +15,14 @@ import (
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_http"
+	"tradingbot/venue-quotes/internal/jupiter_signing"
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 const balanceTTL = 5 * time.Second
 
 type config struct {
+	development   bool
 	apiKey        string
 	listen        string
 	wallet        string
@@ -44,15 +46,31 @@ func main() {
 }
 
 func readConfig() (config, error) {
+	development, err := jupiter.DevelopmentMode(os.Getenv)
+	if err != nil {
+		return config{}, err
+	}
 	cfg := config{
-		apiKey: strings.TrimSpace(os.Getenv("TRADINGBOT_JUPITER_API_KEY")),
-		listen: strings.TrimSpace(os.Getenv("TRADINGBOT_JUPITER_LISTEN")),
-		wallet: strings.TrimSpace(os.Getenv("TRADINGBOT_JUPITER_WALLET")),
-		rpcURL: strings.TrimSpace(os.Getenv("TRADINGBOT_SOLANA_RPC_URL")),
+		development: development,
+		listen:      strings.TrimSpace(os.Getenv("TRADINGBOT_JUPITER_LISTEN")),
 	}
 	if cfg.listen == "" {
 		cfg.listen = "127.0.0.1:18084"
 	}
+	if cfg.development {
+		return cfg, nil
+	}
+	for _, name := range []string{jupiter_signing.WalletSeedEnv, jupiter_signing.ApprovalSeedEnv} {
+		if os.Getenv(name) != "" {
+			return config{}, errors.New(name + " belongs in the dedicated signer process")
+		}
+	}
+	cfg.apiKey, err = jupiter.ReadAPIKey(os.Getenv)
+	if err != nil {
+		return config{}, err
+	}
+	cfg.wallet = strings.TrimSpace(os.Getenv("TRADINGBOT_JUPITER_WALLET"))
+	cfg.rpcURL = strings.TrimSpace(os.Getenv("TRADINGBOT_SOLANA_RPC_URL"))
 	switch os.Getenv("TRADINGBOT_JUPITER_ENABLE_PREPARE") {
 	case "true":
 		cfg.prepareSwap = true
@@ -75,7 +93,7 @@ func readConfig() (config, error) {
 	}
 	if cfg.executeSwap {
 		cfg.executionDB = os.Getenv("TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL")
-		cfg.approvalKey = os.Getenv("TRADINGBOT_JUPITER_APPROVAL_PUBLIC_KEY")
+		cfg.approvalKey = os.Getenv(jupiter_signing.ApprovalPublicKeyEnv)
 		cfg.policyHash = os.Getenv("TRADINGBOT_JUPITER_POLICY_SHA256")
 		cfg.executorToken = os.Getenv("TRADINGBOT_JUPITER_EXECUTOR_TOKEN")
 		if cfg.rpcURL == "" || cfg.apiKey == "" || cfg.executionDB == "" || cfg.approvalKey == "" || cfg.policyHash == "" ||
@@ -94,6 +112,11 @@ func run(ctx context.Context) error {
 	cfg, err := readConfig()
 	if err != nil {
 		return err
+	}
+	if cfg.development {
+		handler := jupiter_http.Handler(nil, nil, "")
+		jupiter_http.RegisterTransactions(handler, nil, nil, "")
+		return serve(ctx, cfg.listen, handler)
 	}
 	market := jupiter.New(cfg.apiKey)
 	defer market.CloseIdleConnections()
@@ -134,8 +157,11 @@ func run(ctx context.Context) error {
 	}
 	handler := jupiter_http.Handler(market, balances, prepareOwner)
 	jupiter_http.RegisterTransactions(handler, chainStatus, executor, cfg.executorToken)
+	return serve(ctx, cfg.listen, handler)
+}
 
-	listener, err := net.Listen("tcp", cfg.listen)
+func serve(ctx context.Context, address string, handler http.Handler) error {
+	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return err
 	}

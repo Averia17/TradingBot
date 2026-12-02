@@ -3,6 +3,7 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from service import cli
 
 from tradingbot.snapshots import ArchiveRecord
 
@@ -31,7 +32,7 @@ def issuer_archive(path, records):
     return path, hashlib.sha256(raw).hexdigest()
 
 
-def test_prepare_merges_pinned_issuer_and_market_observations(tmp_path, monkeypatch):
+def test_prepare_research_success(tmp_path, monkeypatch):
     from tradingbot import prepare_research
 
     known = datetime.now(UTC) - timedelta(minutes=1)
@@ -52,17 +53,27 @@ def test_prepare_merges_pinned_issuer_and_market_observations(tmp_path, monkeypa
         return (record("bar", symbol, datetime.now(UTC)),)
 
     monkeypatch.setattr(prepare_research, "capture_market", capture)
-    book, archive = prepare_research.prepare(["NVDA", "TSLA"], [filings, news], "1000")
+    output = tmp_path / "prepared"
+    result = cli(
+        tmp_path, "prepare-research", "--output", output, "--symbols", "NVDA", "TSLA",
+        "--source", *filings, "--source", *news,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    book = json.loads((output / "portfolio.json").read_bytes())
+    archive_bytes = (output / "data-archive.json").read_bytes()
+    assert json.loads(result.stdout)["archive_sha256"] == hashlib.sha256(archive_bytes).hexdigest()
+    archive = json.loads(archive_bytes)
     assert captured == ["NVDA", "TSLA"]
-    assert book.cash_usd == 1000 and not book.positions
+    assert book["cash_usd"] == "1000" and not book["positions"]
     assert archive["source_mode"] == "local_archive"
     assert len(archive["records"]) == 6
     assert {item["symbol"] for item in archive["records"]} == {"NVDA", "TSLA"}
     for item in archive["records"]:
-        assert datetime.fromisoformat(item["ingested_at"]) <= book.as_of
+        assert datetime.fromisoformat(item["ingested_at"]) <= datetime.fromisoformat(book["as_of"])
 
 
-def test_prepare_rejects_wrong_pin_or_missing_issuer_before_network(tmp_path, monkeypatch):
+@pytest.mark.parametrize("invalid_digest", [True, False], ids=["invalid_archive_hash", "missing_news"])
+def test_prepare_research_err(tmp_path, monkeypatch, invalid_digest):
     from tradingbot import prepare_research
 
     known = datetime.now(UTC) - timedelta(minutes=1)
@@ -70,7 +81,10 @@ def test_prepare_rejects_wrong_pin_or_missing_issuer_before_network(tmp_path, mo
     monkeypatch.setattr(
         prepare_research, "capture_market", lambda symbol: pytest.fail("unexpected market request")
     )
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        prepare_research.prepare(["NVDA"], [(path, "0" * 64)], "1000")
-    with pytest.raises(ValueError, match="NVDA.*news"):
-        prepare_research.prepare(["NVDA"], [(path, digest)], "1000")
+    output = tmp_path / "prepared"
+    result = cli(
+        tmp_path, "prepare-research", "--output", output, "--symbols", "NVDA",
+        "--source", path, "0" * 64 if invalid_digest else digest,
+    )
+    assert result.returncode == 2
+    assert not output.exists()

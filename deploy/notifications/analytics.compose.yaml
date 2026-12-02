@@ -1,4 +1,20 @@
 services:
+  postgres:
+    profiles: [analytics]
+    image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+    environment:
+      POSTGRES_DB: notifications
+      POSTGRES_USER: notifications
+      POSTGRES_HOST_AUTH_METHOD: trust
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, notifications, -d, notifications]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    networks: [outbox]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
   analytics-kafka-init:
     profiles: [analytics]
     image: confluentinc/cp-kafka:7.4.10@sha256:88c430304d033c4a1f5bb48798461f7aebbf0a492a8116e13cc0a53516eb1749
@@ -91,6 +107,8 @@ services:
     networks: [events, analytics-api]
 
 networks:
+  outbox:
+    internal: true
   analytics-data:
     internal: true
   analytics-api:
@@ -100,6 +118,7 @@ networks:
     name: ${TRADINGBOT_ACCOUNTS_EVENTS_NETWORK:-tradingbot-research_accounts-events}
 
 volumes:
+  postgres-data: {}
   analytics-postgres-data: {}
   accounts-outbox-token:
     external: true

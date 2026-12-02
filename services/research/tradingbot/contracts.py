@@ -1,12 +1,15 @@
 """Financial contracts. All intents in this milestone are research-only."""
 
+from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
+from fractions import Fraction
 from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     PlainSerializer,
@@ -16,6 +19,24 @@ from pydantic import (
 )
 
 DECIMAL_PATTERN = r"^(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,8})?$"
+SWING_MAX_ENTRY_HOURS = 72
+
+
+def _require_specified_research_setting(value):
+    if value is None:
+        raise ValueError("omit this field when using the default research strategy")
+    return value
+
+
+StrategyProfile = Annotated[
+    Literal["swing_3d_v1"] | None,
+    BeforeValidator(_require_specified_research_setting, json_schema_input_type=Literal["swing_3d_v1"]),
+]
+_ReserveBasisPoints = Annotated[int, Field(strict=True, ge=1, le=9999)]
+AddOnlyCashReserveBPS = Annotated[
+    _ReserveBasisPoints | None,
+    BeforeValidator(_require_specified_research_setting, json_schema_input_type=_ReserveBasisPoints),
+]
 
 
 def _serialize_decimal(value: Decimal) -> str:
@@ -176,6 +197,52 @@ class DecisionBatch(Contract):
             if any(ref not in self.evidence_hashes for ref in intent.evidence_ids):
                 raise ValueError("unknown evidence reference")
         return self
+
+
+@dataclass(frozen=True)
+class AddOnlyCashLimits:
+    equity_usd: Decimal
+    available_cash_usd: Decimal
+    target_usd: Decimal
+    max_total_buy_usd: Decimal
+    max_total_buy_and_add_usd: Decimal
+
+    def validate(self, proposals: tuple[IntentProposal, ...]) -> None:
+        buy_total = Fraction(0)
+        add_total = Fraction(0)
+        for proposal in proposals:
+            if proposal.action == "BUY":
+                buy_total += Fraction(proposal.notional_usd)
+            elif proposal.action == "ADD":
+                add_total += Fraction(proposal.notional_usd)
+        if buy_total > self.max_total_buy_usd:
+            raise ValueError("BUY proposals exceed cash available outside the add-only cash reserve")
+        if buy_total + add_total > self.max_total_buy_and_add_usd:
+            raise ValueError("BUY and ADD proposals exceed the add-only cash reserve spending limit")
+
+
+def add_only_cash_limits(portfolio: PortfolioSnapshot, reserve_bps: int) -> AddOnlyCashLimits:
+    with localcontext() as exact:
+        # A mark times quantity has up to 40 wire digits. Allow for the sum
+        # of positions and the basis point multiplier without rounding.
+        exact.prec = 48 + len(str(len(portfolio.positions) + 1))
+        exact.traps[Inexact] = True
+        equity = portfolio.equity_usd
+        available = portfolio.available_cash_usd
+        target = equity * reserve_bps / 10_000
+        non_reserve = max(available - target, Decimal(0))
+    total_limit = available if portfolio.cash_usd <= target else non_reserve
+    return AddOnlyCashLimits(equity, available, target, non_reserve, total_limit)
+
+
+def validate_strategy_horizons(
+    proposals: tuple[IntentProposal, ...], profile: StrategyProfile,
+) -> None:
+    if profile == "swing_3d_v1" and any(
+        p.action in {"BUY", "ADD"} and p.horizon.max_hours > SWING_MAX_ENTRY_HOURS
+        for p in proposals
+    ):
+        raise ValueError(f"swing_3d_v1 BUY or ADD horizon exceeds {SWING_MAX_ENTRY_HOURS} hours")
 
 
 def validate_proposals(

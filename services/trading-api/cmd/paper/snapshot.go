@@ -18,7 +18,7 @@ type snapshotBundle struct {
 	Portfolio contract.Portfolio             `json:"portfolio"`
 }
 
-func snapshot(ctx context.Context, dsn string, args []string, output io.Writer, now time.Time) error {
+func snapshot(ctx context.Context, args []string, output io.Writer, now time.Time) error {
 	flags := flag.NewFlagSet("paper snapshot", flag.ContinueOnError)
 	accountID := flags.String("account", "", "virtual paper account UUID")
 	policyPath := flags.String("policy", "", "path to owner paper risk policy JSON")
@@ -43,7 +43,7 @@ func snapshot(ctx context.Context, dsn string, args []string, output io.Writer, 
 	if err := decodeDocument(*marksPath, contract.PaperMarks, &input.Marks); err != nil {
 		return fmt.Errorf("read paper marks: %w", err)
 	}
-	store, err := openAccountService(ctx, dsn)
+	store, err := openAccountService()
 	if err != nil {
 		return err
 	}

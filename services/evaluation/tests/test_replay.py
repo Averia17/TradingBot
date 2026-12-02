@@ -1,17 +1,7 @@
 import json
-from pathlib import Path
 
-import msgspec
 import pytest
-
-from tradingbot_evaluation.benchmarks import run_benchmarks
-from tradingbot_evaluation.replay import (
-    Replay,
-    load_replay,
-    replay_prefix,
-    run_replay,
-    synthetic_probe,
-)
+from service import TESTDATA, command, output, replay_file
 
 
 def order(intent_id, symbol, side, quantity, ready_at, expires_at):
@@ -71,10 +61,9 @@ def execution_window(record_id, start, end, status, *, available=None, symbol="T
 
 def test_native_replay_waits_for_new_quote_after_halt_and_honors_expiry():
     fixture = (
-        Path(__file__).resolve().parents[3] / "contracts" / "valid-evaluation-replay-calendar.json"
+        TESTDATA / "valid-evaluation-replay-calendar.json"
     )
-    replay = load_replay(fixture.read_bytes())
-    result = run_replay(replay)
+    result = output("replay", fixture)
     assert result["intents"] == {
         "enter": "filled",
         "halt-expired": "expired",
@@ -90,17 +79,14 @@ def test_native_replay_waits_for_new_quote_after_halt_and_honors_expiry():
         "closed": 1,
     }
     assert result["execution_calendar"]["held_bid_marks"]["TSLA"]["execution_window_id"] == "reopen"
-    benchmark = run_benchmarks(
-        replay,
-        start_at=replay.quotes[0].available_at,
-        buy_and_hold_symbol="TSLA",
-    )
+    first = json.loads(fixture.read_bytes())["quotes"][0]["available_at"]
+    benchmark = output("benchmarks", fixture, "--start-at", first, "--buy-and-hold-symbol", "TSLA")
     assert benchmark["benchmarks"]["buy_and_hold"]["fills"][0]["execution_window_id"] == "reopen"
     assert benchmark["benchmarks"]["buy_and_hold"]["ending_bid_mark_nav_usd"] == "981.55"
 
 
-def test_unknown_availability_blocks_quotes_and_keeps_open_expiry_distinct():
-    replay = load_replay(
+def test_unknown_availability_blocks_quotes_and_keeps_open_expiry_distinct(tmp_path):
+    data = (
         replay_input(
             quotes=[
                 quote("TSLA", 14, "99.00", "100.00"),
@@ -116,18 +102,19 @@ def test_unknown_availability_blocks_quotes_and_keeps_open_expiry_distinct():
             },
         )
     )
-    result = run_replay(replay)
+    result = output("replay", replay_file(tmp_path, data))
     assert result["fills"] == []
     assert result["ending_bid_mark_nav_usd"] == "1000.00"
     assert result["intents"] == {"expired": "expired", "unexecuted": "no_executable_quote"}
     assert result["execution_calendar"]["blocked_quotes"] == {"unknown": 2}
-    prefix = replay_prefix(replay, replay.quotes[0].available_at)
-    assert prefix.execution_calendar.windows == ()
-    assert run_replay(prefix)["execution_calendar"]["blocked_quotes"] == {"unknown": 1}
+    earlier = json.loads(data)
+    earlier["quotes"].pop()
+    prefix = output("replay", replay_file(tmp_path, json.dumps(earlier).encode()))
+    assert prefix["execution_calendar"]["blocked_quotes"] == {"unknown": 1}
 
 
-def test_window_notice_can_follow_observation_if_known_at_quote_arrival():
-    replay = load_replay(
+def test_window_notice_can_follow_observation_if_known_at_quote_arrival(tmp_path):
+    data = (
         replay_input(
             quotes=[
                 quote("TSLA", 10, "99.00", "100.00", available=13)
@@ -143,7 +130,7 @@ def test_window_notice_can_follow_observation_if_known_at_quote_arrival():
             },
         )
     )
-    result = run_replay(replay)
+    result = output("replay", replay_file(tmp_path, data))
     assert result["intents"] == {"enter": "filled"}
     assert result["fills"][0]["execution_window_id"] == "known-on-arrival"
     assert result["execution_calendar"]["policy"] == (
@@ -176,15 +163,23 @@ def test_window_notice_can_follow_observation_if_known_at_quote_arrival():
         ),
     ],
 )
-def test_invalid_execution_calendar_fails_closed(windows, message):
-    with pytest.raises(ValueError, match=message):
-        load_replay(
-            replay_input(execution_calendar={"calendar_id": "fixture-invalid", "windows": windows})
-        )
+def test_invalid_execution_calendar_fails_closed(tmp_path, windows, message):
+    data = replay_input(execution_calendar={"calendar_id": "fixture-invalid", "windows": windows})
+    result = command("replay", replay_file(tmp_path, data))
+    assert result.returncode == 2
+    assert message in result.stderr.decode()
 
 
-def test_native_smoke_matches_research_probe_outcomes():
-    result = synthetic_probe()
+def test_native_replay_fills_two_equities(tmp_path):
+    data = replay_input(
+        commission_bps=0,
+        quotes=[quote(symbol, 10, "99.99", "100.00") for symbol in ("TSLA", "NVDA")],
+        orders=[
+            order(symbol, symbol, "BUY", quantity, 9, 20)
+            for symbol, quantity in (("TSLA", 1), ("NVDA", 2))
+        ],
+    )
+    result = output("replay", replay_file(tmp_path, data))
     assert result["source_mode"] == "synthetic_fixture"
     assert result["alpha_measured"] is False
     assert result["ending_cash_usd"] == "700.00"
@@ -192,8 +187,8 @@ def test_native_smoke_matches_research_probe_outcomes():
     assert len(result["fills"]) == 2
 
 
-def test_native_replay_fills_only_strictly_after_intent_and_charges_commission():
-    result = run_replay(load_replay(replay_input()))
+def test_native_replay_fills_only_strictly_after_intent_and_charges_commission(tmp_path):
+    result = output("replay", replay_file(tmp_path, replay_input()))
     assert [
         (fill["intent_id"], fill["price_usd"], fill["commission_usd"]) for fill in result["fills"]
     ] == [
@@ -207,7 +202,7 @@ def test_native_replay_fills_only_strictly_after_intent_and_charges_commission()
     assert result["external_costs_usd"] is None
 
 
-def test_expired_order_and_unfunded_orders_cannot_fill():
+def test_expired_order_and_unfunded_orders_cannot_fill(tmp_path):
     data = replay_input(
         starting_cash_usd="90.00",
         orders=[
@@ -216,22 +211,22 @@ def test_expired_order_and_unfunded_orders_cannot_fill():
             order("short", "TSLA", "SELL", 1, 10, 20),
         ],
     )
-    result = run_replay(load_replay(data))
+    result = output("replay", replay_file(tmp_path, data))
     assert result["fills"] == []
     assert result["ending_cash_usd"] == "90.00"
     assert result["intents"]["expired"] == "expired"
 
 
-def test_price_gap_cannot_report_filled_when_no_execution_was_booked():
-    result = run_replay(load_replay(replay_input(orders=[order("gap", "TSLA", "BUY", 9, 12, 20)])))
+def test_price_gap_cannot_report_filled_when_no_execution_was_booked(tmp_path):
+    data = replay_input(orders=[order("gap", "TSLA", "BUY", 9, 12, 20)])
+    result = output("replay", replay_file(tmp_path, data))
     assert result["fills"] == []
     assert result["ending_cash_usd"] == "1000.00"
     assert result["intents"]["gap"] == "no_accounted_fill"
 
 
-def test_two_orders_share_one_displayed_unit_of_quote_liquidity():
-    result = run_replay(
-        load_replay(
+def test_two_orders_share_one_displayed_unit_of_quote_liquidity(tmp_path):
+    data = (
             replay_input(
                 quotes=[quote("TSLA", 12, "99.00", "100.00", size=1)],
                 orders=[
@@ -239,14 +234,14 @@ def test_two_orders_share_one_displayed_unit_of_quote_liquidity():
                     order("second", "TSLA", "BUY", 1, 10, 20),
                 ],
             )
-        )
     )
+    result = output("replay", replay_file(tmp_path, data))
     assert result["open_positions"] == {"TSLA": "1"}
     assert len(result["fills"]) == 1
 
 
-def test_same_time_orders_use_one_cash_account():
-    replay = load_replay(
+def test_same_time_orders_use_one_cash_account(tmp_path):
+    data = (
         replay_input(
             starting_cash_usd="100.00",
             quotes=[quote("TSLA", 12, "74.00", "75.00"), quote("NVDA", 12, "74.00", "75.00")],
@@ -254,26 +249,22 @@ def test_same_time_orders_use_one_cash_account():
                 order("first", "TSLA", "BUY", 1, 10, 20),
                 order("second", "NVDA", "BUY", 1, 10, 20),
             ],
-        ),
+        )
     )
-    result = run_replay(replay)
+    result = output("replay", replay_file(tmp_path, data))
     assert len(result["fills"]) == 1
     assert result["ending_cash_usd"] == "24.25"
 
 
-def test_published_replay_schema_matches_decoder():
-    contract = Path(__file__).resolve().parents[3] / "contracts" / "evaluation-replay.schema.json"
-    schema = json.loads(contract.read_text(encoding="utf-8"))
-    assert schema.pop("$schema") == "https://json-schema.org/draft/2020-12/schema"
-    assert schema == json.loads(msgspec.json.encode(msgspec.json.schema(Replay)))
 
 
-def test_duplicate_json_fields_fail_closed():
+def test_duplicate_json_fields_fail_closed(tmp_path):
     duplicate = replay_input().replace(
         b'"schema_version":', b'"schema_version": "0.1", "schema_version":'
     )
-    with pytest.raises(ValueError, match="Duplicate replay object field"):
-        load_replay(duplicate)
+    result = command("replay", replay_file(tmp_path, duplicate))
+    assert result.returncode == 2
+    assert b"Duplicate replay object field" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -289,6 +280,6 @@ def test_duplicate_json_fields_fail_closed():
         {"unexpected": True},
     ],
 )
-def test_invalid_or_ambiguous_replay_inputs_fail_closed(fields):
-    with pytest.raises(ValueError):
-        load_replay(replay_input(**fields))
+def test_invalid_or_ambiguous_replay_inputs_fail_closed(tmp_path, fields):
+    result = command("replay", replay_file(tmp_path, replay_input(**fields)))
+    assert result.returncode == 2

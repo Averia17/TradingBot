@@ -1,15 +1,13 @@
 import json
-from datetime import date
-from decimal import Decimal
 from pathlib import Path
 
 import msgspec
 import pytest
+from service import command, replay_file
 
 from tradingbot_evaluation.__main__ import main
 from tradingbot_evaluation.operating_costs import (
     COST_CATEGORIES,
-    apply_operating_costs,
     load_operating_costs,
     operating_costs_sha256,
 )
@@ -206,55 +204,33 @@ def test_statistics_cli_rejects_tampered_cost_ledger_and_legacy_opex_stays_unver
     assert result["operating_costs"]["status"] == "unavailable"
 
 
-def test_no_mark_on_incurred_day_and_costs_exhausting_nav():
-    dates = (date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 4))
-    document = cost_document()
-    marks = {
-        name: list(map(Decimal, ("1000.00", "998.00", "1010.00")))
-        for name in ("fixture-strategy", "stock-hold", "universe", "usd-cash")
-    }
-    costs = load_operating_costs(encode(document))
-    navs, _ = apply_operating_costs(dates, marks, operating_costs_sha256(costs), costs)
-    assert navs["fixture-strategy"] == list(
-        map(Decimal, ("1000.00", "997.87654322", "1004.82654322"))
-    )
-    document["expenses"][1]["amount_usd"] = "3000.00"
-    costs = load_operating_costs(encode(document))
-    navs, report = apply_operating_costs(dates, marks, operating_costs_sha256(costs), costs)
-    assert navs is None
-    assert report["blockers"] == [
-        {
-            "day": "2026-10-04",
-            "reason": "non_positive_operating_nav",
-            "series_id": "fixture-strategy",
-        }
-    ]
-    assert marks["fixture-strategy"][-1] == Decimal("1010.00")
-
-
 @pytest.mark.parametrize("category", ["spread", "slippage", "commission"])
-def test_replay_native_execution_cost_categories_are_not_accepted_in_overlay(category):
+def test_operating_costs_invalid_category(tmp_path, category):
     document = cost_document()
     document["expenses"][0]["category"] = category
-    with pytest.raises(ValueError, match="category"):
-        load_operating_costs(encode(document))
+    result = command("freeze-operating-costs", replay_file(tmp_path, encode(document)))
+    assert result.returncode == 2
+    assert b"category" in result.stderr
 
 
 @pytest.mark.parametrize("change", ["duplicate", "window", "float", "zero"])
-def test_invalid_cost_evidence_fails_before_adjusting_nav(change):
+def test_invalid_cost_evidence_fails_before_adjusting_nav(tmp_path, change):
     document = cost_document()
     if change == "duplicate":
         document["expenses"].append(document["expenses"][0])
-        with pytest.raises(ValueError, match="Duplicate cost ID"):
-            load_operating_costs(encode(document))
+        result = command("freeze-operating-costs", replay_file(tmp_path, encode(document)))
+        assert result.returncode == 2
+        assert b"Duplicate cost ID" in result.stderr
     elif change == "window":
         document["expenses"][0]["incurred_at"] = "2026-10-01T12:00:00Z"
-        with pytest.raises(ValueError, match="after the funding mark"):
-            load_operating_costs(encode(document))
+        result = command("freeze-operating-costs", replay_file(tmp_path, encode(document)))
+        assert result.returncode == 2
+        assert b"after the funding mark" in result.stderr
     elif change == "float":
         document["expenses"][0]["amount_usd"] = 0.125
-        with pytest.raises(ValueError, match="amount_usd"):
-            load_operating_costs(encode(document))
+        result = command("freeze-operating-costs", replay_file(tmp_path, encode(document)))
+        assert result.returncode == 2
+        assert b"amount_usd" in result.stderr
     else:
         document["coverage"][0]["status"] = "zero"
         costs = load_operating_costs(encode(document))

@@ -211,12 +211,16 @@ func validateResearch(w http.ResponseWriter, r *http.Request, now func() time.Ti
 }
 
 func readJSONBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	return readJSONBodyWithLimit(w, r, maxJSONBody)
+}
+
+func readJSONBodyWithLimit(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		writeError(w, http.StatusUnsupportedMediaType, "unsupported_content_type")
 		return nil, false
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBody))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {

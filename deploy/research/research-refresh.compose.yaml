@@ -1,0 +1,23 @@
+services:
+  trading-api:
+    environment:
+      TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN_FILE: /run/secrets/research_refresh_token
+      TRADINGBOT_TELEGRAM_RESEARCH_ARCHIVE_ROOT: /archive
+      TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF: ${TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF:?set the research input descriptor relative to the archive root}
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF: ${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF:?set the research identity registry path}
+    secrets:
+      - source: research_refresh_token
+        uid: '65532'
+        gid: '65532'
+        mode: 0400
+    volumes:
+      - type: bind
+        source: ${TRADINGBOT_RESEARCH_ARCHIVE_DIR:-${TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR:-${TRADINGBOT_PAPER_ARCHIVE_DIR:?set the research worker archive directory}}}
+        target: /archive
+        read_only: true
+        bind:
+          create_host_path: false
+
+secrets:
+  research_refresh_token:
+    environment: TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN

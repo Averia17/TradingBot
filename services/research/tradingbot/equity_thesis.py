@@ -9,11 +9,7 @@ from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, Field
 
-from tradingbot.adapters.tradingagents import (
-    create_portfolio_model,
-    research_config,
-    usage_model_identities,
-)
+from tradingbot.adapters.tradingagents import create_runtime
 from tradingbot.budget import CallBudget, capture_usage
 from tradingbot.contracts import Contract
 from tradingbot.prepared_analysis import build_prepared_reports
@@ -136,10 +132,8 @@ def run_equity_theses(args) -> dict:
         overrides = decode_pinned_json(raw)
 
     budget = CallBudget(len(symbols))
-    config = research_config(args.output.parent / "upstream-runtime", overrides)
-    budget.configure_identities(usage_model_identities(config))
+    model = create_runtime(overrides, budget=budget)
     with capture_usage(args.usage_output, budget, "provider_reported"):
-        model = create_portfolio_model(config, callbacks=[budget])
         with budget.role("portfolio_allocator"):
             theses = [
                 forecast_equity(model, study, binding, reports[binding.symbol])

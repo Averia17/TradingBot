@@ -1,4 +1,4 @@
-"""Run the pinned TradingAgents graph with scripted models and no provider access."""
+"""Run a reproducible historical evaluation step with the pinned TradingAgents graph."""
 
 import hashlib
 import json
@@ -9,20 +9,18 @@ from heapq import nlargest
 from importlib.metadata import version
 from itertools import chain
 from pathlib import Path
-from threading import Event, Lock
 from time import monotonic
-from typing import Annotated, Literal, Self
-from uuid import NAMESPACE_URL, UUID, uuid5
+from typing import Annotated, Literal
+from uuid import NAMESPACE_URL, uuid5
 
 from langchain_core.language_models import SimpleChatModel
 from langchain_core.runnables import RunnableLambda
 from langsmith import tracing_context
-from pydantic import Field, TypeAdapter, model_validator
+from pydantic import Field
 
 from tradingbot.adapters.tradingagents import UpstreamCompatibilityError
-from tradingbot.budget import CallBudget, CallBudgetExceeded, capture_usage
-from tradingbot.contracts import Contract, DecisionBatch, IntentProposals, PortfolioSnapshot, Symbol
-from tradingbot.llm_usage import LLMCall
+from tradingbot.budget import CallBudget, capture_usage
+from tradingbot.contracts import DecisionBatch, IntentProposals, PortfolioSnapshot
 from tradingbot.paper_memory import (
     PAPER_CONTEXT_BYTES,
     PAPER_CONTEXT_RECORDS,
@@ -31,8 +29,8 @@ from tradingbot.paper_memory import (
     build_contexts,
 )
 from tradingbot.research import create_decisions
+from tradingbot.research_job import IdentityResearchJob, ResearchJob
 from tradingbot.security_identity import (
-    SecurityBinding,
     StablePointInTimeSnapshot,
     load_identity_snapshot,
 )
@@ -45,113 +43,22 @@ ANALYSTS = {
     "news": "Assess timestamped news and material events available at the snapshot cutoff.",
 }
 FINAL_RESEARCH = "Summarize research evidence and risks for a separate portfolio allocator."
-SCRIPTED_REPORT = "Scripted offline evidence. No market data or market forecast was observed."
 SCRIPTED_ARCHIVE_REPORT = "Scripted offline evidence uses archived prompt context. No forecast was generated."
 ARCHIVE_CONTEXT_BYTES = 2048
 ARCHIVE_CONTEXT_RECORDS = 8
 HISTORICAL_STEP_TIMEOUT = timedelta(seconds=60)
-Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
 HistoricalVariant = Literal["full_graph", "no_memory", "single_analyst", "factual_reflection"]
+HistoricalJob = Annotated[ResearchJob | IdentityResearchJob, Field(discriminator="job_schema_version")]
 
 
 class OfflineAnalysisCancelled(RuntimeError):
-    """The lease was lost or its deadline elapsed before analysis could finish."""
-
-
-class DataManifest(Contract):
-    ref: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$")]
-    sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-
-
-class OfflineJob(Contract):
-    job_schema_version: Literal["0.1"]
-    job_id: UUID
-    portfolio: PortfolioSnapshot
-    requested_symbols: Annotated[list[Symbol], Field(min_length=1, max_length=100)]
-    data_manifest: DataManifest
-    policy_version: Identifier
-    max_llm_calls: Annotated[int, Field(strict=True, ge=1, le=64)]
-
-
-class IdentityOfflineJob(OfflineJob):
-    job_schema_version: Literal["0.2"]
-    identity_registry: ArchiveReference
-    security_bindings: Annotated[list[SecurityBinding], Field(min_length=1, max_length=100)]
-
-    @model_validator(mode="after")
-    def covers_symbols(self) -> Self:
-        if [binding.symbol for binding in self.security_bindings] != self.requested_symbols:
-            raise ValueError("security bindings must match requested symbols in order")
-        if len({binding.security_id for binding in self.security_bindings}) != len(self.security_bindings):
-            raise ValueError("requested symbols must identify distinct securities")
-        return self
-
-
-OfflineJobRequest = Annotated[OfflineJob | IdentityOfflineJob, Field(discriminator="job_schema_version")]
-_OFFLINE_JOB = TypeAdapter(OfflineJobRequest)
-
-
-class OfflineBudget(CallBudget):
-    def __init__(
-        self,
-        max_calls: int,
-        ensure_active: Callable[[], None],
-        authorize_call: Callable[[UUID], None] | None,
-        *,
-        record_call: Callable[[LLMCall], None] | None = None,
-    ):
-        super().__init__(max_calls, fixed_identity=("offline", MODEL_ID))
-        if record_call is not None and authorize_call is None:
-            raise ValueError("recording model calls requires authorization")
-        self.ensure_active = ensure_active
-        self.authorize_call = authorize_call
-        self.record_call = record_call
-        self._started: set[UUID] = set()
-        self._admission = Lock()
-        self._call_path_failed = Event()
-
-    def check_active(self):
-        self.ensure_active()
-        if self._call_path_failed.is_set():
-            raise OfflineAnalysisCancelled("offline model call authorization or usage recording failed")
-
-    def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
-        with self._admission:
-            self.check_active()
-            if run_id in self._started:
-                self._call_path_failed.set()
-                raise RuntimeError("offline model run ID already authorized")
-            if len(self._started) >= self.max_calls:
-                raise CallBudgetExceeded(f"LLM call budget of {self.max_calls} exhausted")
-            self._started.add(run_id)
-        if self.authorize_call is not None:
-            try:
-                self.authorize_call(run_id)
-            except Exception:
-                # Upstream can retry or fall back after a model error. An
-                # unconfirmed permit invalidates this entire attempt.
-                self._call_path_failed.set()
-                raise
-        self.check_active()
-        super().on_chat_model_start(serialized, messages, run_id=run_id, **kwargs)
-
-    def _finish(
-        self, run_id: UUID, status: Literal["completed", "failed"], response
-    ) -> LLMCall | None:
-        call = super()._finish(run_id, status, response)
-        if call is not None and self.record_call is not None:
-            try:
-                self.record_call(call)
-            except Exception:
-                self._call_path_failed.set()
-                raise
-        return call
+    """The historical analysis exceeded its physical wall-clock deadline."""
 
 
 class ScriptedModel(SimpleChatModel):
     symbols: tuple[str, ...]
     ensure_active: Callable[[], None] = Field(exclude=True, repr=False)
-    report_text: str = SCRIPTED_REPORT
+    report_text: str = SCRIPTED_ARCHIVE_REPORT
 
     @property
     def _llm_type(self) -> str:
@@ -301,7 +208,7 @@ def _collect_archived_reports(
                 if position.symbol == symbol
             ],
         }
-        observations = archive_contexts.get(symbol, "Synthetic fixture without market observations.")
+        observations = archive_contexts[symbol]
         context = json.dumps(account, ensure_ascii=False, sort_keys=True) + "\n\n" + observations
         evidence_keys = []
         for analyst in analysts:
@@ -342,54 +249,8 @@ def _collect_archived_reports(
     return reports
 
 
-def analyze_offline(
-    request: dict,
-    attempt: int,
-    attempt_deadline: datetime,
-    cancelled: Event,
-    *,
-    authorize_call: Callable[[UUID], None] | None = None,
-    record_call: Callable[[LLMCall], None] | None = None,
-    archive_root: Path | None = None,
-    owner_identity_registry: ArchiveReference | dict | None = None,
-) -> dict:
-    """Analyze a leased job and return its matching result protocol."""
-    if type(attempt) is not int or not 1 <= attempt <= 3 or attempt_deadline.utcoffset() is None:
-        raise ValueError("invalid offline attempt identity or deadline")
-
-    return _analyze_offline(
-        request, attempt, attempt_deadline, cancelled, authorize_call, archive_root,
-        record_call=record_call, owner_identity_registry=owner_identity_registry,
-    )
-
-
-def analyze_historical(
-    job: OfflineJob,
-    completed_at: datetime,
-    archive_root: Path,
-    *,
-    variant: HistoricalVariant = "full_graph",
-    usage_output: Path | None = None,
-    owner_identity_registry: ArchiveReference | dict | None = None,
-) -> dict:
-    """Use the pinned graph for a synthetic historical step with a simulated clock."""
-    now = datetime.now(UTC)
-    if completed_at.utcoffset() != timedelta(0) or not job.portfolio.as_of <= completed_at <= now:
-        raise ValueError("historical completion must be UTC, at or after the cutoff and in the past")
-    if not isinstance(job, IdentityOfflineJob) and owner_identity_registry is not None:
-        raise ValueError("legacy historical steps do not use a pinned identity registry")
-
-    return _analyze_offline(
-        job, 1, now + HISTORICAL_STEP_TIMEOUT, Event(), None, archive_root,
-        historical_completed_at=completed_at,
-        historical_variant=variant,
-        usage_output=usage_output,
-        owner_identity_registry=owner_identity_registry,
-    )
-
-
 def _historical_batch(
-    decision: DecisionBatch, job: OfflineJob, completed_at: datetime, config_sha256: str, upstream_sha: str
+    decision: DecisionBatch, job: ResearchJob, completed_at: datetime, config_sha256: str, upstream_sha: str
 ) -> DecisionBatch:
     identity = json.dumps(
         {
@@ -415,84 +276,71 @@ def _historical_batch(
     )
 
 
-def _analyze_offline(
-    request: OfflineJob | dict,
-    attempt: int,
-    attempt_deadline: datetime,
-    cancelled: Event,
-    authorize_call: Callable[[UUID], None] | None,
-    archive_root: Path | None,
+def analyze_historical(
+    job: ResearchJob,
+    completed_at: datetime,
+    archive_root: Path,
     *,
-    record_call: Callable[[LLMCall], None] | None = None,
-    owner_identity_registry: ArchiveReference | dict | None = None,
-    historical_completed_at: datetime | None = None,
-    historical_variant: HistoricalVariant = "full_graph",
+    variant: HistoricalVariant = "full_graph",
     usage_output: Path | None = None,
+    owner_identity_registry: ArchiveReference | dict | None = None,
 ) -> dict:
-    historical = historical_completed_at is not None
-    analysts = ("market",) if historical_variant == "single_analyst" else tuple(ANALYSTS)
-    wall_limit = monotonic() + HISTORICAL_STEP_TIMEOUT.total_seconds() if historical else None
+    """Use the pinned graph for a synthetic historical step with a simulated clock."""
+    if completed_at.utcoffset() != timedelta(0) or not job.portfolio.as_of <= completed_at <= datetime.now(UTC):
+        raise ValueError("historical completion must be UTC, at or after the cutoff and in the past")
+    analysts = ("market",) if variant == "single_analyst" else tuple(ANALYSTS)
+    wall_limit = monotonic() + HISTORICAL_STEP_TIMEOUT.total_seconds()
 
     def ensure_active():
-        if (
-            cancelled.is_set()
-            or datetime.now(UTC) >= attempt_deadline
-            or (wall_limit is not None and monotonic() >= wall_limit)
-        ):
-            raise OfflineAnalysisCancelled("offline research attempt is no longer active")
+        if monotonic() >= wall_limit:
+            raise OfflineAnalysisCancelled("historical research exceeded its timeout")
 
-    ensure_active()
-    job = _OFFLINE_JOB.validate_python(request)
     symbols = job.requested_symbols
-    if len(set(symbols)) != len(symbols) or job.portfolio.as_of > datetime.now(UTC):
-        raise ValueError("invalid offline universe or future portfolio")
-    archive_contexts = {}
-    memory_contexts = {}
+    if len(set(symbols)) != len(symbols):
+        raise ValueError("invalid historical universe")
     identity_proof = {}
-    if isinstance(job, IdentityOfflineJob):
+    if isinstance(job, IdentityResearchJob):
         if (
-            archive_root is None or owner_identity_registry is None
+            owner_identity_registry is None
             or ArchiveReference.model_validate(owner_identity_registry) != job.identity_registry
         ):
             raise ValueError("identity-bound research requires the owner-approved identity registry")
-    if archive_root is not None:
-        if isinstance(job, IdentityOfflineJob):
-            snapshot = load_identity_snapshot(
-                archive_root, job.data_manifest.model_dump(), job.identity_registry,
-                job.portfolio.as_of, job.security_bindings, positions=job.portfolio.positions,
-            )
-        else:
-            snapshot = load_snapshot(
-                archive_root, job.data_manifest.model_dump(), job.portfolio.as_of,
-                symbols=symbols, visibility="locally_ingested",
-            )
-        if historical and snapshot.source_mode != "synthetic_fixture":
-            raise ValueError("historical steps require a synthetic archive")
-        snapshot_sha256 = snapshot.sha256
-        if isinstance(job, IdentityOfflineJob):
-            identity_proof = {
-                "identity_registry": job.identity_registry.model_dump(mode="json"),
-                "security_bindings": [binding.model_dump(mode="json") for binding in job.security_bindings],
-                "projected_snapshot_sha256": snapshot_sha256,
-            }
-        archive_contexts = _build_archive_contexts(snapshot, symbols, snapshot_sha256)
-        if historical_variant != "no_memory":
-            memory_contexts = build_contexts(
-                snapshot, symbols, job.policy_version,
-                include_reflections=(not historical and isinstance(job, IdentityOfflineJob))
-                or historical_variant == "factual_reflection",
-                snapshot_sha256=snapshot_sha256,
-            )
-        ensure_active()
+        snapshot = load_identity_snapshot(
+            archive_root, job.data_manifest.model_dump(), job.identity_registry,
+            job.portfolio.as_of, job.security_bindings, positions=job.portfolio.positions,
+        )
+    else:
+        if owner_identity_registry is not None:
+            raise ValueError("legacy historical steps do not use a pinned identity registry")
+        snapshot = load_snapshot(
+            archive_root, job.data_manifest.model_dump(), job.portfolio.as_of,
+            symbols=symbols, visibility="locally_ingested",
+        )
+    if snapshot.source_mode != "synthetic_fixture":
+        raise ValueError("historical steps require a synthetic archive")
+    snapshot_sha256 = snapshot.sha256
+    if isinstance(job, IdentityResearchJob):
+        identity_proof = {
+            "identity_registry": job.identity_registry.model_dump(mode="json"),
+            "security_bindings": [binding.model_dump(mode="json") for binding in job.security_bindings],
+            "projected_snapshot_sha256": snapshot_sha256,
+        }
+    archive_contexts = _build_archive_contexts(snapshot, symbols, snapshot_sha256)
+    memory_contexts = {}
+    if variant != "no_memory":
+        memory_contexts = build_contexts(
+            snapshot, symbols, job.policy_version, include_reflections=variant == "factual_reflection",
+            snapshot_sha256=snapshot_sha256,
+        )
+    ensure_active()
     upstream_version, upstream_sha = _verified_upstream()
     ensure_active()
-    budget = OfflineBudget(job.max_llm_calls, ensure_active, authorize_call, record_call=record_call)
+    budget = CallBudget(job.max_llm_calls, fixed_identity=("offline", MODEL_ID))
     model = ScriptedModel(
         symbols=tuple(symbols),
-        ensure_active=budget.check_active,
+        ensure_active=ensure_active,
         callbacks=[budget],
         cache=False,
-        report_text=SCRIPTED_ARCHIVE_REPORT if archive_contexts else SCRIPTED_REPORT,
     )
     with capture_usage(usage_output, budget, "synthetic_fixture"), tracing_context(enabled=False):
         stable_config = {
@@ -500,53 +348,41 @@ def _analyze_offline(
             "model": MODEL_ID,
             "analyst_instructions": [ANALYSTS[analyst] for analyst in analysts],
             "final_instruction": FINAL_RESEARCH,
+            "offline_archive_context_limits": [ARCHIVE_CONTEXT_BYTES, ARCHIVE_CONTEXT_RECORDS],
+            "offline_clock": "synthetic-historical-step-0.1",
         }
-        if archive_contexts:
-            stable_config["offline_archive_context_limits"] = [
-                ARCHIVE_CONTEXT_BYTES, ARCHIVE_CONTEXT_RECORDS,
-            ]
         if memory_contexts:
             stable_config["paper_memory_context_limits"] = [
                 PAPER_CONTEXT_BYTES, PAPER_CONTEXT_RECORDS,
             ]
         if identity_proof:
             stable_config["archive_identity_projection"] = "0.2"
-            if not historical or historical_variant == "factual_reflection":
-                stable_config["paper_reflection_method"] = PAPER_REFLECTION_METHOD
+            if variant == "factual_reflection":
                 stable_config["durable_paper_reflections"] = True
-        if historical:
-            stable_config["offline_clock"] = "synthetic-historical-step-0.1"
-            if historical_variant != "full_graph":
-                stable_config["historical_variant"] = historical_variant
-            if historical_variant == "factual_reflection":
-                stable_config["paper_reflection_method"] = PAPER_REFLECTION_METHOD
+        if variant != "full_graph":
+            stable_config["historical_variant"] = variant
+        if variant == "factual_reflection":
+            stable_config["paper_reflection_method"] = PAPER_REFLECTION_METHOD
         config_hash = hashlib.sha256(
             json.dumps({"config": stable_config, "analysts": analysts}, sort_keys=True).encode()
         ).hexdigest()
         with budget.role("research"):
             reports = _collect_archived_reports(
                 job.portfolio, symbols, model, archive_contexts, memory_contexts, analysts,
-                ensure_active=budget.check_active,
-                timeout=(attempt_deadline - datetime.now(UTC)).total_seconds(),
+                ensure_active=ensure_active,
+                timeout=max(0, wall_limit - monotonic()),
             )
         for symbol, context in archive_contexts.items():
             market = reports[symbol].get("market_report")
             reports[symbol]["market_report"] = f"{market}\n\n{context}" if market else context
         for symbol, context in memory_contexts.items():
             reports[symbol]["final_trade_decision"] += f"\n\n{context}"
-        budget.check_active()
+        ensure_active()
         with budget.role("portfolio_allocator"):
             decision = create_decisions(model, reports, job.portfolio)
-        budget.check_active()
-        if historical_completed_at is None:
-            batch = DecisionBatch.model_validate(
-                decision.model_dump() | {"expires_at": min(decision.expires_at, attempt_deadline)}
-            )
-        else:
-            batch = _historical_batch(
-                decision, job, historical_completed_at, config_hash, upstream_sha
-            )
-    budget.check_active()
+        ensure_active()
+        batch = _historical_batch(decision, job, completed_at, config_hash, upstream_sha)
+    ensure_active()
     return {
         "result_schema_version": "0.3" if identity_proof else "0.2",
         "batch": batch.model_dump(mode="json"),
@@ -557,7 +393,7 @@ def _analyze_offline(
             "intraday_pit_verified": False,
             "provenance": {
                 "job_id": str(job.job_id),
-                "attempt": attempt,
+                "attempt": 1,
                 "policy_version": job.policy_version,
                 "data_manifest": job.data_manifest.model_dump(mode="json"),
                 "worker_version": version("self-custody-ai-trader"),

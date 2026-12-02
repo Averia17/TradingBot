@@ -50,6 +50,7 @@ type PreparedSwap struct {
 	RentFeeLamports       string     `json:"rent_fee_lamports"`
 	Router                string     `json:"router"`
 	ProviderRequestID     string     `json:"provider_request_id"`
+	ExecutionTransport    string     `json:"execution_transport,omitempty"`
 	TransactionVersion    uint8      `json:"transaction_version"`
 	TransactionBase64     string     `json:"transaction_base64"`
 	LastValidBlockHeight  string     `json:"last_valid_block_height"`

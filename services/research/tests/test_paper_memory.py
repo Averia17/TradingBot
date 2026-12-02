@@ -1,16 +1,12 @@
 import hashlib
 import json
 from datetime import datetime
-from pathlib import Path
 
 import pytest
 
 from tradingbot.paper_memory import (
     PAPER_CONTEXT_BYTES,
     PAPER_REFLECTION_METHOD,
-    DurablePaperOutcome,
-    PaperOutcome,
-    PaperReflection,
     build_contexts,
 )
 from tradingbot.snapshots import load_snapshot
@@ -286,42 +282,3 @@ def test_reflection_is_linked_to_the_exact_receipted_sale_and_policy(tmp_path):
     assert len(label["lesson_id"]) == 64
     assert other_policy["record_id"] not in context
     assert len(context.encode("utf-8")) <= PAPER_CONTEXT_BYTES
-
-
-@pytest.mark.parametrize(
-    ("filename", "model"),
-    [
-        ("paper-outcome.schema.json", PaperOutcome),
-        ("paper-durable-outcome.schema.json", DurablePaperOutcome),
-    ],
-)
-def test_published_outcome_schema_matches_consumer(filename, model):
-    root = Path(__file__).resolve().parents[3]
-    published = json.loads(
-        (root / "contracts" / filename).read_text(encoding="utf-8")
-    )
-    assert published == {
-        "$schema": "https://json-schema.org/draft/2020-12/schema"
-    } | model.model_json_schema(mode="serialization")
-
-
-def test_published_reflection_schema_and_fixture_match_the_derived_label():
-    root = Path(__file__).resolve().parents[3]
-    published = json.loads(
-        (root / "contracts/paper-reflection.schema.json").read_text(encoding="utf-8")
-    )
-    expected = json.loads(
-        (root / "contracts/valid-paper-reflection.json").read_text(encoding="utf-8")
-    )
-    assert published == {
-        "$schema": "https://json-schema.org/draft/2020-12/schema"
-    } | PaperReflection.model_json_schema(mode="serialization")
-    source = root / "services/research/examples/paper-reflection/market.json"
-    manifest = {"ref": source.name, "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
-    for cutoff in ("2026-11-18T10:00:00Z", "2026-11-18T10:10:00Z"):
-        snapshot = load_snapshot(source.parent, manifest, datetime.fromisoformat(cutoff))
-        context = build_contexts(snapshot, ["TSLA"], "fixture-paper-v1", include_reflections=True)[
-            "TSLA"
-        ]
-        (observation,) = json.loads(context.split("\n", 1)[1])["records"]
-        assert observation["factual_reflection"] == expected

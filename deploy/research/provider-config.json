@@ -1,0 +1,6 @@
+{
+  "llm_provider": "chatgpt",
+  "deep_think_llm": "gpt-6.2-astra",
+  "reasoning_effort": "max",
+  "request_timeout_seconds": 600
+}

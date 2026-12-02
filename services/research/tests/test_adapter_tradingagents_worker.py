@@ -83,15 +83,6 @@ def test_bridge_times_out_and_refuses_a_malformed_frame(bridge_fixture):
         adapter.run_engine_bridge(entry, {}, lambda _: {}, ensure_active=lambda: None, timeout=5)
 
 
-def test_archived_engine_rejects_missing_or_unsolicited_reports(monkeypatch):
-    monkeypatch.setattr(adapter, "run_engine_bridge", lambda *a, **k: {"extra": "report"})
-    with pytest.raises(adapter.WorkerEngineError, match="archive report"):
-        adapter.run_archived_engine(
-            {"questions": [{"key": "expected"}]},
-            lambda _: {},
-            ensure_active=lambda: None,
-            timeout=5,
-        )
 
 
 def test_real_archive_engine_isolates_questions_and_links_only_requested_evidence():

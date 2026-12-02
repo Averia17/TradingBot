@@ -17,7 +17,7 @@ import (
 	"tradingbot/trading-api/internal/paper_workflow"
 )
 
-func runOrders(ctx context.Context, dsn string, args []string, output io.Writer) error {
+func runOrders(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("paper orders", flag.ContinueOnError)
 	account := flags.String("account", "", "virtual account UUID")
 	policyPath := flags.String("policy", "", "path to owner paper risk policy JSON")
@@ -39,7 +39,7 @@ func runOrders(ctx context.Context, dsn string, args []string, output io.Writer)
 	if *selectFromTape && (*quoteRoot != "" || *archiveRoot == "" || *registrySHA == "" || *tapeSHA == "") {
 		return errors.New("--select-quote-from-tape requires --archive-root and the active identity registry and tape SHA-256 pins, with no --quote-root")
 	}
-	research, paper, closeServices, err := openPaperServices(ctx, dsn)
+	research, paper, closeServices, err := openPaperServices()
 	if err != nil {
 		return err
 	}

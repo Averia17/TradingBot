@@ -139,6 +139,9 @@ func (client *Client) CloseIdleConnections() {
 	client.http.CloseIdleConnections()
 }
 
+// GenesisHash returns the configured cluster pin checked by the client on RPC reads.
+func (client *Client) GenesisHash() string { return client.genesis }
+
 // Invalidate clears the cache and detaches any refresh already in progress.
 func (client *Client) Invalidate() {
 	client.mu.Lock()

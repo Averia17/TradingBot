@@ -4,10 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -15,9 +12,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
-	"golang.org/x/sync/errgroup"
 
-	"tradingbot/trade-events/internal/exchange_fixture"
 	"tradingbot/trade-events/internal/fill_event"
 	"tradingbot/trade-events/internal/kafka"
 	"tradingbot/trade-events/internal/outbox"
@@ -26,7 +21,7 @@ import (
 func main() {
 	requeue := flag.Int64("requeue-task", 0, "requeue a failed trade outbox task by ID and exit")
 	paperLedger := flag.Bool("paper-ledger", false, "relay authoritative virtual paper fills from Accounts")
-	paperLedgerDirect := flag.Bool("paper-ledger-direct", false, "publish paper fills from Accounts directly to Kafka; requires a fresh setup or fully drained legacy queue")
+	paperLedgerDirect := flag.Bool("paper-ledger-direct", false, "publish paper fills from Accounts directly to Kafka after draining any queued paper fills")
 	paperAccount := flag.Bool("paper-account", false, "relay authoritative paper account events and publish account heads")
 	replayAccount := flag.String("replay-paper-account", "", "republish the retained source events of one paper account and exit")
 	flag.Parse()
@@ -42,12 +37,15 @@ func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, pap
 	dsn := os.Getenv("TRADINGBOT_DATABASE_URL")
 	fillMode := paperLedger || paperLedgerDirect
 	accountMode := paperAccount || replayAccount != ""
+	if !fillMode && !accountMode && requeue == 0 {
+		return errors.New("specify an Accounts relay or maintenance mode")
+	}
 	if accountMode && (fillMode || requeue != 0 || paperAccount && replayAccount != "") ||
 		paperLedgerDirect && (paperLedger || requeue != 0) {
 		return errors.New("trade-events relay and maintenance modes are mutually exclusive")
 	}
 	if paperLedgerDirect && dsn != "" {
-		return errors.New("-paper-ledger-direct requires an unset TRADINGBOT_DATABASE_URL; drain any legacy queue before switching")
+		return errors.New("-paper-ledger-direct requires an unset TRADINGBOT_DATABASE_URL; drain queued paper fills before switching")
 	}
 	if dsn == "" && !paperLedgerDirect && replayAccount == "" {
 		return errors.New("TRADINGBOT_DATABASE_URL is required")
@@ -62,18 +60,11 @@ func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, pap
 	if err != nil {
 		return err
 	}
-	address := os.Getenv("TRADINGBOT_TEST_EXCHANGE_ADDR")
-	if fillMode && (address != "" || kafkaConfig.Topic != fill_event.PaperTopic) {
-		return errors.New("paper fill relay requires the dedicated paper topic and an unset TRADINGBOT_TEST_EXCHANGE_ADDR")
+	if fillMode && kafkaConfig.Topic != fill_event.PaperTopic {
+		return errors.New("paper fill relay requires the dedicated paper topic")
 	}
-	if !fillMode && kafkaConfig.Topic == fill_event.PaperTopic {
-		return errors.New("dedicated paper topic requires -paper-ledger or -paper-ledger-direct")
-	}
-	if accountMode && (address != "" || kafkaConfig.Topic != outbox.PaperAccountTopic) {
-		return errors.New("paper account relay and replay require the dedicated portfolio account topic and an unset TRADINGBOT_TEST_EXCHANGE_ADDR")
-	}
-	if !accountMode && (kafkaConfig.Topic == outbox.PaperAccountTopic || kafkaConfig.Topic == outbox.PaperAccountHeadTopic) {
-		return errors.New("dedicated portfolio account topics require -paper-account or -replay-paper-account")
+	if accountMode && kafkaConfig.Topic != outbox.PaperAccountTopic {
+		return errors.New("paper account relay and replay require the dedicated portfolio account topic")
 	}
 	headInterval := 20 * time.Second
 	if value := os.Getenv("TRADINGBOT_PAPER_ACCOUNT_HEAD_INTERVAL"); paperAccount && value != "" {
@@ -82,14 +73,11 @@ func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, pap
 			return errors.New("TRADINGBOT_PAPER_ACCOUNT_HEAD_INTERVAL must contain a positive duration")
 		}
 	}
-	var paperSource *outbox.PaperSource
-	if fillMode || accountMode {
-		paperSource, err = loadPaperSource()
-		if err != nil {
-			return err
-		}
-		defer paperSource.Close()
+	paperSource, err := loadPaperSource()
+	if err != nil {
+		return err
 	}
+	defer paperSource.Close()
 	producer, err := kgo.NewClient(kgo.SeedBrokers(kafkaConfig.Brokers...), kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.RecordDeliveryTimeout(10*time.Second))
 	if err != nil {
@@ -123,22 +111,7 @@ func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, pap
 	if paperAccount {
 		return queue.RelayPaperAccounts(ctx, producer, paperSource, headInterval)
 	}
-	if paperLedger {
-		return queue.RelayPaper(ctx, producer, paperSource)
-	}
-	if address == "" {
-		return queue.Relay(ctx, producer, kafkaConfig.Topic)
-	}
-	if err := queue.PrepareExchangeFixtures(startup); err != nil {
-		return err
-	}
-	listener, err := (&net.ListenConfig{}).Listen(startup, "tcp", address)
-	if err != nil {
-		return fmt.Errorf("listen for test exchange fills: %w", err)
-	}
-	defer listener.Close()
-	cancel()
-	return serveFixture(ctx, listener, queue, producer, kafkaConfig.Topic)
+	return queue.RelayPaper(ctx, producer, paperSource)
 }
 
 func loadPaperSource() (*outbox.PaperSource, error) {
@@ -154,46 +127,6 @@ func loadPaperSource() (*outbox.PaperSource, error) {
 		token = strings.TrimSpace(string(raw))
 	}
 	return outbox.NewPaperSource(os.Getenv("TRADINGBOT_ACCOUNTS_URL"), token)
-}
-
-func serveFixture(ctx context.Context, listener net.Listener, queue *outbox.Outbox, producer *kgo.Client, topic string) error {
-	server := &http.Server{
-		Handler:           exchange_fixture.NewHandler(queue.RecordExchangeFixture),
-		ReadHeaderTimeout: 2 * time.Second,
-		ReadTimeout:       5 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       15 * time.Second,
-		MaxHeaderBytes:    8 * 1024,
-	}
-	group, runCtx := errgroup.WithContext(ctx)
-	group.Go(func() error {
-		err := queue.Relay(runCtx, producer, topic)
-		if runCtx.Err() != nil {
-			return nil
-		}
-		if err == nil {
-			return errors.New("trade relay stopped unexpectedly")
-		}
-		return err
-	})
-	group.Go(func() error {
-		slog.Info("test exchange listener started", "address", listener.Addr().String())
-		if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
-			return fmt.Errorf("test exchange server: %w", err)
-		}
-		return nil
-	})
-	group.Go(func() error {
-		<-runCtx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdown); err != nil {
-			_ = server.Close()
-			return fmt.Errorf("stop test exchange server: %w", err)
-		}
-		return nil
-	})
-	return group.Wait()
 }
 
 func requeueTask(ctx context.Context, dsn string, id int64) error {

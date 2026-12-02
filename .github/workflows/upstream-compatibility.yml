@@ -1,4 +1,4 @@
-name: Legacy TradingAgents Python compatibility
+name: TradingAgents worker compatibility
 
 on:
   schedule:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   discover-release:
-    name: Discover the stable Python release and commit
+    name: Discover the stable TradingAgents release and commit
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -25,6 +25,7 @@ jobs:
     outputs:
       ref: ${{ steps.candidate.outputs.ref }}
       commit: ${{ steps.candidate.outputs.commit }}
+      update_available: ${{ steps.candidate.outputs.update_available }}
     steps:
       - name: Check out our code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,9 +39,6 @@ jobs:
           python-version: "3.12"
           enable-cache: false
 
-      - name: Reproduce the last verified upstream checkouts
-        run: uv run --no-project python scripts/upstream.py bootstrap
-
       - name: Resolve the candidate once for both platforms
         id: candidate
         shell: bash
@@ -52,8 +50,8 @@ jobs:
           import subprocess
 
           result = json.loads(subprocess.check_output(
-              ["uv", "run", "--no-project", "python", "scripts/upstream.py", "check",
-               "--repo", "trading-agents"], text=True,
+              ["uv", "run", "--no-project", "python", "-m",
+               "tradingbot.tradingagents_worker_runtime", "check"], text=True,
           ))
           tag = result["latest"]
           commit = result["candidate_commit"]
@@ -61,14 +59,16 @@ jobs:
               raise ValueError("Discovery returned an invalid stable release tag")
           if not re.fullmatch(r"[0-9a-f]{40}", commit):
               raise ValueError("Discovery returned an invalid commit")
+          available = result["update_available"]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"ref={tag}\ncommit={commit}\n")
-          print(f"Testing Python release {tag} at {commit} on both platforms")
+              output.write(f"ref={tag}\ncommit={commit}\nupdate_available={str(available).lower()}\n")
+          print(f"TradingAgents release {tag} at {commit}, candidate available: {available}")
           PY
 
   latest-release:
-    name: Latest stable Python release (${{ matrix.os }})
+    name: Latest stable TradingAgents worker (${{ matrix.os }})
     needs: discover-release
+    if: needs.discover-release.outputs.update_available == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
@@ -91,9 +91,6 @@ jobs:
           python-version: "3.12"
           enable-cache: false
 
-      - name: Reproduce the last verified upstream checkouts
-        run: uv run --no-project python scripts/upstream.py bootstrap
-
       - name: Install the last verified dependencies
         run: uv sync --frozen --extra evaluation
 
@@ -103,34 +100,24 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Build the pinned worker for the project tests
-        run: uv run --no-project python -m tradingbot.tradingagents_worker_runtime install
-
-      - name: Test the stable Python candidate before promoting its local lock
+      - name: Test the stable Node candidate before promoting its local lock
         shell: bash
         env:
           UPSTREAM_REF: ${{ needs.discover-release.outputs.ref }}
           UPSTREAM_COMMIT: ${{ needs.discover-release.outputs.commit }}
-        run: uv run --no-project python scripts/upstream.py update --repo trading-agents --ref "$UPSTREAM_REF" --expected-commit "$UPSTREAM_COMMIT"
-
-      - name: Run the candidate's isolated upstream test suite
-        if: runner.os == 'Linux'
-        working-directory: services/research/vendor/trading-agents
-        run: uv run --project ../.. --frozen --extra evaluation pytest -c pyproject.toml tests --junitxml=../../runtime/verification/upstream.xml
+        run: uv run --no-project python -m tradingbot.tradingagents_worker_runtime update --ref "$UPSTREAM_REF" --expected-commit "$UPSTREAM_COMMIT"
 
       - name: Test the Linux candidate container against Go Control
         if: runner.os == 'Linux'
         working-directory: .
-        run: python3 deploy/research/smoke.py
+        run: python3 tests/integration/smoke.py
 
       - name: Save verified candidate locks for review
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: verified-upstream-candidate-${{ matrix.os }}
           path: |
-            services/research/upstream.lock.json
-            services/research/uv.lock
-            services/research/pyproject.toml
+            services/research/tradingbot/tradingagents_worker_lock.json
             services/research/runtime/upstream-updates/*.json
           retention-days: 30
           if-no-files-found: error

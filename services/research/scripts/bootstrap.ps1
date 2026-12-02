@@ -5,7 +5,7 @@ $taskRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $taskRoot
 try {
     & uv run --no-project --python 3.12 python scripts/upstream.py bootstrap
-    if ($LASTEXITCODE -ne 0) { throw 'Clean upstream verification failed' }
+    if ($LASTEXITCODE -ne 0) { throw 'Nautilus reference verification failed' }
     & uv run --no-project --python 3.12 python -m tradingbot.tradingagents_worker_runtime install
     if ($LASTEXITCODE -ne 0) { throw 'TradingAgents worker engine build failed' }
     & uv sync --frozen --extra evaluation

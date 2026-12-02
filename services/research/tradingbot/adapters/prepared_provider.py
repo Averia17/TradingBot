@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 from threading import Event, Lock
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage
@@ -18,30 +18,40 @@ from langchain_core.runnables import RunnableLambda
 from langsmith import tracing_context
 from pydantic import Field
 
-from tradingbot.adapters.offline import Identifier, IdentityOfflineJob
 from tradingbot.adapters.tradingagents_worker import configured_runtime, run_engine_bridge
 from tradingbot.budget import CallBudget, CallBudgetExceeded
-from tradingbot.contracts import DECIMAL_PATTERN, Contract, DecisionBatch
+from tradingbot.contracts import (
+    DECIMAL_PATTERN,
+    AddOnlyCashReserveBPS,
+    Contract,
+    DecisionBatch,
+    StrategyProfile,
+)
 from tradingbot.llm_usage import LLMCall
-from tradingbot.prepared_analysis import build_prepared_reports
+from tradingbot.prepared_analysis import build_prepared_reports, check_prepared_completion_size
 from tradingbot.research import create_decisions
+from tradingbot.research_job import Identifier, IdentityResearchJob
 from tradingbot.security_identity import load_identity_snapshot
 from tradingbot.snapshots import ArchiveReference
 
 _OPENAI_ENDPOINT = "https://api.openai.com/v1"
-_MAX_REQUEST_SECONDS = 60
-_REASONING_LEVELS = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "provider-default"}
+_DEFAULT_REQUEST_SECONDS = 60
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "provider-default"]
 
 
 class ProviderConfig(Contract):
     llm_provider: Literal["chatgpt", "openai"]
     deep_think_llm: Identifier
+    reasoning_effort: ReasoningEffort | None = None
+    request_timeout_seconds: Annotated[int, Field(strict=True, ge=1, le=600)] | None = None
 
 
-class PreparedProviderJob(IdentityOfflineJob):
+class PreparedProviderJob(IdentityResearchJob):
     job_schema_version: Literal["0.3"]
     analysis_mode: Literal["prepared_provider"]
     max_llm_calls: Annotated[int, Field(strict=True, ge=1, le=1)]
+    strategy_profile: StrategyProfile = None
+    add_only_cash_reserve_bps: AddOnlyCashReserveBPS = None
 
 
 class _LeasedBudget(CallBudget):
@@ -232,25 +242,39 @@ def analyze_prepared_provider(
     if snapshot.source_mode != "local_archive":
         raise ValueError("prepared-provider research requires a local archive")
     reports = build_prepared_reports(snapshot, job.requested_symbols)
+    check_prepared_completion_size(reports)
     upstream = configured_runtime()
-    reasoning = os.environ.get("TRADINGAGENTS_OPENAI_REASONING_EFFORT", "provider-default")
-    if reasoning not in _REASONING_LEVELS:
+    reasoning = provider_config.reasoning_effort or os.environ.get(
+        "TRADINGAGENTS_OPENAI_REASONING_EFFORT", "provider-default",
+    )
+    if reasoning not in get_args(ReasoningEffort):
         raise ValueError("Invalid TRADINGAGENTS_OPENAI_REASONING_EFFORT")
-    config = provider_config.model_dump() | {
+    config = provider_config.model_dump(exclude_none=True) | {
         "backend_url": _OPENAI_ENDPOINT, "reasoning_effort": reasoning, "llm_max_retries": 0,
         "max_output_tokens": 1_500 if provider_config.llm_provider == "openai" else 32_000,
     }
     with tracing_context(enabled=False):
+        fingerprint = {"analysis_mode": job.analysis_mode, "config": config}
+        if job.strategy_profile is not None:
+            fingerprint["strategy_profile"] = job.strategy_profile
+        if job.add_only_cash_reserve_bps is not None:
+            fingerprint["add_only_cash_reserve_bps"] = job.add_only_cash_reserve_bps
         config_hash = hashlib.sha256(json.dumps(
-            {"analysis_mode": job.analysis_mode, "config": config},
+            fingerprint,
             sort_keys=True, separators=(",", ":"), allow_nan=False,
         ).encode()).hexdigest()
         budget = _LeasedBudget(provider_config, ensure_active, authorize_call, record_call)
         ensure_active()
-        timeout = min(_MAX_REQUEST_SECONDS, (attempt_deadline - datetime.now(UTC)).total_seconds())
+        timeout = min(
+            provider_config.request_timeout_seconds or _DEFAULT_REQUEST_SECONDS,
+            (attempt_deadline - datetime.now(UTC)).total_seconds(),
+        )
         model = _create_model(config, callbacks=[budget], timeout=timeout)
         with budget.role("portfolio_allocator"):
-            decision = create_decisions(model, reports, job.portfolio)
+            decision = create_decisions(
+                model, reports, job.portfolio, strategy_profile=job.strategy_profile,
+                add_only_cash_reserve_bps=job.add_only_cash_reserve_bps,
+            )
         budget.require_completed_receipt()
         batch = DecisionBatch.model_validate(
             decision.model_dump() | {"expires_at": min(decision.expires_at, attempt_deadline)}

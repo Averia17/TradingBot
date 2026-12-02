@@ -1,0 +1,259 @@
+name: tradingbot-prod
+
+x-go-args: &go-args
+  GO_IMAGE: ${TRADINGBOT_PROD_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
+
+x-postgres: &postgres
+  image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+  restart: unless-stopped
+  healthcheck:
+    test: [CMD-SHELL, 'PGPASSWORD="$$POSTGRES_PASSWORD" psql --no-password -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc "SELECT 1"']
+    interval: 2s
+    timeout: 3s
+    retries: 20
+
+x-jupiter-databases: &jupiter-databases
+  TRADINGBOT_ENV: prod
+  TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL: postgresql://reservation:${TRADINGBOT_PROD_RESERVATION_DB_PASSWORD:?}@jupiter-reservation-db:5432/live_reservation?sslmode=disable
+  TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL: postgresql://submission:${TRADINGBOT_PROD_SUBMISSION_DB_PASSWORD:?}@jupiter-submission-db:5432/live_submission?sslmode=disable
+
+x-autotrade-image: &autotrade-image
+  image: tradingbot-prod/jupiter-autotrade:local
+  build:
+    context: ../services/venue-quotes
+    target: jupiter-autotrade
+    args: *go-args
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+x-research-archive: &research-archive
+  type: bind
+  source: ${TRADINGBOT_PROD_RESEARCH_ARCHIVE_DIR:?}
+  target: /archive
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  postgres:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: tradingbot
+      POSTGRES_USER: research_control
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_PASSWORD: ${TRADINGBOT_PROD_RESEARCH_DB_PASSWORD:?}
+    volumes:
+      - jobs-data:/var/lib/postgresql/data
+    networks: [jobs-store]
+
+  trading-api:
+    image: tradingbot-prod/trading-api:local
+    build:
+      context: ../services/trading-api
+      args: *go-args
+    command: [--listen, '0.0.0.0:8080']
+    environment:
+      TRADINGBOT_ENV: prod
+      TRADINGBOT_DATABASE_URL: postgresql://research_control:${TRADINGBOT_PROD_RESEARCH_DB_PASSWORD:?}@postgres:5432/tradingbot?sslmode=disable
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_SHA256:?}
+      TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN: ${TRADINGBOT_PROD_SCHEDULER_TOKEN:?}
+      TRADINGBOT_RESEARCH_WORKER_TOKEN: ${TRADINGBOT_PROD_WORKER_TOKEN:?}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8080/readyz']
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    networks: [jobs-store, workers, reservation-store, submission-store, jupiter-egress]
+    read_only: true
+    restart: unless-stopped
+
+  research-worker:
+    image: tradingbot-prod/research:local
+    build: ../services/research
+    labels:
+      tradingbot.deployment: ${TRADINGBOT_PROD_DEPLOYMENT_ID:-manual}
+    command: [worker, --control-url, 'http://trading-api:8080']
+    environment:
+      TRADINGBOT_ENV: prod
+      HOME: /opt/provider-home
+      OPENAI_API_KEY: ${TRADINGBOT_PROD_OPENAI_API_KEY:-}
+      TRADINGBOT_RESEARCH_ARCHIVE_ROOT: /archive
+      TRADINGBOT_RESEARCH_PROVIDER_CONFIG: /opt/provider-config.json
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_REF:?}
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_SHA256:?}
+      TRADINGBOT_RESEARCH_WORKER_TOKEN: ${TRADINGBOT_PROD_WORKER_TOKEN:?}
+    depends_on:
+      trading-api:
+        condition: service_healthy
+    networks: [workers, provider-egress]
+    volumes:
+      - *research-archive
+      - provider-auth:/opt/provider-home/.tradingagents
+      - type: bind
+        source: ${TRADINGBOT_PROD_PROVIDER_CONFIG_FILE:?}
+        target: /opt/provider-config.json
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs: [/tmp]
+    init: true
+    restart: unless-stopped
+
+  jupiter-reservation-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: live_reservation
+      POSTGRES_USER: reservation
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_PASSWORD: ${TRADINGBOT_PROD_RESERVATION_DB_PASSWORD:?}
+    volumes:
+      - reservation-data:/var/lib/postgresql/data
+    networks: [reservation-store]
+
+  jupiter-submission-db:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: live_submission
+      POSTGRES_USER: submission
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_PASSWORD: ${TRADINGBOT_PROD_SUBMISSION_DB_PASSWORD:?}
+    volumes:
+      - submission-data:/var/lib/postgresql/data
+    networks: [submission-store]
+
+  jupiter-db-migrate:
+    <<: *postgres
+    restart: 'no'
+    healthcheck:
+      disable: true
+    entrypoint: [sh, /migrate.sh]
+    environment:
+      RESERVATION_DB_PASSWORD: ${TRADINGBOT_PROD_RESERVATION_DB_PASSWORD:?}
+      SUBMISSION_DB_PASSWORD: ${TRADINGBOT_PROD_SUBMISSION_DB_PASSWORD:?}
+    depends_on:
+      jupiter-reservation-db:
+        condition: service_healthy
+      jupiter-submission-db:
+        condition: service_healthy
+    volumes:
+      - ./migrate_jupiter.sh:/migrate.sh:ro
+      - ../services/venue-quotes/internal/jupiter_signing:/migrations/reservation:ro
+      - ../services/venue-quotes/internal/jupiter_execution:/migrations/submission:ro
+    networks: [reservation-store, submission-store]
+
+  jupiter-journal-migrate:
+    <<: *autotrade-image
+    command: [--migrate]
+    environment: *jupiter-databases
+    depends_on:
+      jupiter-db-migrate:
+        condition: service_completed_successfully
+    networks: [reservation-store, submission-store]
+
+  jupiter-reservation-bridge:
+    image: tradingbot-prod/jupiter-reservation-bridge:local
+    build:
+      context: ../services/venue-quotes
+      target: jupiter-reservation-bridge
+      args: *go-args
+    environment:
+      TRADINGBOT_ENV: prod
+      TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL: postgresql://reservation:${TRADINGBOT_PROD_RESERVATION_DB_PASSWORD:?}@jupiter-reservation-db:5432/live_reservation?sslmode=disable
+      TRADINGBOT_JUPITER_RESERVATION_LISTEN: '0.0.0.0:18087'
+      TRADINGBOT_JUPITER_RESERVATION_TOKEN: ${TRADINGBOT_PROD_RESERVATION_TOKEN:?}
+      TRADINGBOT_JUPITER_WALLET: ${TRADINGBOT_PROD_WALLET:?}
+    depends_on:
+      jupiter-journal-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, /jupiter-reservation-bridge, --health]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    ports:
+      - '127.0.0.1:18674:18087'
+    networks: [reservation-store, reservation-ingress]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+  jupiter-autotrade:
+    <<: *autotrade-image
+    labels:
+      tradingbot.deployment: ${TRADINGBOT_PROD_DEPLOYMENT_ID:-manual}
+    command: [--serve]
+    environment:
+      <<: *jupiter-databases
+      TRADINGBOT_JUPITER_AUTOTRADE_ENABLED: 'true'
+      TRADINGBOT_JUPITER_AUTOTRADE_CONFIG: /run/tradingbot/settings.json
+      TRADINGBOT_JUPITER_API_KEY: ${TRADINGBOT_PROD_JUPITER_API_KEY:?}
+      TRADINGBOT_SOLANA_RPC_URL: ${TRADINGBOT_PROD_SOLANA_RPC_URL:?}
+      TRADINGBOT_JUPITER_WALLET: ${TRADINGBOT_PROD_WALLET:?}
+      TRADINGBOT_JUPITER_APPROVAL_PUBLIC_KEY: ${TRADINGBOT_PROD_APPROVAL_PUBLIC_KEY:?}
+      TRADINGBOT_JUPITER_OWNER_POLICY_PATH: /run/tradingbot/owner-policy.json
+      TRADINGBOT_JUPITER_OWNER_POLICY_PUBLIC_KEY: ${TRADINGBOT_PROD_OWNER_POLICY_PUBLIC_KEY:?}
+      TRADINGBOT_JUPITER_OWNER_POLICY_SIGNATURE_B64: ${TRADINGBOT_PROD_OWNER_POLICY_SIGNATURE_B64:?}
+      TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN: ${TRADINGBOT_PROD_SCHEDULER_TOKEN:?}
+    depends_on:
+      trading-api:
+        condition: service_healthy
+        restart: true
+      research-worker:
+        condition: service_started
+      jupiter-reservation-bridge:
+        condition: service_healthy
+    network_mode: service:trading-api
+    healthcheck:
+      test: [CMD, /jupiter-autotrade, --health]
+      start_period: 60s
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - *research-archive
+      - type: bind
+        source: ${TRADINGBOT_PROD_SETTINGS_FILE:?}
+        target: /run/tradingbot/settings.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TRADINGBOT_PROD_OWNER_POLICY_FILE:?}
+        target: /run/tradingbot/owner-policy.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TRADINGBOT_PROD_SIGNER_SSH_IDENTITY_FILE:?}
+        target: /run/tradingbot/signer-key
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs: [/tmp]
+    stop_grace_period: 13m
+    restart: unless-stopped
+
+volumes:
+  jobs-data:
+  reservation-data:
+  submission-data:
+  provider-auth:
+
+networks:
+  jobs-store:
+    internal: true
+  workers:
+    internal: true
+  reservation-store:
+    internal: true
+  submission-store:
+    internal: true
+  provider-egress:
+  jupiter-egress:
+  reservation-ingress:

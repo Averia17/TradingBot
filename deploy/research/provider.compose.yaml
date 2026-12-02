@@ -1,0 +1,22 @@
+services:
+  research-worker:
+    environment:
+      HOME: /opt/provider-home
+      TRADINGBOT_RESEARCH_ARCHIVE_ROOT: /archive
+      TRADINGBOT_RESEARCH_PROVIDER_CONFIG: /opt/provider-config.json
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    networks: [workers, provider-egress]
+    volumes:
+      - type: bind
+        source: ${TRADINGBOT_RESEARCH_PROVIDER_CONFIG_PATH:-./provider-config.json}
+        target: /opt/provider-config.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - provider-auth:/opt/provider-home/.tradingagents
+
+networks:
+  provider-egress:
+
+volumes:
+  provider-auth:

@@ -1,0 +1,220 @@
+package tests
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+
+	"tradingbot/notifications/internal/notifications"
+)
+
+func startCommands(t *testing.T, bot *notifications.Telegram, analytics, research, refreshToken string) context.Context {
+	t.Helper()
+	commands, err := notifications.NewPortfolioCommands(bot, analytics, fmt.Sprint(ownerID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if research != "" {
+		if err := commands.ConfigureResearch(research); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if refreshToken != "" {
+		if err := commands.ConfigureResearchRefresh(refreshToken); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		commands.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("Telegram command worker did not stop")
+		}
+	})
+	return ctx
+}
+
+func reply(t *testing.T, ctx context.Context, stub *telegramStub) telegramMessage {
+	t.Helper()
+	select {
+	case message := <-stub.replies:
+		return message
+	case <-ctx.Done():
+		t.Fatalf("Telegram reply not received: %v", ctx.Err())
+		return telegramMessage{}
+	}
+}
+
+func fixture(t *testing.T, name string) []byte {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join("testdata", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func waitFor(t *testing.T, ctx context.Context, check func() bool) {
+	t.Helper()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for !check() {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatalf("condition did not become true: %v", ctx.Err())
+		}
+	}
+}
+
+func connectKafka(t *testing.T, ctx context.Context, required bool) ([]string, *kgo.Client) {
+	t.Helper()
+	config := os.Getenv("TRADINGBOT_TEST_KAFKA_BROKERS")
+	if config == "" {
+		if required {
+			t.Fatal("set TRADINGBOT_TEST_KAFKA_BROKERS to run the paper delivery rehearsal")
+		}
+		t.Skip("set TRADINGBOT_TEST_KAFKA_BROKERS to a disposable Kafka broker")
+	}
+	brokers := strings.Split(config, ",")
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	if err := client.Ping(ctx); err != nil {
+		t.Fatalf("connect to Kafka: %v", err)
+	}
+	return brokers, client
+}
+
+func ensureTopic(t *testing.T, ctx context.Context, client *kgo.Client, topic string) {
+	t.Helper()
+	create := kmsg.NewPtrCreateTopicsRequest()
+	create.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: topic, NumPartitions: 1, ReplicationFactor: 1}}
+	result, err := create.RequestWith(ctx, client)
+	if err != nil || len(result.Topics) != 1 {
+		t.Fatalf("create Kafka topic: %v", err)
+	}
+	if err := kerr.ErrorForCode(result.Topics[0].ErrorCode); err != nil && err != kerr.TopicAlreadyExists {
+		t.Fatalf("create Kafka topic: %v", err)
+	}
+}
+
+func startOffset(t *testing.T, ctx context.Context, client *kgo.Client, topic, group string) int64 {
+	t.Helper()
+	ensureTopic(t, ctx, client, topic)
+	offset := endOffset(t, ctx, client, topic)
+	request := kmsg.NewPtrOffsetCommitRequest()
+	request.Group = group
+	request.Topics = []kmsg.OffsetCommitRequestTopic{{Topic: topic, Partitions: []kmsg.OffsetCommitRequestTopicPartition{
+		{Partition: 0, Offset: offset, LeaderEpoch: -1},
+	}}}
+	response, err := request.RequestWith(ctx, client)
+	if err != nil || len(response.Topics) != 1 || len(response.Topics[0].Partitions) != 1 {
+		t.Fatalf("isolate Kafka test group: %v", err)
+	}
+	if err := kerr.ErrorForCode(response.Topics[0].Partitions[0].ErrorCode); err != nil {
+		t.Fatalf("isolate Kafka test group: %v", err)
+	}
+	return offset
+}
+
+func endOffset(t *testing.T, ctx context.Context, client *kgo.Client, topic string) int64 {
+	t.Helper()
+	request := kmsg.NewPtrListOffsetsRequest()
+	request.Topics = []kmsg.ListOffsetsRequestTopic{{
+		Topic: topic, Partitions: []kmsg.ListOffsetsRequestTopicPartition{{Partition: 0, Timestamp: -1, CurrentLeaderEpoch: -1}},
+	}}
+	var offset int64
+	waitFor(t, ctx, func() bool {
+		response, err := request.RequestWith(ctx, client)
+		if err != nil || len(response.Topics) != 1 || len(response.Topics[0].Partitions) != 1 {
+			return false
+		}
+		result := response.Topics[0].Partitions[0]
+		offset = result.Offset
+		return result.ErrorCode == 0
+	})
+	return offset
+}
+
+func waitForCommit(t *testing.T, ctx context.Context, client *kgo.Client, topic, group string, want int64) {
+	t.Helper()
+	waitFor(t, ctx, func() bool {
+		offset, err := committedOffset(ctx, client, topic, group)
+		return err == nil && offset == want
+	})
+}
+
+func committedOffset(ctx context.Context, client *kgo.Client, topic, group string) (int64, error) {
+	request := kmsg.NewPtrOffsetFetchRequest()
+	request.Group = group
+	request.Groups = []kmsg.OffsetFetchRequestGroup{{Group: group, MemberEpoch: -1}}
+	response, err := request.RequestWith(ctx, client)
+	if err != nil {
+		return -1, err
+	}
+	if err := kerr.ErrorForCode(response.ErrorCode); err != nil && err != kerr.GroupIDNotFound {
+		return -1, err
+	}
+	for _, item := range response.Topics {
+		if item.Topic == topic && len(item.Partitions) == 1 {
+			partition := item.Partitions[0]
+			return partition.Offset, kerr.ErrorForCode(partition.ErrorCode)
+		}
+	}
+	for _, result := range response.Groups {
+		if result.Group != group {
+			continue
+		}
+		if err := kerr.ErrorForCode(result.ErrorCode); err != nil && err != kerr.GroupIDNotFound {
+			return -1, err
+		}
+		for _, item := range result.Topics {
+			if item.Topic == topic && len(item.Partitions) == 1 {
+				partition := item.Partitions[0]
+				return partition.Offset, kerr.ErrorForCode(partition.ErrorCode)
+			}
+		}
+	}
+	return -1, nil
+}
+
+func startConsumer(t *testing.T, ctx context.Context, brokers []string, topic, group string, bot *notifications.Telegram) <-chan error {
+	t.Helper()
+	run, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- notifications.Consume(run, brokers, topic, group, bot.Send)
+	}()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		case <-time.After(7 * time.Second):
+			t.Error("Kafka consumer did not stop")
+		}
+	})
+	return done
+}

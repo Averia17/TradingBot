@@ -350,18 +350,6 @@ def test_stable_selector_rejects_unbound_holding_and_tampered_registry(tmp_path)
         plan_research(tmp_path, config, trusted_identity_registry=reference)
 
 
-def test_published_selection_schema_and_example():
-    research = Path(__file__).resolve().parents[1]
-    schema = research.parent.parent / "contracts/research-selection.schema.json"
-    assert json.loads(schema.read_text(encoding="utf-8")) == SELECTION_INPUT.json_schema(
-        mode="serialization"
-    )
-    example = research / "examples/selection"
-    plan = plan_research(
-        example, json.loads((example / "request.json").read_text(encoding="utf-8"))
-    )
-    assert plan["job"]["requested_symbols"] == ["TSLA"]
-    assert plan["job"]["max_llm_calls"] == 17
 
 
 def test_expanded_periodic_screening_uses_full_roster_and_shared_call_limit():

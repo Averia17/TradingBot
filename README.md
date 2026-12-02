@@ -1,18 +1,18 @@
 # Self-custody AI trader
 
-**Проект работает в режимах research и paper.** TradingAgents анализирует рынок, а portfolio manager выбирает BUY/SELL/HOLD/ADD/REDUCE и размер позиции. Go проверяет решения, выдаёт задания по lease и ведёт виртуальные счета в PostgreSQL. Nautilus воспроизводит исторические сценарии. Отчёты и уведомления о виртуальных исполнениях доступны в Telegram.
+**Для разработки есть dev, для реального исполнения через Jupiter есть prod.** TradingAgents анализирует рынок, а portfolio manager выбирает BUY/SELL/HOLD/ADD/REDUCE и размер позиции. Go проверяет решения, выдаёт задания по lease и ведёт виртуальные счета в PostgreSQL. Nautilus воспроизводит исторические сценарии. Отчёты и уведомления о виртуальных исполнениях доступны в Telegram.
 
-Вызовы реальной модели требуют настроенного API. Live execution и подписание остаются в плане. [Архитектура](docs/architecture.md), [этапы перехода](docs/planning/service-migration.md), [план](docs/planning/plan.md).
+Реальное исполнение использует отдельный протокол Jupiter, подписанную политику владельца и независимый подписант. [Запуск dev и prod](#локальный-контур-в-docker-compose).
 
 | Каталог сервиса | Назначение |
 |---|---|
 | [`services/research`](services/research/) | Python CLI, адаптеры TradingAgents и Nautilus, тесты и upstream locks |
 | [`services/evaluation`](services/evaluation/) | Исторические прогоны Nautilus, эталоны и оценка расходов |
 | [`services/trading-api`](services/trading-api/) | Go API, research jobs, PostgreSQL и тесты |
-| [`services/trade-events`](services/trade-events/) | Тестовый приём исполнений, pgqueue outbox и публикация в Kafka |
+| [`services/trade-events`](services/trade-events/) | Чтение outbox Accounts по HTTP и публикация событий в Kafka через pgqueue |
 | [`services/notifications`](services/notifications/) | Kafka consumer и личные уведомления в Telegram |
 | [`services/portfolio-analytics`](services/portfolio-analytics/) | Go-проекция paper-счёта и отчёты NAV, P&L и доходности. [Запуск](docs/runbooks/paper.md#аналитика-портфеля-в-telegram) |
-| [`services/venue-quotes`](services/venue-quotes/) | Go-сервис индикативных котировок. Стаканы Binance Spot и Dzengi, котировки Jupiter Swap v2. [Запуск](#котировки-площадки) |
+| [`services/venue-quotes`](services/venue-quotes/) | Go-сервис индикативных котировок и адаптер Jupiter Swap v2. [Запуск котировок](#котировки-jupiter) |
 
 Код, зависимости и тесты принадлежат своим сервисам. В [`contracts/`](contracts/)
 лежат JSON-схемы и примеры payload. Конфигурация Compose — в [`deploy/`](deploy/).
@@ -22,91 +22,61 @@
 | Компонент | Выбор | Использование |
 |---|---|---|
 | Research worker | TradingAgents 1.0.1 | Движок и клиенты моделей из закреплённого исходного релиза. [Обновление worker](docs/upstream-updates.md#обновление-research-worker) |
-| Ручной `analyze` и совместимые локальные инструменты | TradingAgents Python v0.7.1 | Группа `legacy-analysis` локального окружения uv |
 | Отдельные исследовательские отчёты | TradingAgents CLI v1.0.1 | Опциональный `upstream-report`. [Запуск](docs/upstream-updates.md#tradingagents-cli-101) |
 | Evaluation engine | NautilusTrader v1.231.0 | `vendor/nautilus-trader` reference; pinned binary wheel runtime |
-| Источник стакана | Dzengi, режим «Торги» | Публичный стакан токенизированных акций. [Сравнение площадок](docs/planning/plan.md#16-xstocks-vs-ondo-vs-broker) |
-| Future swap routing | Official Jupiter Swap v2 | API adapter; без собственного DEX router |
+| Торговый маршрут | Jupiter Swap v2 | Котировки и маршрутизация свопов в Solana через Jupiter |
 | Future Solana primitives | Solana Foundation solana-go v2 | SDK, не собственная криптография |
 | Memory | Native TradingAgents baseline | FinMem concepts только после ablation; не второй runtime |
 
-Пины основного движка находятся в [lock-файле worker](services/research/tradingbot/tradingagents_worker_lock.json). Пины Python reference и CLI хранятся в [upstream.lock.json](services/research/upstream.lock.json) и [lock-файле CLI](services/research/tradingbot/adapters/tradingagents_cli_lock.json). [Процедура обновления](docs/upstream-updates.md).
+Пины TradingAgents находятся в [lock-файле движка](services/research/tradingbot/tradingagents_worker_lock.json) и [lock-файле CLI](services/research/tradingbot/adapters/tradingagents_cli_lock.json). [Процедура обновления](docs/upstream-updates.md).
 
 ## Установка и запуск
 
-Для повседневной работы начните с [локального запуска в Docker Compose](#локальный-офлайн-контур-в-docker-compose).
+Для повседневной работы начните с [локального запуска в Docker Compose](#локальный-контур-в-docker-compose).
 
 Для локального bootstrap нужны Git, uv, Node.js 22 или новее и npm. Python 3.12 выбран в `.python-version`. Bootstrap сверяет checkout по SHA, собирает движок worker из `package-lock.json` и ставит закреплённые Python-зависимости. Docker содержит собственный Node.js.
 
 ```powershell
 .\services\research\scripts\bootstrap.ps1
 uv --directory services/research run --frozen --extra evaluation tradingbot doctor
-uv --directory services/research run --frozen --extra evaluation tradingbot demo
-uv --directory services/research run --frozen --extra evaluation tradingbot probe-engine
 ```
 
-Для перехода worker на следующий релиз обновите его pin и проверьте сборку и архивный контур. Команды `update-upstream.ps1` ниже относятся к локальной Python-линейке, используемой ручным анализом.
+`update-upstream.ps1` проверяет релиз движка и запускает проверку совместимости перед обновлением пина.
 
 ```powershell
 .\services\research\scripts\update-upstream.ps1 -CheckOnly
 .\services\research\scripts\update-upstream.ps1
 ```
 
-`Quality` собирает движок и проверяет worker на Linux и Windows. В Linux дополнительно проверяются Go-модули и Compose. Ежедневный workflow отслеживает Python-линейку локального анализа. [Описание CI](docs/upstream-updates.md#автоматическая-проверка-свежести).
+`Quality` собирает движок и проверяет worker на Linux и Windows. В Linux дополнительно проверяются Go-модули и Compose. [Описание CI](docs/upstream-updates.md#автоматическая-проверка-свежести).
 
-`demo`: TSLA/NVDA, $1 000 USDC, синтетический HOLD с unknown forecast/confidence, 0 API calls. Artifacts в уникальном `runtime/demo-*`. `probe-engine`: реальные Nautilus cash/position/fill operations на искусственных quotes и заранее заданных orders; не подсоединён к AI intents и не backtest доходности.
 
-## Котировки площадки
+## Котировки Jupiter
 
-`venue-quotes` слушает `127.0.0.1:18083`. `GET /v1/order-book/binance`
-читает публичный стакан Binance Spot, включая пары bStocks, например
-`NVDABUSDT`. `GET /v1/order-book` читает стакан Dzengi, например `NVDA`.
-Оба маршрута работают без аккаунта и API-ключа. Запрос принимает биржевой
-`symbol` и `depth` из `5`, `10`, `20`, `50`, `100`, `500`. Глубина по умолчанию
-составляет пять уровней с каждой стороны. Адрес задаётся в `TRADINGBOT_QUOTE_LISTEN`.
-При пустом `TRADINGBOT_QUOTE_PROVIDER` доступны все маршруты. Значения
-`binance`, `dzengi` и `jupiter` включают только соответствующего провайдера.
+`venue-quotes` слушает `127.0.0.1:18083`. Для смены адреса задайте
+`TRADINGBOT_QUOTE_LISTEN`. Единственный источник торговых котировок —
+[Jupiter Swap v2](https://developers.jup.ag/docs/swap).
 
 ```powershell
 go -C services/venue-quotes run ./cmd/venue-quotes
 ```
 
-Из другого терминала можно запросить стаканы NVDA на обеих площадках.
+`POST /v1/quotes` принимает входной и выходной mint и сумму в минимальных
+единицах входного токена. `POST /v1/quotes/round-trip` дополнительно запрашивает
+обратную котировку на ожидаемый выход первого свопа.
+Локальный ключ можно хранить в `services/venue-quotes/.env` строкой
+`TRADINGBOT_JUPITER_API_KEY=...`. Команды Go с `-C services/venue-quotes`
+читают его при запуске. Явная переменная процесса имеет приоритет.
+
+Пример котировки обмена 100 USDC на NVDAx для второго терминала.
 
 ```powershell
-Invoke-RestMethod -Uri 'http://127.0.0.1:18083/v1/order-book/binance?symbol=NVDABUSDT&depth=50' | ConvertTo-Json -Depth 5
-Invoke-RestMethod -Uri 'http://127.0.0.1:18083/v1/order-book?symbol=NVDA&depth=5' | ConvertTo-Json -Depth 5
-```
-
-Ответ содержит `bids`, `asks`, цены и объёмы в decimal strings и локальное
-время получения. Dzengi отдаёт `provider_timestamp` в миллисекундах, Binance
-отдаёт `provider_sequence` из `lastUpdateId`. Стаканы имеют тип `indicative`.
-Пустой стакан или неизвестная пара Binance возвращают
-`404 order_book_unavailable`, ограничение запросов — `429`,
-сбой провайдера — `502`, тайм-аут — `504`. Разрешения на торговлю, комиссии
-конкретного аккаунта и исполнение проверяются отдельно.
-[Контракт](contracts/venue-order-book.schema.json),
-[пример Binance](contracts/valid-venue-order-book-binance.json),
-[пример Dzengi](contracts/valid-venue-order-book.json),
-[публичный API Binance](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/market-data-endpoints),
-[спецификация Dzengi](https://apimarketdoc.dzengi.com/v3/api-docs/default).
-
-Для проверки заявок в режиме «Торги» нужен верифицированный аккаунт с торговым
-API-доступом. Демо-аккаунт Dzengi поддерживает только режим с левереджем.
-[Условия демо](https://help.dzengi.com/hc/ru/articles/7631879009169),
-[подключение торгового API](https://dzengi.com/ru/api-get-started).
-
-`POST /v1/quotes` остаётся доступен для исследования Solana через
-[Jupiter Swap v2](https://developers.jup.ag/docs/swap). Запрос задаёт пару mint
-и входную сумму в минимальных единицах токена.
-
-В другом терминале из корня репозитория отправьте пример для входа в NVDAx на
-100 USDC. Для обратной стороны поменяйте mint местами и задайте raw-сумму NVDAx.
-При запросах без ключа соблюдайте паузу не менее двух секунд. Для API-ключа
-провайдера используется переменная процесса `TRADINGBOT_JUPITER_API_KEY`.
-
-```powershell
-$request = Get-Content -Raw -LiteralPath contracts/valid-venue-quote-request.json
+$request = @{
+    network = 'solana-mainnet'
+    input_mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+    output_mint = 'Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh'
+    in_amount = '100000000'
+} | ConvertTo-Json -Compress
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18083/v1/quotes -ContentType 'application/json' -Body $request
 ```
 
@@ -116,8 +86,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18083/v1/quotes -ContentTyp
 равен `null`.
 Тип котировки — `indicative`. Сетевые затраты и стоимость исполнения
 измеряются отдельно. Для paper fills требуется источник с подтверждённой
-исполнимостью. [Контракт HTTP v1](contracts/venue-quote.schema.json) и
-[синтетический пример нормализованного ответа](contracts/valid-venue-quote-observation.json).
+исполнимостью.
 
 ## Локальный Trading API
 
@@ -169,10 +138,10 @@ lease задание может получить новую попытку с н
 [JSON Schema](contracts/research-job.schema.json) и
 [примеры запросов](contracts/valid-lease-requests.json).
 
-`POST /v1/research/jobs/{id}/complete` принимает `result_schema_version: "0.1"`,
-`worker_id`, `lease_token`, `batch`, `reports` и `metadata`. Версия `0.1`
-принимает `synthetic_fixture`. Версия `0.2` принимает результат графа TradingAgents
-с тестовыми моделями, наблюдаемыми вызовами и происхождением результата.
+Рабочий research worker берёт задания `0.3` с режимом `prepared_provider`.
+`POST /v1/research/jobs/{id}/complete` принимает для них результат `0.4`
+с полями `worker_id`, `lease_token`, `batch`, `reports` и `metadata`.
+Trading API сохраняет поддержку форматов ранее записанных результатов.
 Trading API проверяет batch по сохранённым portfolio и universe, а хеши evidence
 по тексту отчётов. Запись результата, статус `completed` и событие outbox
 фиксируются одной транзакцией. Первый запрос возвращает `201`. Повтор той же
@@ -196,40 +165,11 @@ go -C services/trading-api run ./cmd/research-budget set --day $budgetUtcDay --m
 Показатели относятся к количеству выданных разрешений. Выставленные
 провайдером расходы учитываются отдельно.
 
-### Офлайн worker для research jobs
+### Research worker
 
-Для отдельного локального Trading API с тестовыми заданиями и настроенной
-PostgreSQL запустите в другом терминале:
-
-```powershell
-go -C services/trading-api run ./cmd/research-fixture-worker --control-url http://127.0.0.1:8080
-```
-
-Worker опрашивает тестовую очередь, продлевает lease, строит синтетический
-`HOLD` для каждого символа из сохранённого снимка и возвращает `synthetic_fixture`
-с нулём LLM-вызовов. Он обращается к Trading API по HTTP. Настройки PostgreSQL
-задаются для API. Сохранённый результат доступен через `GET /v1/research/jobs/{id}/result`.
-При потере ответа worker повторяет claim с тем же ID и отправляет прежний payload
-completion. Если lease утрачен, новая публикация отменяется. `Ctrl+C`
-останавливает worker.
-
-Для проверки ошибок транспорта и идемпотентности используйте отдельную тестовую
-PostgreSQL и `TRADINGBOT_TEST_DATABASE_URL`, затем выполните Go-тесты `services/trading-api`.
-
-### Офлайн worker с графом TradingAgents
-
-Для локальной тестовой очереди запустите worker из окружения с чистым pinned
-checkout TradingAgents и установленными зависимостями research:
-
-```powershell
-uv --directory services/research run --frozen tradingbot worker --control-url http://127.0.0.1:8080
-```
-
-Worker использует модель `scripted-offline-v1`. В результате видны число
-вызовов внутри графа, наблюдаемые токены, число вызовов без usage, версия и SHA
-upstream, хеш конфигурации, манифест и номер попытки. Внешние модели и источники
-данных не вызываются. На тестовой очереди запускайте один из двух воркеров
-в зависимости от требуемого вида результата.
+Для штатного воркера укажите конфигурацию провайдера, архив данных и пин
+реестра инструментов. Параметры запуска описаны в разделе
+[AI по расписанию с виртуальным исполнением](#ai-по-расписанию-с-виртуальным-исполнением).
 
 До каждого вызова Python отправляет `POST /v1/research/jobs/{id}/authorize-call`
 с `worker_id`, `lease_token` и UUID `call_id`. Trading API проверяет действующую
@@ -238,88 +178,14 @@ upstream, хеш конфигурации, манифест и номер поп
 квитанцию. В ней есть `remaining_llm_calls` на момент выдачи разрешения.
 `422 budget_exhausted` останавливает модель до вызова. Израсходованный слот
 остаётся списанным даже при сбое между записью разрешения и вызовом модели.
-Успешный результат `0.2` должен содержать число вызовов, равное числу
+Успешный результат `0.4` должен содержать число вызовов, равное числу
 разрешений текущей попытки. Общий лимит действует на все попытки задания.
 USD billing и подтверждение полноты и прав на рыночные данные входят в следующие срезы.
 
-Для сквозного прогона укажите `TRADINGBOT_E2E_DATABASE_URL` отдельной пустой
-PostgreSQL и запустите `pytest tests/test_worker_postgres.py` из окружения
-research. Тест собирает Trading API и запускает worker отдельным процессом.
+Воркеры сверяют SHA-256 `data_manifest`, отбирают ревизии локального архива,
+доступные к `as_of`, и включают хеш выбранного снимка в результат.
 
-В режиме `tradingbot worker --archive-root <путь>` worker сверяет SHA-256
-`data_manifest` с локальным файлом, выбирает только доступные к `as_of`
-и уже полученные локально ревизии. Он передаёт ограниченный контекст в
-TradingAgents. Хеш выбранного снимка входит в отчёт. Пример формата есть в
-[синтетическом архиве](services/research/examples/pit-archive.json).
-
-Для импорта сохранённых JSON SEC EDGAR и ALFRED передайте манифест с SHA-256
-исходных файлов. Импорт оставляет время приёма SEC и каждый accession,
-включая поправки. Для ALFRED он сохраняет исходное значение и день винтажа.
-Моментом доступности считается зафиксированное время получения ответа.
-Запуск с локальными синтетическими примерами выводит архив в stdout.
-
-```powershell
-uv --directory services/research run --offline --frozen python -m tradingbot.ingest --root examples/pit-import --manifest examples/pit-import/manifest.json
-```
-
-Сохраните stdout в UTF-8 и вычислите SHA-256 итогового файла для
-`data_manifest`. Импорт проверяет байты и переданные времена, а достоверность
-сбора, права использования и покрытие требуют собственных подтверждений.
-[Схема манифеста](contracts/pit-capture-manifest.schema.json) · [SEC EDGAR API](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) · [Документация ALFRED](https://fred.stlouisfed.org/docs/api/fred/realtime_period.html).
-
-Для количественных показателей SEC добавьте захват `sec_company_facts`.
-Селектор задаёт accession, концепт US GAAP, единицу и отчётный период.
-Показатель появляется в архиве после получения обоих исходных ответов.
-Значение сохраняется точно в десятичной строке, без преобразования в float.
-У поправки свой accession и своё время видимости.
-[Синтетический пример манифеста](services/research/examples/pit-import/sec-facts-manifest.json).
-
-Тот же импорт принимает `normalized_market` с исходными OHLCV, новостями
-и их правками, корпоративными действиями и событиями листинга. Для каждого
-файла фиксируются SHA-256 и местное время получения. Команда `snapshots`
-с `--universe-provider` показывает состояние по устойчивому `security_id`.
-Отбор версии 0.2 сверяет тикер со статусом листинга и принадлежностью
-архивных записей выбранной бумаге. Пример использует синтетические данные.
-[Контракт рыночного импорта](contracts/pit-market-capture.schema.json) · [Пример манифеста](services/research/examples/pit-import/market-manifest.json).
-
-Для планового paper используйте `capture-market` с разрешённым HTTPS-источником,
-который отдаёт документы по тому же рыночному контракту. Вызов читает один
-ответ для заданных `security_id`. Источник должен быть разрешён в закреплённом
-реестре. Для каждой бумаги нужны хронологические raw USD бары и свежий последний
-бар с `bid`, `ask` и положительным объёмом.
-
-```powershell
-uv --directory services/research run --offline --frozen tradingbot capture-market --archive-root $archiveRoot --output $captureRef --url $approvedMarketURL --provider $provider --security-id $securityId --identity-registry-ref $registryRef --identity-registry-sha256 $registryHash --max-bar-age-seconds $maxBarAgeSeconds
-```
-
-`$captureRef` — путь к новому каталогу внутри существующей папки архива. В нём сохраняются
-точный ответ, манифест импорта, PIT-архив и квитанция с временем получения.
-Ссылка `data_manifest` из квитанции подходит для скрининга плана. При необходимости
-добавьте закреплённый манифест с раскрытиями, новостями или листингами через
-`--manifest-ref` и `--manifest-sha256`. Захват рыночных данных и ленту котировок
-виртуального исполнения готовят отдельно.
-
-Для BLS добавлен импорт нормализованных наблюдений из двух публичных
-выпусков. Он хранит дату официального релиза и время фактической сверки.
-Архив относит запись к историческому срезу только после её сверки.
-[Пример манифеста](services/research/examples/pit-import/bls-manifest.json) · [Правила и источники](docs/research/SOURCES.md).
-
-Для предварительного отбора используйте SHA-256 архива и снимок счёта.
-Команда фильтрует кандидатов по допуску, свежести, обороту и спреду. Она
-отдаёт приоритет открытой позиции со свежим событием и ранжирует остальные
-по ROC из stockstats. Вывод содержит `job` для Go Trading API либо `null`,
-если подходящий набор не укладывается в лимит. Владелец указывает остаток
-дневных слотов. Сформированное задание несёт собственный durable лимит
-вызовов, включая один вызов на распределение портфеля.
-
-```powershell
-uv --directory services/research run --offline --frozen python -m tradingbot.selection --root examples/selection --request examples/selection/request.json
-```
-
-Пример использует синтетические raw bars в USD. Оборот, bid и ask
-должны относиться к заявленной записи. [Схема отбора](contracts/research-selection.schema.json).
-
-### Исследование по устойчивому ID бумаги
+## Исследование по устойчивому ID бумаги
 
 Отбор `0.3` связывает тикер с `security_id`, действующим листингом
 и источниками данных на момент среза. Отдельный пин владельца задаётся
@@ -331,19 +197,20 @@ uv --directory services/research run --offline --frozen python -m tradingbot.sel
 
 ```powershell
 $env:TRADINGBOT_PAPER_ARCHIVE_DIR = (Resolve-Path services/research/examples/selection).Path
+$env:TRADINGBOT_RESEARCH_ARCHIVE_ROOT = '/archive'
 $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF = 'identity-registry.json'
 $registryPath = Join-Path $env:TRADINGBOT_PAPER_ARCHIVE_DIR $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF
 $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256 = (Get-FileHash $registryPath -Algorithm SHA256).Hash.ToLowerInvariant()
-docker compose -f deploy/research/compose.yaml up -d --build --wait research-worker-identity
+docker compose -f deploy/research/compose.yaml up -d --build --wait research-worker
 ```
 
 Передайте те же `--identity-registry-ref` и `--identity-registry-sha256`
 при запуске отбора. Для постановки задания используйте свежий снимок
 и доступный к нему архив. Исторические даты примера пригодны для локальной
-проверки отбора. Воркеры берут задания своей версии и реестра из одной
-PostgreSQL. Перед сменой пина завершите уже поставленные задания этого
-реестра. Допуск задания `0.2` к виртуальной заявке даёт локальный
-планировщик входов владельца.
+проверки отбора. Для штатного воркера укажите `prepared_provider` и лимит
+в один вызов, чтобы отбор сформировал задание `0.3`. Перед сменой пина
+завершите уже поставленные задания этого реестра. Допуск к виртуальной
+заявке даёт планировщик входов владельца.
 
 Для проверки сохранённого среза выгрузите завершённое задание через
 `research-replay-export --job`. Передайте SHA-256 выгрузки, корень исходного
@@ -356,24 +223,101 @@ $identityExportHash = (Get-FileHash $identityExportPath -Algorithm SHA256).Hash.
 uv --directory services/research run --offline --frozen tradingbot verify-identity-export --input $identityExportPath --input-sha256 $identityExportHash --archive-root $env:TRADINGBOT_PAPER_ARCHIVE_DIR --identity-registry-ref $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF --identity-registry-sha256 $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256
 ```
 
-## Локальный офлайн-контур в Docker Compose
+## Локальный контур в Docker Compose
 
-Имена процессов в Compose указывают модуль и роль, например
-`research-worker-offline` и `trading-api-paper-orders-identity`.
-Перед переходом на новые имена остановите старые контейнеры проекта.
-Команда сохраняет тома с заданиями, счетами и журналами.
+### Разработка
 
 ```powershell
-docker compose -f deploy/research/compose.yaml --profile '*' down --remove-orphans
+docker compose --project-name tradingbot-dev -f deploy/compose.yaml up -d --build --wait
 ```
 
-Из корня репозитория запустите воркер для синтетических research jobs.
-Compose поднимет Trading API и PostgreSQL заданий. API доступен на
-`127.0.0.1:18080`.
+Проект `tradingbot-dev` использует собственные образы, сеть и тома. Trading API
+доступен на `127.0.0.1:18080`, заглушка Jupiter на `127.0.0.1:18084`.
+В dev обращения к Jupiter отключены на уровне Go runtime. Запрос котировки
+возвращает HTTP 503. Виртуальные операции идут через paper и собственный
+Accounts.
 
-```powershell
-docker compose -f deploy/research/compose.yaml up -d --build --wait research-worker-offline
+Для разработки worker включите профиль `research`. Укажите локальный архив
+в `TRADINGBOT_DEV_ARCHIVE_DIR`, ссылку и SHA-256 реестра в
+`TRADINGBOT_DEV_IDENTITY_REGISTRY_REF` и `TRADINGBOT_DEV_IDENTITY_REGISTRY_SHA256`,
+а конфигурацию модели в `TRADINGBOT_DEV_PROVIDER_CONFIG_FILE`. Сеть dev worker
+ограничена внутренними сервисами.
+
+### Production
+
+Проект `tradingbot-prod` использует отдельные образы и базы. Автоторговля
+Jupiter включена в Compose и использует действующую подписанную политику
+владельца. Разрешённый в текущем коде маршрут обменивает USDC и NVDAx
+в Solana. Подписант работает под отдельной учётной записью со своим ключом.
+
+Заполните [пример окружения prod](deploy/.env.prod.example) и сохраните
+файл вне репозитория. Укажите абсолютные пути на хосте. Подготовьте
+конфигурацию executor, подписанную политику и доступ к независимому
+SSH-подписанту. Отдельный процесс публикует свежие данные в подключённый
+архив. Используйте утверждённые профили маршрутов BUY и SELL в
+[настройках executor](services/venue-quotes/cmd/jupiter-autotrade/config.go).
+В этих настройках укажите
+`research_url` равным `http://127.0.0.1:8080`, `archive_root` равным
+`/archive` и `signer.identity_file` равным `/run/tradingbot/signer-key`.
+Ключи кошелька и одобрения находятся только у подписанта.
+
+Для [локального подписанта Windows](#локальный-подписант-windows-для-автоторговли)
+задайте `signer.backend: windows_dpapi` и
+`signer.address: host.docker.internal:18673` в настройках executor.
+Подписант слушает на `127.0.0.1:18673`. Его
+`TRADINGBOT_JUPITER_RESERVATION_URL` указывает на
+`http://127.0.0.1:18674` с токеном reservation bridge из prod. Для внешнего
+подписанта используется `aws_kms`, отдельный SSH-адрес и защищённый доступ
+к тому же reservation bridge.
+
+Для первого перехода с прежнего live-запуска остановите его планировщик.
+Если кошелёк уже использовался, сначала инициализируйте обе prod-базы
+через `jupiter-db-migrate` и `jupiter-journal-migrate`. До запуска
+планировщика восстановите данные резервов, отправок и всех
+попыток автоторговли, включая незавершённые. Для одного live-кошелька
+используйте единственный набор журналов.
+
+`sh` входит в macOS, Linux и Git Bash на Windows. Для сборки prod-образов
+без запуска сервисов используйте одну команду на любой из этих систем.
+
+```sh
+sh deploy/deploy_prod.sh --build-only
 ```
+
+Если реестр Go-образа недоступен, задайте `TRADINGBOT_PROD_GO_BUILD_IMAGE`
+перед этой командой. Значением может быть доступное зеркало с тем же digest
+или уже подготовленный локальный образ Go с кэшем модулей из `go.sum`.
+Этот override используется в режиме `--build-only` с автоматически созданным
+тестовым окружением.
+
+Для live-деплоя передайте путь к prod-файлу. На Windows Git Bash принимает
+пути вида `C:/TradingBot/prod.env`.
+
+```sh
+sh deploy/deploy_prod.sh --env-file /path/to/prod.env
+```
+
+Пайплайн проверяет Compose, загружает отсутствующие базовые образы, собирает все образы
+приложения и поднимает prod с миграциями и проверкой готовности. При каждом
+деплое заново загружаются настройки worker и исполнителя. Данные хранятся
+в именованных томах. `--validate-only` проверяет Compose без сборки и запуска.
+После успешной проверки исполнитель оценивает решение каждый час на
+седьмой минуте UTC и сверяет незавершённое исполнение каждые пять минут,
+начиная со второй минуты часа.
+
+Тот же пайплайн запускается вручную с основной ветки. По умолчанию выбран
+`build_only`. Для live-деплоя снимите этот флажок и задайте
+`TRADINGBOT_PROD_ENV_FILE` в окружении службы self-hosted runner.
+Runner с меткой `tradingbot-prod` должен иметь Docker Compose и Bash.
+[Deploy production](.github/workflows/deploy-production.yml)
+При переносе на отдельную машину перенесите prod-тома и конфигурацию
+вместе с ней. Для нового хоста используется тот же workflow.
+
+### Дополнительные сценарии research и paper
+
+Для запуска `research-worker` подключите
+[конфигурацию провайдера](deploy/research/provider.compose.yaml) и задайте
+архив и пин реестра. Trading API доступен на `127.0.0.1:18080`.
 
 Для paper запустите Accounts. Compose сохраняет задания и счёт в отдельных
 томах `jobs-data` и `accounts-data`. [Границы данных](docs/decisions/005-service-databases.md)
@@ -393,14 +337,16 @@ docker compose -f deploy/research/compose.yaml up -d --build --wait trading-api 
 `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF` и
 `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256`, пин ленты — через
 `TRADINGBOT_PAPER_QUOTE_TAPE_SHA256`. Для paper используйте один архив во всех
-трёх процессах. Если задана `TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR`, укажите
-в ней тот же каталог, что и в `TRADINGBOT_PAPER_ARCHIVE_DIR`.
+трёх процессах. Если задана `TRADINGBOT_RESEARCH_ARCHIVE_DIR` или
+`TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR`, укажите тот же каталог, что и в
+`TRADINGBOT_PAPER_ARCHIVE_DIR`. Укажите `prepared_provider` и один вызов
+модели в закреплённом скрининге.
 
 ```powershell
-docker compose -f deploy/research/compose.yaml --profile paper up -d --build
+docker compose -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml --profile paper up -d --build
 ```
 
-Профиль поднимает архивный identity-воркер, планировщик входов и диспетчер.
+Профиль поднимает общий `research-worker`, планировщик входов и диспетчер.
 Диспетчер читает закреплённую ленту напрямую, сверяет пины и выбирает котировку,
 доступную после завершения исследования. Байты котировки сохраняются вместе
 с резервом в Accounts. Для плановых пересмотров запустите
@@ -409,77 +355,27 @@ docker compose -f deploy/research/compose.yaml --profile paper up -d --build
 [Пример ленты](contracts/valid-paper-identity-quote-tape.json).
 
 Для отдельного анализа в Nautilus используйте `docker compose -f
-deploy/research/compose.yaml run --rm --build evaluation`.
-
-<details>
-<summary>Совместимость со старыми paper-планами по тикерам</summary>
-
-Для плана `0.1` положите `quote-tape.json` с лентой счёта рядом с
-`policy.json`. В `TRADINGBOT_PAPER_QUOTES_DIR` укажите каталог, куда
-`trading-api-paper-quote-pin` может записывать котировки под UID 65532.
-
-```powershell
-docker compose -f deploy/research/compose.yaml --profile paper-legacy up -d --build research-worker-archive research-paper-entry trading-api-paper-quote-pin trading-api-paper-orders
-```
-
-Перед запуском `research-worker-archive` остановите `research-worker-offline`,
-если он уже работает. Оба читают очередь заданий `0.1`, а архив доступен
-`research-worker-archive`. Для пересмотра открытых позиций добавьте `review.json`
-и запустите `trading-api-paper-review`.
-[Переход с прежнего профиля](docs/runbooks/paper.md#переход-на-штатный-paper-профиль).
-
-</details>
+deploy/research/compose.yaml run --rm --build evaluation doctor`.
 
 Журнал входов хранится в `paper-entry-journal`. После последнего окна
 планировщик завершается. Для следующего плана обновите ссылку и хеш и
 запустите `research-paper-entry`.
 
-Ленту `0.3` можно собрать командой `paper-quote-collect`. Она запрашивает
-котировки с фиксированной входной суммой у локального тестового HTTP-сервера.
-Команда сверяет направление, mint, входную сумму и срок,
-пишет новую ленту для указанного счёта и возвращает её `tape_sha256`.
-Для своего счёта укажите его ID и SHA-256 точных байтов реестра в архиве.
-Закрепите `tape_sha256` в плане входов и `TRADINGBOT_PAPER_QUOTE_TAPE_SHA256`.
-[Схема обмена](contracts/paper-quote-collection.schema.json) ·
-[Пример запроса](contracts/valid-paper-quote-collection.json) ·
-[Пример ответа сервера](contracts/valid-paper-quote-fixture-response.json).
+Закрепите SHA-256 ленты `0.3` в плане входов и
+`TRADINGBOT_PAPER_QUOTE_TAPE_SHA256`. Лента привязана к счёту и реестру
+инструментов. Сквозной тест paper BUY → SELL использует закреплённую ленту из
+тестовых данных и проверяет исполнение, комиссии и итоговый баланс через Accounts.
 
-В примере локальный сервер возвращает приведённый тестовый ответ на
-`POST /quote`. Для воспроизведения `--as-of` задаёт момент между доступностью
-и истечением тестовой котировки. Без этого флага сборщик проверяет её по
-текущему времени. `paper-quote-pin` сверяет доступность котировки после
-завершения исследования по времени PostgreSQL. Суммы и комиссии примера
-заданы для симуляции.
+Для проверки образов, изоляции PostgreSQL и доставки исполнения через Kafka
+запустите `python tests/integration/smoke.py`. Тест использует временный
+Compose-проект и удаляет его контейнеры и тома. Запуск paper с исследованием
+и тестовой заменой внешнего провайдера описан в разделе
+[AI по расписанию](#ai-по-расписанию-с-виртуальным-исполнением).
 
-```powershell
-$requestPath = (Resolve-Path contracts/valid-paper-quote-collection.json).Path
-$tapePath = Join-Path $PWD 'quote-tape.fixture.json'
-go -C services/trading-api run ./cmd/paper-quote-collect --request $requestPath --source http://127.0.0.1:8765/quote --out $tapePath --as-of 2026-11-18T14:31:03Z
-```
-
-Для сквозной проверки BUY → SELL задайте `TRADINGBOT_TEST_DATABASE_URL`.
-Тест поднимает локальный HTTP-сервер, покупает и затем продаёт всю
-виртуальную позицию через `paper`. Он сверяет обе комиссии, закрытие
-исходного лота, итоговый баланс и повтор команд без дублей.
-
-```powershell
-go -C services/trading-api test -mod=readonly -count=1 -v -run '^TestCollectedFixtureQuoteFlowsThroughStablePaperDispatch$' ./cmd/paper
-```
-
-Для отдельной проверки сборки, совместимости, замены и отката worker запустите
-`python deploy/research/smoke.py` с Python 3.12 и Docker. Скрипт создаёт временный
-Compose-проект, отправляет тестовые задания, проверяет отклонение неподдерживаемой
-версии результата, пересоздаёт планировщик между двумя окнами и проверяет
-подтверждение HOLD диспетчером. Затем он удаляет свои временные контейнеры
-и тома. Скрипт выводит ID образов,
-версии протоколов, SHA TradingAgents и хеши lock-файлов. Для постоянного локального
-проекта используйте `docker compose -f deploy/research/compose.yaml --profile '*' down`,
-чтобы сохранить данные PostgreSQL.
-
-При обновлении сначала остановите `research-worker-offline`. Активная попытка с
+При обновлении сначала остановите `research-worker`. Активная попытка с
 неподтверждённым результатом восстанавливается через истечение lease, а ранее
 выданные разрешения на вызовы учитываются. Установите `TRADINGBOT_RESEARCH_IMAGE`
-на проверенный тег или digest и выполните `up -d --no-deps --no-build --force-recreate research-worker-offline`
+на проверенный тег или digest и выполните `up -d --no-deps --no-build --force-recreate research-worker`
 для того же Compose-файла. Для отката используйте идентификатор прежнего образа.
 Trading API, оценка и том БД при этом остаются на месте.
 
@@ -501,12 +397,9 @@ ID решения и котировки, предельной комиссией
 версии журнала. Для `as_of` передавайте RFC3339, например `2026-11-16T17:00:00Z`.
 [JSON Schema](contracts/paper-account.schema.json).
 
-Этот API принимает тестовые данные для локального исполнения. Проверки денег и
-количеств выполняет PostgreSQL. Команда `go -C services/trading-api run ./cmd/paper-replay
---intent <intent.json> --quote <quote.json>` применяет к ledger локальную тестовую
-котировку, которую intent привязывает по SHA-256. Запускайте эту команду
-с `TRADINGBOT_ACCOUNTS_DATABASE_URL` и созданным paper account. Повторы используют устойчивые ID.
-[Формат входа и результата](contracts/paper-replay.schema.json).
+Accounts применяет исполнения виртуального счёта и фиксирует точные суммы
+и количества в PostgreSQL. `paper` передаёт исполнение, привязанное к
+сохранённому решению и закреплённой котировке.
 Котировка 0.2 с `execution: "partial"` указывает `executed_quantity_raw` и
 цену всей заявки. Симулятор рассчитывает пропорциональную сумму и комиссию
 исполненной части. Неисполненное количество остаётся в резерве до сверки.
@@ -526,8 +419,8 @@ go -C services/trading-api run ./cmd/paper apply --policy $policyPath --request 
 Первая команда выдаёт `portfolio` для research job и `snapshot_context` для
 последующего применения. Во второй команде передайте в запросе `job_id`,
 `snapshot_context` и `paper_apply_schema_version: "0.1"`. Go выбирает решение
-для точного инструмента из сохранённого результата и использует тестовую
-котировку, наблюдавшуюся после его записи. При HOLD по всему портфелю
+для точного инструмента из сохранённого результата и использует
+paper-котировку, наблюдавшуюся после его записи. При HOLD по всему портфелю
 `--quote` можно опустить. Если версия счёта изменилась, следующее новое
 исполнение требует свежего снимка и решения. Повтор исходных файлов
 возвращает прежний результат по ордеру.
@@ -631,17 +524,17 @@ go -C services/trading-api run ./cmd/paper schedule-review --config $reviewConfi
 ```powershell
 $paperCLI = Join-Path ([System.IO.Path]::GetTempPath()) ('tradingbot-paper-' + [Guid]::NewGuid() + '.exe')
 go -C services/trading-api build -mod=readonly -o $paperCLI ./cmd/paper
-uv --directory services/research run --offline --frozen tradingbot prepare-identity-review --paper-cli $paperCLI --archive-root $archiveRoot --account $accountId --order $openingOrderId --as-of $cutoff --policy $policyPath --marks $marksPath --data-manifest-ref $manifestRef --data-manifest-sha256 $manifestHash --identity-registry-ref $registryRef --identity-registry-sha256 $registryHash --quote-tape-ref $quoteTapeRef --quote-tape-sha256 $quoteTapeHash --max-llm-calls 32 > $reviewConfig
+uv --directory services/research run --offline --frozen tradingbot prepare-identity-review --paper-cli $paperCLI --archive-root $archiveRoot --account $accountId --order $openingOrderId --as-of $cutoff --policy $policyPath --marks $marksPath --data-manifest-ref $manifestRef --data-manifest-sha256 $manifestHash --identity-registry-ref $registryRef --identity-registry-sha256 $registryHash --quote-tape-ref $quoteTapeRef --quote-tape-sha256 $quoteTapeHash --max-llm-calls 1 > $reviewConfig
 & $paperCLI schedule-review --config $reviewConfig --archive-root $archiveRoot --identity-registry-sha256 $registryHash
 ```
 
 Передавайте время `$cutoff`, для которого цены и состояние счёта были доступны.
 Go возвращает `not_due` до положенного пересмотра. Для подтверждённого
 архивного катализатора передайте `event` в конфиге `0.2` по схеме команды.
-В профиле совместимости `paper-legacy` сервис `trading-api-paper-review` читает тот же конфиг из `review.json` и использует
-`TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256`. Задание `0.2` получает воркер
-`research-worker-identity` с тем же пином. Для виртуального применения с котировкой
-из архива запустите `trading-api-paper-orders-identity`.
+Закрепите реестр через `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256`.
+Для позиции, открытой в режиме `prepared_provider`, пересмотр создаёт
+задание `0.3`. Его получает `research-worker` с тем же пином. Для виртуального
+применения с котировкой из архива запустите `trading-api-paper-orders-identity`.
 
 Для автоматического пересмотра подготовьте [план окон](contracts/paper-review-cycle-plan.schema.json).
 [Синтетический пример](contracts/valid-paper-identity-review-cycle-plan.json) показывает привязку к открытию и архивному событию.
@@ -652,7 +545,7 @@ Go возвращает `not_due` до положенного пересмотр
 ```powershell
 $env:TRADINGBOT_PAPER_REVIEW_PLAN_REF = 'review-plan.json'
 $env:TRADINGBOT_PAPER_REVIEW_PLAN_SHA256 = (Get-FileHash (Join-Path $env:TRADINGBOT_PAPER_ARCHIVE_DIR $env:TRADINGBOT_PAPER_REVIEW_PLAN_REF)).Hash.ToLowerInvariant()
-docker compose -f deploy/research/compose.yaml up -d --build research-worker-identity research-paper-review trading-api-paper-orders-identity
+docker compose -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml up -d --build research-worker research-paper-review trading-api-paper-orders-identity
 ```
 
 Укажите пины реестра `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF` и
@@ -1235,44 +1128,11 @@ uv --directory services/evaluation run --offline --frozen tradingbot-evaluation 
 
 ## Уведомления о сделках
 
-В [отдельном Compose-проекте](deploy/notifications/compose.yaml) сервис
-[`trade-events`](services/trade-events/) принимает тестовый отчёт биржи и
-публикует событие через pgqueue outbox в Kafka. Сервис
-[`notifications`](services/notifications/) отправляет его в личный Telegram-чат.
-У каждого сервиса отдельные Go-модуль, Dockerfile и образ. Формат сообщения
-задаёт [JSON Schema](contracts/trade-event.schema.json).
-Compose запускает собственные PostgreSQL и Kafka. Тестовый профиль открывает
-HTTP-ручку на `127.0.0.1:18082`. Тестовые сообщения идут в отдельный topic
-`tradingbot.trade.filled.fixture.v1` и помечаются в Telegram.
-
-Compose передаёт `TRADINGBOT_TELEGRAM_BOT_TOKEN` и числовой
-`TRADINGBOT_TELEGRAM_CHAT_ID` в контейнер `notifications` через secrets.
-Для первоначальной настройки нажмите **Start** в личном чате с ботом и
-возьмите `message.chat.id` из ответа Telegram
-`getUpdates`. Для уже настроенного Windows-аккаунта загрузите эти значения из DPAPI.
-[Переменные Compose-проекта](deploy/notifications/.env.example).
-
-Запуск и отправка одного тестового исполнения из корня репозитория.
-
-```powershell
-& "$env:LOCALAPPDATA\TradingBot\Load-TelegramEnvironment.ps1"
-docker compose -f deploy/notifications/compose.yaml --profile test up -d --build --wait
-
-$fill = Get-Content contracts/valid-trade-event.json -Raw | ConvertFrom-Json
-$fill.id = "paper:exchange-test:$([guid]::NewGuid().ToString('N'))"
-$fill.filled_at = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:18082/v1/test/exchange/fills `
-    -ContentType application/json -Body ($fill | ConvertTo-Json -Compress)
-docker compose -f deploy/notifications/compose.yaml --profile test logs -f trade-events notifications
-```
-
-Чтобы пересобрать или обновить один сервис, укажите его имя в `build` или
-`up -d --build`. Для `trade-events` нужен профиль `test`.
-
-HTTP `201` подтверждает commit тестового fill и outbox. Повтор того же payload
-даёт `200` с прежней записью, изменение под тем же ID даёт `409`. Подключение
-к подтверждённым сделкам входит в S5 вместе с ledger и reconciliation.
-[Гарантии доставки и восстановление](docs/decisions/002-trade-notifications.md).
+Accounts записывает подтверждённое виртуальное исполнение и событие outbox
+одной транзакцией. Сервис [Trade Events](services/trade-events/) читает события
+через внутренний HTTP API Accounts и публикует их в Kafka. Сервис
+[Notifications](services/notifications/) отправляет сообщение в Telegram.
+[Схема события](services/notifications/internal/fill_event/paper-fill-event.schema.json).
 
 Для подтверждённых **виртуальных** исполнений в новом стеке включите профиль
 `paper-notifications-direct` в [research Compose](deploy/research/compose.yaml).
@@ -1288,8 +1148,16 @@ Relay читает outbox Accounts по HTTP и подтверждает его 
 docker compose -f deploy/research/compose.yaml --profile paper-notifications-direct up -d --build
 ```
 
-Существующий `paper-notifications` с pgqueue можно переключить после
-[доставки накопившихся событий](docs/runbooks/paper.md#переход-на-прямую-доставку-paper-исполнений).
+Профиль `paper-notifications` использует pgqueue в PostgreSQL Trade Events
+для хранения задач публикации. Перед переключением на прямую доставку
+дождитесь публикации накопившихся задач pgqueue.
+
+Для интеграционных тестов задайте URL временной PostgreSQL в
+`TRADINGBOT_TEST_DATABASE_URL` и адрес Kafka в `TRADINGBOT_TEST_KAFKA_BROKERS`.
+
+```powershell
+go -C services/trade-events test -mod=readonly -count=1 -v ./tests
+```
 
 Если Docker Hub недоступен, `TRADINGBOT_GO_BUILD_IMAGE` позволяет задать зеркало
 того же образа Go. Локальная сборка проверена с
@@ -1297,23 +1165,26 @@ docker compose -f deploy/research/compose.yaml --profile paper-notifications-dir
 
 ## Ручной research анализ
 
-Настроить API credential выбранного TradingAgents provider в `services/research/.env` или окружении. [Пример окружения](services/research/.env.example). Обновить `snapshot_id` и `as_of` в копии [portfolio-1000.json](services/research/examples/portfolio-1000.json) на действительный snapshot. Цена USDC в примере условно $1.
+Задайте ключ выбранного провайдера в окружении. Для файла `services/research/.env` передайте `--env-file .env` команде `uv run`. [Пример окружения](services/research/.env.example). Обновите `snapshot_id` и `as_of` в копии [portfolio-1000.json](services/research/examples/portfolio-1000.json) на действительный snapshot. Цена USDC в примере условно $1.
 
 ```powershell
 uv --directory services/research run --frozen --extra evaluation tradingbot analyze --portfolio examples/portfolio-1000.json --symbols TSLA NVDA --max-calls 64 --output runtime/research-001
 ```
 
-При необходимости `--config my-models.json` задаёт только `llm_provider`, `quick_think_llm`, `deep_think_llm` и optional tier provider/endpoints, поддержанные upstream. Не размещать ключи в этом JSON. Текущие default models берутся из pinned upstream, доступ и EU processing нужно подтвердить отдельно.
+`--config my-models.json` задаёт `llm_provider`, `quick_think_llm`, `deep_think_llm` и optional tier provider/endpoints. Ключи задаются в окружении. Для OpenAI-совместимого endpoint используется `TRADINGAGENTS_MODEL_API_KEY`. Модели проекта по умолчанию — `gpt-6-luna` и `gpt-6.2-sol`.
 
 Для локального анализа с подходящим планом ChatGPT выполните
-`uv --directory services/research run --offline --frozen tradingagents login chatgpt`,
+`uv --directory services/research run --offline --frozen tradingbot provider-login`,
 откройте ссылку из команды и подтвердите доступ TradingAgents в браузере. Для
 `analyze --config` укажите `chatgpt` в `llm_provider`,
 `quick_think_provider` и `deep_think_provider`. Обе модели должны быть
 доступны по плану. В проверенном запуске использовались `gpt-6-luna` и
 `gpt-6-sol`. [Документация OpenAI](https://developers.openai.com/siwc/token-sharing-open-source)
 
-Путь: три upstream analysts → bull/bear → trader/risk/PM для каждой бумаги → **один typed portfolio arbitration** → проверенный research batch. Outputs: `intents.json`, `portfolio.json`, `reports.json`, `metadata.json`. Output directories не перезаписываются. Decimal amounts сериализуются строками для точной передачи в Go.
+Движок TradingAgents собирает один обзор с источниками на бумагу, затем один
+типизированный портфельный вызов формирует проверенный research batch.
+Команда сохраняет `intents.json`, `portfolio.json`, `reports.json` и
+`metadata.json` в новом каталоге. Суммы передаются в Go десятичными строками.
 
 Для анализа на подготовленных входах передайте локальный архив с записями
 `bar`, `filing` и `news` по каждой бумаге. Сборщик
@@ -1348,6 +1219,9 @@ uv --directory services/research run --offline --frozen tradingbot analyze --por
 
 ### AI по расписанию с виртуальным исполнением
 
+Для периодических отчётов о рекомендациях включите
+[почасовое исследование портфеля](docs/runbooks/paper.md#почасовой-анализ-tradingagents).
+
 В identity-профиле входа задайте `"analysis_mode": "prepared_provider"` и
 `"max_llm_calls": 1` в закреплённом скрининге `0.3`. Скринер применяет
 `top_k` и `remaining_analysis_slots`, затем один портфельный вызов оценивает
@@ -1358,62 +1232,91 @@ uv --directory services/research run --offline --frozen tradingbot analyze --por
 Окна дальнейшего пересмотра открытой позиции наследуют режим её открытия.
 В плане пересмотра для этого режима также задаётся один вызов на задание.
 
-Для профиля `research-provider` задайте
-`TRADINGBOT_RESEARCH_PROVIDER_CONFIG_PATH` с настройкой
-`{"llm_provider":"chatgpt","deep_think_llm":"gpt-6-sol"}` или используйте
-`"llm_provider":"openai"` с выбранной моделью и `OPENAI_API_KEY` в окружении.
-Конфиг модели остаётся без ключей. Для ChatGPT подтвердите OAuth в отдельном
+Для вызова модели добавьте [конфигурацию провайдера](deploy/research/provider.compose.yaml)
+к тому же Compose-проекту. Штатный [конфиг модели](deploy/research/provider-config.json)
+задаёт `gpt-6.2-astra` через план ChatGPT с глубиной `max` и таймаутом до 600 секунд
+в пределах аренды задания. Для своего конфига без ключей задайте путь в
+`TRADINGBOT_RESEARCH_PROVIDER_CONFIG_PATH`. Для провайдера `openai` укажите
+модель в конфиге и передайте `OPENAI_API_KEY` в окружении.
+Для ChatGPT подтвердите OAuth в отдельном
 томе этого воркера. Если браузер не может открыть локальный обратный адрес
 контейнера, вставьте адрес последней страницы в терминал, где запущен вход.
 
 ```powershell
-docker compose -f deploy/research/compose.yaml run --rm --build --no-deps research-worker-provider provider-login
-docker compose -f deploy/research/compose.yaml up -d --build research-worker-provider research-paper-entry trading-api-paper-orders-identity
+docker compose -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml run --rm --build --no-deps research-worker provider-login
+docker compose -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml up -d --build research-worker research-paper-entry trading-api-paper-orders-identity
 ```
 
 Когда настроен план пересмотра, запустите `research-paper-review`.
 
 Укажите те же пины реестра и данных в настройках Trading API и планов. Планы
 содержат конечный набор окон. Данные и котировки публикует владелец плана.
-Профиль выделяет подготовленные задания `0.3` для отдельного воркера,
-который получает durable permit до запроса модели и сохраняет квитанцию
+`research-worker` обрабатывает подготовленные задания `0.3` с тем же пином реестра.
+Для подготовленного задания он получает durable permit до запроса модели и сохраняет квитанцию
 использования. Go принимает результат `0.4` после сверки с сохранённой
 квитанцией и привязкой к снимку. `trading-api-paper-orders-identity` применяет
 допущенное решение к виртуальному счёту. [Архитектура](docs/architecture.md)
 
 Офлайн-проверка использует временную PostgreSQL и тестовую модель на
 границе провайдера. Для проверки доставки тех же исполнений создайте
-пустую схему PostgreSQL `provider_paper_check`, добавьте
-`search_path=provider_paper_check` к URL тестовой базы и установите
-`TRADINGBOT_TEST_PROVIDER_NOTIFICATIONS=1`. Тест `TestScheduledPaperDispatch`
-проверяет окна планирования, очередь research, виртуальные исполнения и
-перезапуск штатного диспетчера.
+две пустые схемы PostgreSQL для заданий и Accounts. В URL базы Accounts
+укажите `search_path=provider_paper_check` и установите
+`TRADINGBOT_TEST_PROVIDER_NOTIFICATIONS=1`. Сценарий проверяет окна
+планирования, очередь research, виртуальные исполнения и доставку уведомлений.
 
 ```powershell
-$env:TRADINGBOT_PROVIDER_TEST_DATABASE_URL = $testDatabaseUrl
+$env:TRADINGBOT_PROVIDER_TEST_DATABASE_URL = $testJobsDatabaseUrl
+$env:TRADINGBOT_PROVIDER_TEST_ACCOUNTS_DATABASE_URL = $testAccountsDatabaseUrl
+$env:TRADINGBOT_TEST_KAFKA_BROKERS = $testKafkaBrokers
+$env:TRADINGBOT_TEST_PROVIDER_NOTIFICATIONS = '1'
 uv --directory services/research run --offline --frozen pytest -v tests/test_provider_postgres.py
-$env:TRADINGBOT_TEST_DATABASE_URL = $testDatabaseUrl
-$env:TRADINGBOT_TEST_JUPITER_NOTIFICATIONS = '1'
-go -C services/trading-api test -mod=readonly -count=1 -v -run '^TestScheduledPaperDispatch$' ./cmd/paper
 ```
 
-По умолчанию проверка уведомлений поднимает локальную реализацию протокола
-Kafka и заглушку Telegram. Для проверки реального брокера задайте
-`TRADINGBOT_TEST_KAFKA_BROKERS` с временным loopback-адресом брокера, на
-котором ещё нет paper-топика. Для каждого из двух тестов используйте отдельный
-брокер или очистите собственный временный брокер между прогонами.
+Для сценариев уведомлений задайте `TRADINGBOT_TEST_KAFKA_BROKERS` с адресом
+временного Kafka-брокера. Отправку в Telegram принимает локальная HTTP-заглушка.
 
 ## Границы research и paper
 
 - `execution_mode` в research schema принимает только `research`.
-  Для отправки через Jupiter действует отдельный протокол с одобрением.
-  Автономный signer и сверка реальных сделок остаются в live-плане.
+  Продакшен-исполнитель Jupiter использует отдельный протокол с одобрением
+  и сверяет исполнения по финализированным данным Solana.
 - Cash/concentration/holding/action checks не заменяют production Go risk kernel и reservations ledger.
 - Upstream data имеет day-level cutoff, не verified intraday PIT. Исторические LLM результаты могут содержать model knowledge leakage.
-- Forecast/confidence — оценки модели, не calibration или доказанная alpha. Котировок real execution пока нет.
+- Forecast/confidence — оценки модели. Доходность реального исполнения пока неизвестна.
 - Native memory/reflection upstream имеет своё fixed-window settlement; это baseline, не наш фактический net position P&L.
-- Real paid LLM run ещё не проверен. Offline integration и native-engine probe не заменяют его.
+- Real paid LLM run ещё не проверен. Интеграционные прогоны используют локальные данные и подмену внешнего провайдера.
 - Готовность live execution и фактическую доходность отслеживаем отдельно по [плану](docs/planning/plan.md), [backlog](docs/planning/todo.md) и [результатам проверок](docs/verification.md).
+
+## Локальный подписант Windows для автоторговли
+
+Подписант может работать на этой же машине под отдельной стандартной
+учётной записью Windows. Режим `windows_dpapi` хранит ключ торгового
+кошелька, ключ одобрения и ключ сервера SSH в трёх защищённых файлах DPAPI.
+Планировщик работает под другой учётной записью и получает только право
+запросить подпись через SSH на loopback. Публичный ключ сервера закрепляется
+в настройках планировщика.
+
+[Скрипт подготовки](deploy/live/prepare_local_signer.ps1) в режиме `-Check`
+показывает наличие отдельной учётной записи и хранилища. Подготовка требует
+PowerShell от администратора и проверенный `jupiter-signer.exe` с
+утверждённым SHA-256. Она создаёт хранилище под учётной записью подписанта
+и публикует только метаданные открытых ключей. Публичный адрес из
+`signer_public.json` относится к отдельному торговому кошельку.
+
+Под учётной записью подписанта `jupiter-signer --check-local-keys` проверяет
+хранилище и диагностическую подпись без обращения к сети. Команда
+`jupiter-signer --serve-local-auto` открывает локальный SSH-канал только с
+действующей подписанной политикой версии 2. Для запуска используется
+[отдельное окружение подписанта](deploy/live/local_signer.env.example).
+В конфигурации `jupiter-autotrade` укажите `signer.backend` равным
+`windows_dpapi`, `signer.user` равным `tradingbot-signer`, числовой адрес
+loopback, открытый ключ сервера и путь к отдельному SSH-ключу планировщика.
+
+До включения автоторговли подтвердите владельцем лимиты, проверьте
+разделение учётных записей и восстановление доступа к хранилищу. Ключи
+зашифрованы для локальной учётной записи и компьютера. Сохраните доступ к
+этой учётной записи: сброс её пароля администратором может лишить доступа
+к ключам. [Документация DPAPI](https://learn.microsoft.com/en-us/windows/win32/seccrypto/example-c-program-using-cryptprotectdata)
 
 ## Проверки
 
@@ -1426,11 +1329,15 @@ go -C services/trading-api test -mod=readonly ./...
 go -C services/trade-events test -mod=readonly ./...
 go -C services/notifications test -mod=readonly ./...
 go -C services/portfolio-analytics test -mod=readonly ./...
+go -C services/venue-quotes test -mod=readonly ./...
 ```
 
 Чтобы включить PostgreSQL-тесты Go, задайте `TRADINGBOT_TEST_DATABASE_URL`
 для отдельной тестовой базы. Тесты создают и удаляют в ней собственные схемы.
+Для сценариев с Kafka также задайте `TRADINGBOT_TEST_KAFKA_BROKERS` для
+выделенного тестового брокера. В CI обе зависимости запускаются для обычного
+прогона с покрытием и прогона с `-race`. Чтобы увидеть покрытие локально,
+добавьте к команде `go test` флаги `-coverpkg=./... -coverprofile=coverage.out`.
 
-Upstream suite запускается отдельно из `services/research/vendor/trading-agents`
-через `uv run --project ../.. --frozen --extra evaluation pytest -c pyproject.toml tests`.
+Тесты адаптера запускают закреплённый движок из bootstrap с тестовыми ответами модели.
 [Результаты проверок](docs/verification.md).

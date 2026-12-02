@@ -1,0 +1,286 @@
+package jupiter_autotrade
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math/big"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"tradingbot/venue-quotes/internal/solana_balance"
+)
+
+const (
+	researchSymbol       = "NVDA"
+	ResearchInstrumentID = "solana:" + solana_balance.XStockNVDAMint
+	researchJobVersion   = "0.3"
+	researchStrategy     = "swing_3d_v1"
+)
+
+var (
+	researchIDPattern      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	researchPathPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$`)
+	researchHashPattern    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	researchUUIDPattern    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	researchWireDecimal    = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,8})?$`)
+	researchPriceDecimal   = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,256})?$`)
+	errResearchInput       = errors.New("invalid live wallet research inputs")
+	ErrResearchJobConflict = errors.New("research job conflicts with the immutable wallet snapshot")
+)
+
+type ResearchReference struct {
+	Ref    string `json:"ref"`
+	SHA256 string `json:"sha256"`
+}
+
+type ResearchConfig struct {
+	ArchiveRoot      string
+	DataManifest     ResearchReference
+	IdentityRegistry ResearchReference
+	SecurityID       string
+	InstrumentID     string
+	PolicyVersion    string
+	MaxPositionPct   string
+	MaxMarkAge       time.Duration
+	MaxArchiveAge    time.Duration
+}
+
+// ResearchSnapshot is the exact trading wallet state frozen for a scheduled
+// job. MarkUSD prices 10^8 raw NVDAx units, without ScaledUI normalization.
+type ResearchSnapshot struct {
+	Owner          string
+	SnapshotSHA256 string
+	USDCUSD        string
+	MarkUSD        string
+	AsOf           time.Time
+	Slot           time.Time
+	MarkObservedAt time.Time
+	USDC           uint64
+	NVDAx          uint64
+}
+
+// ResearchJob freezes the projection submitted to durable Trading API storage.
+// Replaying the same occurrence with different input conflicts on its job ID.
+type ResearchJob struct {
+	ID             string             `json:"id"`
+	Owner          string             `json:"owner"`
+	SnapshotSHA256 string             `json:"snapshot_sha256"`
+	BindingSHA256  string             `json:"binding_sha256"`
+	Slot           time.Time          `json:"slot"`
+	ValidUntil     time.Time          `json:"valid_until"`
+	USDCUSD        string             `json:"usdc_usd"`
+	MarkUSD        string             `json:"nvdax_usd"`
+	USDC           uint64             `json:"usdc_raw,string"`
+	NVDAx          uint64             `json:"nvdax_raw,string"`
+	Request        researchJobRequest `json:"request"`
+}
+
+type researchJobRequest struct {
+	Version          string                    `json:"job_schema_version"`
+	AnalysisMode     string                    `json:"analysis_mode"`
+	StrategyProfile  string                    `json:"strategy_profile"`
+	ID               string                    `json:"job_id"`
+	Portfolio        researchPortfolioSnapshot `json:"portfolio"`
+	RequestedSymbols []string                  `json:"requested_symbols"`
+	DataManifest     ResearchReference         `json:"data_manifest"`
+	PolicyVersion    string                    `json:"policy_version"`
+	MaxLLMCalls      int                       `json:"max_llm_calls"`
+	IdentityRegistry ResearchReference         `json:"identity_registry"`
+	Bindings         []researchSecurityBinding `json:"security_bindings"`
+}
+
+type researchPortfolioSnapshot struct {
+	ID             string             `json:"snapshot_id"`
+	AsOf           time.Time          `json:"as_of"`
+	Currency       string             `json:"currency"`
+	CashAsset      string             `json:"cash_asset"`
+	Cash           string             `json:"cash_usd"`
+	ReservedCash   string             `json:"reserved_cash_usd"`
+	MaxPositionPct string             `json:"max_position_pct"`
+	Positions      []researchPosition `json:"positions"`
+}
+
+type researchSecurityBinding struct {
+	Symbol     string `json:"symbol"`
+	SecurityID string `json:"security_id"`
+}
+
+type researchPosition struct {
+	Symbol       string `json:"symbol"`
+	InstrumentID string `json:"instrument_id"`
+	Quantity     string `json:"quantity"`
+	MarkUSD      string `json:"mark_price_usd"`
+}
+
+func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (ResearchJob, error) {
+	asOf := balance.AsOf.UTC().Truncate(time.Microsecond)
+	markAt := balance.MarkObservedAt.UTC().Truncate(time.Microsecond)
+	stableRate, stableValid := parseResearchPrice(balance.USDCUSD)
+	mark, markValid := parseResearchPrice(balance.MarkUSD)
+	if !solana_balance.ValidAddress(balance.Owner) || !researchHashPattern.MatchString(balance.SnapshotSHA256) ||
+		asOf.IsZero() || balance.Slot.IsZero() || asOf.Before(balance.Slot) ||
+		!stableValid || !markValid || markAt.IsZero() || markAt.After(asOf) ||
+		!asOf.Before(markAt.Add(config.MaxMarkAge)) {
+		return ResearchJob{}, errResearchInput
+	}
+	marketUntil, err := validateResearchConfig(config, asOf)
+	if err != nil {
+		return ResearchJob{}, err
+	}
+
+	cash := formatResearchDecimal(new(big.Rat).Mul(researchRawUnits(balance.USDC, 6), stableRate), 8)
+	positions := []researchPosition{}
+	if balance.NVDAx > 0 {
+		quantity := researchRawUnits(balance.NVDAx, 8)
+		// SELL's notional must equal the full marked value under the research
+		// protocol, which has at most eight decimal places. Preserve every raw
+		// unit and floor the mark to the most precise representable value.
+		markUSD := researchRepresentableMark(quantity, mark)
+		if markUSD == "" {
+			return ResearchJob{}, errResearchInput
+		}
+		positions = append(positions, researchPosition{researchSymbol, config.InstrumentID, formatResearchDecimal(quantity, 8), markUSD})
+	}
+	if !researchWireDecimal.MatchString(cash) {
+		return ResearchJob{}, errResearchInput
+	}
+	job := ResearchJob{
+		Owner: balance.Owner, SnapshotSHA256: balance.SnapshotSHA256, Slot: balance.Slot.UTC(),
+		ValidUntil: marketUntil.UTC(),
+		USDCUSD:    balance.USDCUSD, MarkUSD: balance.MarkUSD, USDC: balance.USDC, NVDAx: balance.NVDAx,
+		Request: researchJobRequest{
+			Version: researchJobVersion, AnalysisMode: "prepared_provider", StrategyProfile: researchStrategy,
+			Portfolio: researchPortfolioSnapshot{
+				AsOf: asOf, Currency: "USD", CashAsset: "USDC", Cash: cash,
+				ReservedCash: "0", MaxPositionPct: config.MaxPositionPct, Positions: positions,
+			},
+			RequestedSymbols: []string{researchSymbol}, DataManifest: config.DataManifest,
+			PolicyVersion: config.PolicyVersion, MaxLLMCalls: 1, IdentityRegistry: config.IdentityRegistry,
+			Bindings: []researchSecurityBinding{{researchSymbol, config.SecurityID}},
+		},
+	}
+	job.ID = job.occurrenceID()
+	job.Request.ID = job.ID
+	job.Request.Portfolio.ID = job.snapshotID()
+	job.BindingSHA256 = job.bindingSHA()
+	return job, nil
+}
+
+// ValidateResearchConfig verifies the owner-published archive and exact NVDAx
+// identity without reading the wallet, queuing a job or contacting a model.
+func ValidateResearchConfig(config ResearchConfig, cutoff time.Time) error {
+	_, err := validateResearchConfig(config, cutoff.UTC())
+	return err
+}
+
+func validateResearchConfig(config ResearchConfig, cutoff time.Time) (time.Time, error) {
+	maxPosition, positionValid := parseResearchAmount(config.MaxPositionPct)
+	if cutoff.IsZero() || !positionValid || maxPosition.Sign() <= 0 || maxPosition.Cmp(big.NewRat(1, 1)) > 0 ||
+		!filepath.IsAbs(config.ArchiveRoot) || config.MaxArchiveAge <= 0 || config.MaxMarkAge <= 0 ||
+		config.InstrumentID != ResearchInstrumentID || !researchIDPattern.MatchString(config.SecurityID) ||
+		!researchIDPattern.MatchString(config.PolicyVersion) || !config.DataManifest.valid() ||
+		!config.IdentityRegistry.valid() || config.DataManifest.Ref == config.IdentityRegistry.Ref {
+		return time.Time{}, errResearchInput
+	}
+	return researchArchiveValidity(config, cutoff)
+}
+
+func (ref ResearchReference) valid() bool {
+	return researchPathPattern.MatchString(ref.Ref) && fs.ValidPath(ref.Ref) && researchHashPattern.MatchString(ref.SHA256)
+}
+
+func (job ResearchJob) occurrenceID() string {
+	key := fmt.Sprintf("tradingbot/live-nvdax-research-occurrence/v1/%s/%s/%s",
+		job.Owner, job.Request.Bindings[0].SecurityID, job.Slot.UTC().Format(time.RFC3339Nano))
+	return researchUUID(sha256.Sum256([]byte(key)))
+}
+
+func (job ResearchJob) snapshotID() string {
+	job.BindingSHA256 = ""
+	job.Request.Portfolio.ID = ""
+	encoded, err := json.Marshal(job)
+	if err != nil {
+		return ""
+	}
+	return researchUUID(sha256.Sum256(append([]byte("tradingbot/live-nvdax-research-snapshot/v1:"), encoded...)))
+}
+
+func (job ResearchJob) bindingSHA() string {
+	job.BindingSHA256 = ""
+	encoded, err := json.Marshal(job)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(append([]byte("tradingbot/live-nvdax-research-binding/v1:"), encoded...)))
+}
+
+func researchUUID(digest [32]byte) string {
+	digest[6] = (digest[6] & 15) | 0x80
+	digest[8] = (digest[8] & 63) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", digest[:4], digest[4:6], digest[6:8], digest[8:10], digest[10:16])
+}
+
+func parseResearchAmount(text string) (*big.Rat, bool) {
+	if !researchWireDecimal.MatchString(text) {
+		return nil, false
+	}
+	return new(big.Rat).SetString(text)
+}
+
+func parseResearchPrice(text string) (*big.Rat, bool) {
+	if !researchPriceDecimal.MatchString(text) {
+		return nil, false
+	}
+	price, ok := new(big.Rat).SetString(text)
+	return price, ok && price.Sign() > 0
+}
+
+func researchRawUnits(raw uint64, scale int) *big.Rat {
+	return new(big.Rat).SetFrac(new(big.Int).SetUint64(raw), researchPowerTen(scale))
+}
+
+func researchPowerTen(scale int) *big.Int {
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
+}
+
+func researchFloorRaw(value *big.Rat, scale int) *big.Int {
+	return new(big.Int).Quo(new(big.Int).Mul(value.Num(), researchPowerTen(scale)), value.Denom())
+}
+
+func formatResearchDecimal(value *big.Rat, scale int) string {
+	exact := new(big.Rat).SetFrac(researchFloorRaw(value, scale), researchPowerTen(scale))
+	text := exact.FloatString(scale)
+	if scale > 0 {
+		text = strings.TrimRight(strings.TrimRight(text, "0"), ".")
+	}
+	return text
+}
+
+func researchRepresentableMark(quantity, mark *big.Rat) string {
+	const precision = 8
+	for scale := precision; scale >= 0; scale-- {
+		candidate := formatResearchDecimal(mark, scale)
+		value, ok := parseResearchAmount(candidate)
+		if !ok || value.Sign() <= 0 {
+			continue
+		}
+		holdingValue := new(big.Rat).Mul(value, quantity)
+		scaled := new(big.Rat).Mul(holdingValue, new(big.Rat).SetInt(researchPowerTen(precision)))
+		if scaled.IsInt() && researchWireDecimal.MatchString(formatResearchDecimal(holdingValue, precision)) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func earlierResearchTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}

@@ -9,6 +9,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+!/deploy/.env.prod.example
 runtime/
 dist/
 build/

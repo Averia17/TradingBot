@@ -1,0 +1,13 @@
+services:
+  notifications:
+    environment:
+      TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN_FILE: /run/secrets/research_refresh_token
+    secrets:
+      - source: research_refresh_token
+        uid: '65532'
+        gid: '65532'
+        mode: 0400
+
+secrets:
+  research_refresh_token:
+    environment: TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN

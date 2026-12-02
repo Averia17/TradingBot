@@ -30,6 +30,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check production deployment orchestration
+        shell: bash
+        working-directory: .
+        run: sh tests/integration/deploy_prod_test.sh
+
       - name: Install uv and Python
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
@@ -43,7 +48,7 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Reproduce clean upstream checkouts
+      - name: Reproduce the pinned Nautilus source reference
         run: uv run --no-project python scripts/upstream.py bootstrap
 
       - name: Build the pinned TradingAgents worker engine
@@ -60,15 +65,12 @@ jobs:
       - name: Lint our code
         run: uv run --frozen --extra evaluation ruff check tradingbot tests scripts
 
-      - name: Test our contracts and adapters without network access
+      - name: Run research integration tests
         run: uv run --frozen --extra evaluation pytest --junitxml=runtime/verification/ours.xml
 
-      # The upstream suite excludes the external-service integration marker.
-      # Our adapter tests above run on both platforms.
-      - name: Run upstream's isolated test suite
-        if: runner.os == 'Linux'
-        working-directory: services/research/vendor/trading-agents
-        run: uv run --project ../.. --frozen --extra evaluation pytest -c pyproject.toml tests --junitxml=../../runtime/verification/upstream.xml
+      - name: Run evaluation integration tests
+        working-directory: services/evaluation
+        run: uv run --frozen pytest
 
       - name: Build our distribution
         run: uv build --no-sources
@@ -99,6 +101,30 @@ jobs:
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d tradingbot"
           --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+      kafka:
+        image: confluentinc/cp-kafka:7.4.10@sha256:88c430304d033c4a1f5bb48798461f7aebbf0a492a8116e13cc0a53516eb1749
+        env:
+          CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+          KAFKA_NODE_ID: '1'
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:19092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:19092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@127.0.0.1:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1'
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+          KAFKA_HEAP_OPTS: -Xms128m -Xmx512m
+        ports:
+          - 19092:19092
+        options: >-
+          --health-cmd "kafka-broker-api-versions --bootstrap-server 127.0.0.1:19092"
+          --health-interval 5s
           --health-timeout 5s
           --health-retries 15
     steps:
@@ -139,10 +165,16 @@ jobs:
             go -C "$module" vet -mod=readonly ./...
           done
 
-      - name: Test Go packages
+      - name: Run Go integration tests with coverage
+        env:
+          TRADINGBOT_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tradingbot?sslmode=disable
+          TRADINGBOT_TEST_KAFKA_BROKERS: 127.0.0.1:19092
         run: |
+          mkdir -p "$RUNNER_TEMP/coverage"
           for module in $GO_MODULES; do
-            go -C "$module" test -mod=readonly ./...
+            profile="$RUNNER_TEMP/coverage/${module##*/}.out"
+            go -C "$module" test -mod=readonly -count=1 -coverpkg=./... -coverprofile="$profile" ./...
+            go -C "$module" tool cover -func="$profile" | tail -1
           done
 
       - name: Check Go packages for races
@@ -150,9 +182,10 @@ jobs:
           CGO_ENABLED: "1"
           TRADINGBOT_TEST_JUPITER_NOTIFICATIONS: "1"
           TRADINGBOT_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tradingbot?sslmode=disable
+          TRADINGBOT_TEST_KAFKA_BROKERS: 127.0.0.1:19092
         run: |
           for module in $GO_MODULES; do
-            go -C "$module" test -mod=readonly -race ./...
+            go -C "$module" test -mod=readonly -count=1 -race ./...
           done
 
       - name: Build Go packages
@@ -178,14 +211,25 @@ jobs:
         working-directory: services/research
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
-          TRADINGBOT_PROVIDER_TEST_DATABASE_URL: "postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tradingbot?sslmode=disable&search_path=provider_paper_ci"
+          TRADINGBOT_PROVIDER_TEST_DATABASE_URL: "postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tradingbot?sslmode=disable&search_path=provider_jobs_ci"
+          TRADINGBOT_PROVIDER_TEST_ACCOUNTS_DATABASE_URL: "postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tradingbot?sslmode=disable&search_path=provider_paper_ci"
           TRADINGBOT_TEST_PROVIDER_NOTIFICATIONS: "1"
+          TRADINGBOT_TEST_KAFKA_BROKERS: 127.0.0.1:19092
         run: |
-          docker exec "$POSTGRES_CONTAINER" psql -U postgres -d tradingbot -v ON_ERROR_STOP=1 -c 'CREATE SCHEMA provider_paper_ci'
-          uv run --no-project python scripts/upstream.py bootstrap
+          docker exec "$POSTGRES_CONTAINER" psql -U postgres -d tradingbot -v ON_ERROR_STOP=1 \
+            -c 'CREATE SCHEMA provider_jobs_ci' -c 'CREATE SCHEMA provider_paper_ci'
           uv run --no-project python -m tradingbot.tradingagents_worker_runtime install
           uv sync --frozen
           uv run --offline --frozen pytest -q tests/test_provider_postgres.py
+
+      - name: Save Go coverage reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-integration-coverage
+          path: ${{ runner.temp }}/coverage/*.out
+          retention-days: 14
+          if-no-files-found: warn
 
   research-package:
     name: Offline research images and compatibility
@@ -200,11 +244,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify offline Compose, compatibility and rollback
-        run: python3 deploy/research/smoke.py
+      - name: Check production database migrations offline
+        shell: pwsh
+        run: ./tests/integration/deploy_migrations_test.ps1
+
+      - name: Verify Compose packaging, service isolation and fill publication
+        run: python3 tests/integration/smoke.py
 
       - name: Restore PostgreSQL and the paper entry journal
-        run: python3 deploy/research/restore_smoke.py --entry-journal
+        run: python3 tests/integration/restore_smoke.py --entry-journal
 
       - name: Restore PostgreSQL and the paper review journal
-        run: python3 deploy/research/restore_smoke.py --review-journal
+        run: python3 tests/integration/restore_smoke.py --review-journal

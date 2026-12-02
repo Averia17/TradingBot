@@ -40,22 +40,11 @@ func (r *report) add(code string) {
 }
 
 func Run(ctx context.Context, args []string, output io.Writer) int {
-	fixture := os.Getenv("TRADINGBOT_OFFLINE_TEST_DATABASE_URL")
 	accountsURL := os.Getenv("TRADINGBOT_ACCOUNTS_URL")
 	jobsURL := os.Getenv("TRADINGBOT_TRADING_API_URL")
-	if fixture != "" && accountsURL == "" && jobsURL == "" {
-		return run(ctx, fixture, args, output)
-	}
-	return runReport(ctx, args, output, fixture == "" && accountsURL != "", "internal_api_read_failed",
+	return runReport(ctx, args, output, accountsURL != "", "internal_api_read_failed",
 		func(ctx context.Context, unknownAfter, stallAfter time.Duration, r *report) error {
 			return checkRemote(ctx, accountsURL, jobsURL, unknownAfter, stallAfter, r)
-		})
-}
-
-func run(ctx context.Context, dsn string, args []string, output io.Writer) int {
-	return runReport(ctx, args, output, dsn != "", "postgres_read_failed",
-		func(ctx context.Context, unknownAfter, stallAfter time.Duration, r *report) error {
-			return check(ctx, dsn, unknownAfter, stallAfter, r)
 		})
 }
 
@@ -104,24 +93,6 @@ func writeReport(output io.Writer, r report, status int) int {
 		return 2
 	}
 	return status
-}
-
-func check(ctx context.Context, dsn string, unknownAfter, stallAfter time.Duration, r *report) error {
-	return readDiagnostics(ctx, dsn, func(tx pgx.Tx, checkedAt time.Time) error {
-		r.CheckedAt = checkedAt
-		if err := checkAccount(ctx, tx, unknownAfter, r); err != nil {
-			return err
-		}
-		if r.Research != nil {
-			if err := checkBudget(ctx, tx, r); err != nil {
-				return err
-			}
-		}
-		if r.Pipeline != nil {
-			return checkPipeline(ctx, tx, stallAfter, r)
-		}
-		return nil
-	})
 }
 
 func readDiagnostics(ctx context.Context, dsn string, read func(pgx.Tx, time.Time) error) error {

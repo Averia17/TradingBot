@@ -3,8 +3,9 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+from service import cli
 
-from tradingbot.snapshots import ArchiveReference, load_snapshot
+from tradingbot.snapshots import ArchiveReference, PointInTimeSnapshot, main
 
 
 def timestamp(hour):
@@ -47,7 +48,7 @@ def test_pit_selects_available_revision_by_source_and_symbol(tmp_path):
             record("news", "general", symbol=None),
         ],
     )
-    at_ten = load_snapshot(
+    at_ten = snapshot(
         tmp_path, manifest, datetime.fromisoformat(timestamp(10)), symbols=["TSLA"]
     )
     by_id = {item.record_id: item for item in at_ten.records}
@@ -58,7 +59,7 @@ def test_pit_selects_available_revision_by_source_and_symbol(tmp_path):
     assert at_ten.source_mode == "synthetic_fixture"
     assert at_ten.archive == manifest
 
-    at_release = load_snapshot(tmp_path, manifest, datetime.fromisoformat(timestamp(13)))
+    at_release = snapshot(tmp_path, manifest, datetime.fromisoformat(timestamp(13)))
     amended = next(item for item in at_release.records if item.record_id == "10q")
     assert amended.revision == 2
     assert amended.payload["period_value"] == "3.75"
@@ -75,14 +76,14 @@ def test_local_receipt_excludes_uningested_revisions_and_first_seen_records(tmp_
             record("news", "late-ingest", available=13),
         ],
     )
-    at_release = load_snapshot(
+    at_release = snapshot(
         tmp_path,
         manifest,
         datetime.fromisoformat(timestamp(13)),
         visibility="locally_ingested",
     )
     assert [(item.record_id, item.revision) for item in at_release.records] == [("10q", 1)]
-    after_ingest = load_snapshot(
+    after_ingest = snapshot(
         tmp_path,
         manifest,
         datetime.fromisoformat(timestamp(14)),
@@ -96,10 +97,10 @@ def test_local_receipt_excludes_uningested_revisions_and_first_seen_records(tmp_
 
 def test_snapshot_serialization_uses_normalized_cutoff_and_symbol_order(tmp_path):
     manifest = write_archive(tmp_path, [record("bar", "opening")])
-    left = load_snapshot(
+    left = snapshot(
         tmp_path, manifest, datetime.fromisoformat(timestamp(10)), symbols=["TSLA", "NVDA"]
     )
-    right = load_snapshot(
+    right = snapshot(
         tmp_path,
         manifest,
         datetime.fromisoformat("2026-11-16T11:00:00+01:00"),
@@ -109,12 +110,35 @@ def test_snapshot_serialization_uses_normalized_cutoff_and_symbol_order(tmp_path
     assert left.sha256 == right.sha256
 
 
+def snapshot_command(root, pin, cutoff, *, symbols=(), visibility=None):
+    if isinstance(pin, ArchiveReference):
+        pin = pin.model_dump(mode="json")
+    args = ["--root", root, "--ref", pin["ref"], "--sha256", pin["sha256"],
+            "--as-of", cutoff.isoformat()]
+    for symbol in symbols:
+        args += ["--symbol", symbol]
+    if visibility:
+        args += ["--visibility", visibility]
+    return cli(root, *args, entrypoint=main)
+
+
+def snapshot(root, pin, cutoff, **kwargs):
+    result = snapshot_command(root, pin, cutoff, **kwargs)
+    assert result.returncode == 0, result.stderr.decode()
+    payload = json.loads(result.stdout)
+    expected = payload.pop("snapshot_sha256")
+    decoded = PointInTimeSnapshot.model_validate(payload)
+    assert decoded.sha256 == expected
+    return decoded
+
+
 def test_hash_mismatch_fails_before_decoding(tmp_path):
     manifest = write_archive(tmp_path, [record("bar", "opening")])
     (tmp_path / "archive.json").write_bytes(b"not even JSON")
 
-    with pytest.raises(ValueError, match="archive SHA-256 mismatch"):
-        load_snapshot(tmp_path, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    result = snapshot_command(tmp_path, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    assert result.returncode == 2
+    assert "archive SHA-256 mismatch" in result.stderr.decode()
 
 
 @pytest.mark.parametrize(
@@ -128,10 +152,10 @@ def test_hash_mismatch_fails_before_decoding(tmp_path):
     ],
 )
 def test_archive_rejects_path_escape(tmp_path, ref):
-    with pytest.raises(ValueError):
-        load_snapshot(
-            tmp_path, {"ref": ref, "sha256": "0" * 64}, datetime(2026, 11, 16, tzinfo=UTC)
-        )
+    result = snapshot_command(
+        tmp_path, {"ref": ref, "sha256": "0" * 64}, datetime(2026, 11, 16, tzinfo=UTC)
+    )
+    assert result.returncode == 2
 
 
 def test_archive_rejects_link_outside_root(tmp_path):
@@ -143,17 +167,18 @@ def test_archive_rejects_link_outside_root(tmp_path):
     except OSError:
         pytest.skip("symbolic link creation unavailable")
 
-    with pytest.raises(ValueError, match="outside the archive root"):
-        load_snapshot(root, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    result = snapshot_command(root, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    assert result.returncode == 2
+    assert "outside the archive root" in result.stderr.decode()
 
 
 @pytest.mark.parametrize(
     ("records", "message"),
     [
-        ([record("filing", "10q"), record("filing", "10q")], "duplicate record revision"),
+        ([record("filing", "10q"), record("filing", "10q")], "invalid archive or manifest schema"),
         (
             [record("filing", "10q", available=12), record("filing", "10q", revision=2)],
-            "revision timestamps",
+            "invalid archive or manifest schema",
         ),
         (
             [
@@ -161,31 +186,33 @@ def test_archive_rejects_link_outside_root(tmp_path):
                 record("filing", "10q", revision=1, available=9),
                 record("filing", "10q", revision=2, available=14),
             ],
-            "revision timestamps",
+            "invalid archive or manifest schema",
         ),
-        ([record("bar", "opening", event=12, available=9)], "event_time.*available_at"),
+        ([record("bar", "opening", event=12, available=9)], "invalid archive or manifest schema"),
         ([record("bar", "opening", payload={"close": 0.125})], "decimal strings"),
     ],
 )
 def test_malformed_archive_cannot_publish_snapshot(tmp_path, records, message):
     manifest = write_archive(tmp_path, records)
 
-    with pytest.raises(ValueError, match=message):
-        load_snapshot(tmp_path, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    result = snapshot_command(tmp_path, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    assert result.returncode == 2
+    assert message in result.stderr.decode()
 
 
 def test_cutoff_requires_timezone(tmp_path):
     manifest = write_archive(tmp_path, [record("bar", "opening")])
 
-    with pytest.raises(ValueError, match="timezone"):
-        load_snapshot(tmp_path, manifest, datetime(2026, 11, 16))
+    result = snapshot_command(tmp_path, manifest, datetime(2026, 11, 16))
+    assert result.returncode == 2
 
 
 def test_archive_rejects_unknown_version(tmp_path):
     manifest = write_archive(tmp_path, [record("bar", "opening")], schema_version="1.0")
 
-    with pytest.raises(ValueError, match="schema_version"):
-        load_snapshot(tmp_path, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    result = snapshot_command(tmp_path, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    assert result.returncode == 2
+    assert "invalid archive or manifest schema" in result.stderr.decode()
 
 
 def test_verified_archive_still_rejects_duplicate_json_fields(tmp_path):
@@ -193,5 +220,6 @@ def test_verified_archive_still_rejects_duplicate_json_fields(tmp_path):
     (tmp_path / "archive.json").write_bytes(raw)
     manifest = ArchiveReference(ref="archive.json", sha256=hashlib.sha256(raw).hexdigest())
 
-    with pytest.raises(ValueError, match="duplicate JSON field"):
-        load_snapshot(tmp_path, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    result = snapshot_command(tmp_path, manifest, datetime(2026, 11, 16, tzinfo=UTC))
+    assert result.returncode == 2
+    assert "duplicate JSON field" in result.stderr.decode()

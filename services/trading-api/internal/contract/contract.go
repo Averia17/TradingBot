@@ -321,6 +321,15 @@ func ParsePortfolio(data []byte) (Portfolio, error) {
 // CheckAllocation is an exact research precheck against a validated snapshot.
 // It does not reserve cash and cannot authorize paper or live orders.
 func CheckAllocation(b Batch, p Portfolio, symbols []string) error {
+	return CheckAllocationWithReserve(b, p, symbols, 0)
+}
+
+// CheckAllocationWithReserve protects part of equity for adding to existing positions.
+// Pending orders and proposed buys or sales do not unlock that cash.
+func CheckAllocationWithReserve(b Batch, p Portfolio, symbols []string, addOnlyBPS AddOnlyCashReserveBPS) error {
+	if addOnlyBPS < 0 || addOnlyBPS > 9999 {
+		return errors.New("invalid add-only cash reserve")
+	}
 	if !strings.EqualFold(b.SnapshotID, p.ID) || !b.AsOf.Equal(p.AsOf) {
 		return errors.New("snapshot mismatch")
 	}
@@ -348,6 +357,7 @@ func CheckAllocation(b Batch, p Portfolio, symbols []string) error {
 	cap, _ := new(big.Rat).SetString(p.MaxPosition)
 	limit := new(big.Rat).Mul(equity, cap)
 	buys := new(big.Rat)
+	entries := new(big.Rat)
 	for _, i := range b.Intents {
 		if !requested[i.Symbol] {
 			return errors.New("unrequested symbol")
@@ -375,6 +385,9 @@ func CheckAllocation(b Batch, p Portfolio, symbols []string) error {
 				return errors.New("concentration exceeded")
 			}
 			buys.Add(buys, n)
+			if i.Action == "BUY" {
+				entries.Add(entries, n)
+			}
 		}
 		if i.Action == "SELL" && n.Cmp(held) != 0 {
 			return errors.New("SELL must close position")
@@ -383,8 +396,19 @@ func CheckAllocation(b Batch, p Portfolio, symbols []string) error {
 			return errors.New("REDUCE must be partial")
 		}
 	}
-	if buys.Cmp(new(big.Rat).Sub(cash, reserve)) > 0 {
+	available := new(big.Rat).Sub(cash, reserve)
+	if buys.Cmp(available) > 0 {
 		return errors.New("cash exceeded")
+	}
+	if addOnlyBPS != 0 {
+		target := new(big.Rat).Mul(equity, big.NewRat(int64(addOnlyBPS), 10000))
+		entryCash := new(big.Rat).Sub(available, target)
+		if entryCash.Sign() < 0 {
+			entryCash.SetInt64(0)
+		}
+		if entries.Cmp(entryCash) > 0 || (cash.Cmp(target) > 0 && buys.Cmp(entryCash) > 0) {
+			return errors.New("add-only cash reserve exceeded")
+		}
 	}
 	return nil
 }

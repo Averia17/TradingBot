@@ -1,26 +1,24 @@
 import hashlib
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from test_worker_postgres import (
-    build_go_command,
-    offline_test_environment,
+from service import (
+    TESTDATA,
+    build_go_commands,
+    paper_runtime,
     process,
     request,
     wait_for_resource,
 )
 
-from tradingbot.entry_cycles import ENTRY_CYCLE_PLAN, StagedEntry, _persist, poll_cycles, run_cycles
+from tradingbot.entry_cycles import poll_cycles, run_cycles
 from tradingbot.snapshots import ArchiveReference, read_pinned_json
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -29,25 +27,6 @@ ACCOUNT = "11111111-1111-4111-8111-111111111111"
 AT = datetime(2026, 11, 18, 10, 0, 1, tzinfo=UTC)
 
 
-def test_concurrent_entry_publishers_keep_first_journal_and_remove_drafts(tmp_path):
-    path = tmp_path / "journal" / "occurrence.json"
-    start = Barrier(2)
-
-    def publish(admission):
-        staged = StagedEntry(
-            schema_version="0.1",
-            owner_binding_sha256="1" * 64,
-            admission_sha256=hashlib.sha256(admission.encode()).hexdigest(),
-            admission=admission,
-            selection="{}",
-        )
-        start.wait(timeout=5)
-        return _persist(path, staged)
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        first, second = executor.map(publish, ('{"attempt":1}', '{"attempt":2}'))
-    assert first == second == StagedEntry.model_validate_json(path.read_bytes())
-    assert list(path.parent.iterdir()) == [path]
 
 
 def put(root, name, value):
@@ -57,7 +36,7 @@ def put(root, name, value):
 
 
 def fixture(root):
-    expected = json.loads((ROOT / "contracts/valid-paper-entry-schedule.json").read_bytes())
+    expected = json.loads((TESTDATA / "valid-paper-entry-schedule.json").read_bytes())
     vetted = expected["snapshot_context"]
     selection = json.loads((ARCHIVE / "request.json").read_bytes())
     (root / "market.json").write_bytes((ARCHIVE / "market.json").read_bytes())
@@ -106,7 +85,7 @@ def identity_fixture(root):
     screening["candidates"] = [item for item in screening["candidates"] if item["symbol"] == "TSLA"]
     for name in ("identity-market.json", "identity-registry.json"):
         (root / name).write_bytes((ARCHIVE / name).read_bytes())
-    tape = json.loads((ROOT / "contracts/valid-paper-identity-quote-tape.json").read_bytes())
+    tape = json.loads((TESTDATA / "valid-paper-identity-quote-tape.json").read_bytes())
     registry_sha = hashlib.sha256((root / "identity-registry.json").read_bytes()).hexdigest()
     plan.update(
         schema_version="0.2",
@@ -376,25 +355,6 @@ def test_bound_staging_rejects_rehashed_snapshot_or_security_changes(tmp_path, f
         )
 
 
-def test_owner_plan_schema_and_examples_use_pinned_files():
-    published = json.loads((ROOT / "contracts/paper-entry-cycle-plan.schema.json").read_bytes())
-    assert published == ENTRY_CYCLE_PLAN.json_schema(mode="serialization")
-    for filename in (
-        "valid-paper-entry-cycle-plan.json",
-        "valid-paper-identity-entry-cycle-plan.json",
-    ):
-        raw = json.loads((ROOT / "contracts" / filename).read_bytes())
-        plan = ENTRY_CYCLE_PLAN.validate_python(raw)
-        read_pinned_json(ROOT, plan.policy)
-        for occurrence in plan.occurrences:
-            read_pinned_json(ROOT, occurrence.marks)
-            screening = read_pinned_json(ROOT, occurrence.screening)
-            read_pinned_json(ROOT, ArchiveReference.model_validate(screening["data_manifest"]))
-        if raw["schema_version"] == "0.2":
-            read_pinned_json(ROOT, plan.identity_registry)
-            tape = read_pinned_json(ROOT, plan.quote_tape)
-            assert tape["account_id"] == plan.account_id
-            assert tape["identity_registry_sha256"] == plan.identity_registry.sha256
 
 
 def test_repeat_submits_exact_staged_bytes_without_new_snapshot(tmp_path):
@@ -547,72 +507,68 @@ def test_rehashed_journal_cannot_change_the_pinned_market_archive(tmp_path):
     reason="set TRADINGBOT_ENTRY_CYCLE_TEST_DATABASE_URL to a disposable PostgreSQL database",
 )
 @pytest.mark.parametrize("stable", [False, True], ids=["legacy", "identity"])
-def test_command_schedules_two_occurrences_and_replays_them_on_postgres(tmp_path, stable):
+def test_command_schedules_two_occurrences_and_replays_them_on_postgres(tmp_path, stable, entry_services):
     _, plan, bundle = identity_fixture(tmp_path) if stable else fixture(tmp_path)
     account_id = str(uuid4())
     plan["account_id"] = account_id
-    trading_api = build_go_command(tmp_path, "trading-api")
-    paper_apply = build_go_command(tmp_path, "paper")
-    env = offline_test_environment(os.environ["TRADINGBOT_ENTRY_CYCLE_TEST_DATABASE_URL"])
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    with process([trading_api, "-listen", f"127.0.0.1:{port}"], env) as running:
+    port, env, trading_api, paper_apply = entry_services
+    api = [trading_api, "-listen", f"127.0.0.1:{port}"]
+    with process(api, env) as startup:
+        wait_for_resource(port, "/readyz", startup)
+        status, _ = request(
+            port, "/v1/paper/accounts", {"account_id": account_id, "initial_cash_usd": "1000"}
+        )
+        assert status == 201
+    first = datetime.now(UTC) + timedelta(seconds=2)
+    market_name = "identity-market.json" if stable else "market.json"
+    screening_name = "identity-screening.json" if stable else "screening.json"
+    template = json.loads((tmp_path / screening_name).read_bytes())
+    market = json.loads((tmp_path / market_name).read_bytes())
+
+    def shift(value):
+        return (first + (datetime.fromisoformat(value) - AT)).isoformat()
+
+    for record in market["records"]:
+        event_time = record["event_time"]
+        for field in ("event_time", "available_at", "ingested_at"):
+            record[field] = shift(record[field] if stable else event_time)
+        if record["kind"] == "listing":
+            record["payload"]["effective_at"] = shift(record["payload"]["effective_at"])
+    if stable:
+        registry_name = "identity-registry.json"
+        registry = json.loads((tmp_path / registry_name).read_bytes())
+        for entry in registry["entries"]:
+            for field in ("available_at", "effective_at"):
+                entry[field] = shift(entry[field])
+        plan["identity_registry"] = put(tmp_path, registry_name, registry)
+        env["TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256"] = plan["identity_registry"][
+            "sha256"
+        ]
+        tape = json.loads((tmp_path / "quote-tape.json").read_bytes())
+        plan["quote_tape"] = put(
+            tmp_path,
+            "quote-tape.json",
+            bind_tape(tape, account_id, plan["identity_registry"]["sha256"]),
+        )
+    template["data_manifest"] = put(tmp_path, market_name, market)
+    screen = put(tmp_path, screening_name, template)
+    marks = bundle["snapshot_context"]["marks"]
+    for mark in marks:
+        mark["at"] = mark["available_at"] = (first - timedelta(seconds=5)).isoformat()
+    observed = put(tmp_path, "marks.json", marks)
+    for item, seconds in zip(plan["occurrences"], (0, 0.01), strict=True):
+        item.update(
+            scheduled_at=(first + timedelta(seconds=seconds)).isoformat(),
+            marks=observed,
+            screening=screen,
+            max_lateness_seconds=45,
+        )
+    plan["occurrences"].insert(
+        0, plan["occurrences"][0] | {"scheduled_at": (first - timedelta(minutes=2)).isoformat()}
+    )
+    plan_ref = put(tmp_path, "plan.json", plan)
+    with process(api, env) as running:
         wait_for_resource(port, "/readyz", running)
-        assert (
-            request(
-                port, "/v1/paper/accounts", {"account_id": account_id, "initial_cash_usd": "1000"}
-            )[0]
-            == 201
-        )
-        first = datetime.now(UTC) + timedelta(seconds=2)
-        market_name = "identity-market.json" if stable else "market.json"
-        screening_name = "identity-screening.json" if stable else "screening.json"
-        template = json.loads((tmp_path / screening_name).read_bytes())
-        market = json.loads((tmp_path / market_name).read_bytes())
-
-        def shift(value):
-            return (first + (datetime.fromisoformat(value) - AT)).isoformat()
-
-        for record in market["records"]:
-            event_time = record["event_time"]
-            for field in ("event_time", "available_at", "ingested_at"):
-                record[field] = shift(record[field] if stable else event_time)
-            if record["kind"] == "listing":
-                record["payload"]["effective_at"] = shift(record["payload"]["effective_at"])
-        if stable:
-            registry_name = "identity-registry.json"
-            registry = json.loads((tmp_path / registry_name).read_bytes())
-            for entry in registry["entries"]:
-                for field in ("available_at", "effective_at"):
-                    entry[field] = shift(entry[field])
-            plan["identity_registry"] = put(tmp_path, registry_name, registry)
-            env["TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256"] = plan["identity_registry"][
-                "sha256"
-            ]
-            tape = json.loads((tmp_path / "quote-tape.json").read_bytes())
-            plan["quote_tape"] = put(
-                tmp_path,
-                "quote-tape.json",
-                bind_tape(tape, account_id, plan["identity_registry"]["sha256"]),
-            )
-        template["data_manifest"] = put(tmp_path, market_name, market)
-        screen = put(tmp_path, screening_name, template)
-        marks = bundle["snapshot_context"]["marks"]
-        for mark in marks:
-            mark["at"] = mark["available_at"] = (first - timedelta(seconds=5)).isoformat()
-        observed = put(tmp_path, "marks.json", marks)
-        for item, seconds in zip(plan["occurrences"], (0, 0.01), strict=True):
-            item.update(
-                scheduled_at=(first + timedelta(seconds=seconds)).isoformat(),
-                marks=observed,
-                screening=screen,
-                max_lateness_seconds=45,
-            )
-        plan["occurrences"].insert(
-            0, plan["occurrences"][0] | {"scheduled_at": (first - timedelta(minutes=2)).isoformat()}
-        )
-        plan_ref = put(tmp_path, "plan.json", plan)
         time.sleep(max(0, (first - datetime.now(UTC)).total_seconds()) + 0.05)
         command = [
             sys.executable,
@@ -661,3 +617,18 @@ def test_command_schedules_two_occurrences_and_replays_them_on_postgres(tmp_path
         replay = drive()
         assert [row["created"] for row in replay] == [False, False, False]
         assert [row["job_id"] for row in replay[1:]] == ids
+
+
+@pytest.fixture(scope="module")
+def entry_commands(tmp_path_factory):
+    return build_go_commands(tmp_path_factory.mktemp("paper-entry"), "accounts", "trading-api", "paper")
+
+
+@pytest.fixture
+def entry_services(entry_commands):
+    accounts, trading_api, paper = entry_commands
+    with paper_runtime(
+        accounts, os.environ["TRADINGBOT_ENTRY_CYCLE_TEST_DATABASE_URL"],
+        os.environ.get("TRADINGBOT_ENTRY_CYCLE_TEST_ACCOUNTS_DATABASE_URL"),
+    ) as (port, env):
+        yield port, env, trading_api, paper

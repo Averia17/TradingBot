@@ -2,16 +2,13 @@ import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Event
 from uuid import uuid4
 
 import pytest
+from pydantic import TypeAdapter
 
 from tradingbot.adapters import offline
-from tradingbot.adapters.offline import OfflineAnalysisCancelled, ScriptedModel, analyze_offline
-from tradingbot.adapters.tradingagents_cli import SOURCE_COMMIT, VERSION
-from tradingbot.budget import CallBudgetExceeded
-from tradingbot.contracts import DecisionBatch
+from tradingbot.adapters.offline import HistoricalJob, ScriptedModel, analyze_historical
 from tradingbot.security_identity import StablePointInTimeSnapshot
 from tradingbot.selection import plan_research
 from tradingbot.snapshots import load_snapshot
@@ -43,121 +40,9 @@ def job(max_llm_calls=64):
     }
 
 
-def test_offline_graph_produces_bound_portfolio_result_with_observed_usage(monkeypatch):
-    request = job()
-    deadline = datetime.now(UTC) + timedelta(minutes=5)
-    authorized, invoked = set(), set()
-    original_call = ScriptedModel._call
-
-    def before_model(self, messages, stop=None, run_manager=None, **kwargs):
-        assert run_manager.run_id in authorized and run_manager.run_id not in invoked
-        invoked.add(run_manager.run_id)
-        return original_call(self, messages, stop=stop, run_manager=run_manager, **kwargs)
-
-    monkeypatch.setattr(ScriptedModel, "_call", before_model)
-    records = []
-    result = analyze_offline(
-        request, 2, deadline, Event(), authorize_call=authorized.add, record_call=records.append
-    )
-
-    assert result["result_schema_version"] == "0.2"
-    batch = DecisionBatch.model_validate(result["batch"])
-    assert str(batch.portfolio_snapshot_id) == request["portfolio"]["snapshot_id"]
-    assert batch.expires_at == deadline
-    assert {entry.symbol for entry in batch.intents} == {"TSLA", "NVDA"}
-    assert all(entry.action == "HOLD" and entry.notional_usd == 0 for entry in batch.intents)
-    assert all(
-        set(report) >= {"market_report", "news_report", "fundamentals_report", "final_trade_decision"}
-        for report in result["reports"].values()
-    )
-
-    metadata = result["metadata"]
-    assert metadata["source_mode"] == "tradingagents_offline"
-    assert not metadata["alpha_measured"] and not metadata["intraday_pit_verified"]
-    assert 2 < metadata["llm_calls"] <= request["max_llm_calls"]
-    assert authorized == invoked and len(authorized) == metadata["llm_calls"]
-    assert len(records) == len(authorized) and {entry.run_id for entry in records} == authorized
-    assert all(entry.status == "completed" and entry.input_tokens is None for entry in records)
-    assert {entry.role for entry in records} == {"research", "portfolio_allocator"}
-    assert metadata["missing_usage_calls"] == metadata["llm_calls"]
-    assert metadata["input_tokens"] == metadata["output_tokens"] == 0
-    assert metadata["usd_cost"] is None
-    provenance = metadata["provenance"]
-    assert provenance["job_id"] == request["job_id"]
-    assert provenance["attempt"] == 2
-    assert provenance["policy_version"] == request["policy_version"]
-    assert provenance["data_manifest"] == request["data_manifest"]
-    assert provenance["upstream_version"] == VERSION
-    assert provenance["upstream_sha"] == SOURCE_COMMIT
-    assert len(provenance["config_sha256"]) == 64
-    assert provenance["model_id"] == "scripted-offline-v1"
-
-
-def test_offline_model_cannot_reuse_a_permit_for_same_run_id():
-    authorized = []
-    run_id = uuid4()
-    budget = offline.OfflineBudget(2, lambda: None, authorized.append)
-    budget.on_chat_model_start({}, [], run_id=run_id)
-    with pytest.raises(RuntimeError, match="model run ID already authorized"):
-        budget.on_chat_model_start({}, [], run_id=run_id)
-    with pytest.raises(OfflineAnalysisCancelled):
-        budget.on_chat_model_start({}, [], run_id=uuid4())
-    assert authorized == [run_id]
-
-
-def test_failed_callback_record_is_terminal_and_cannot_be_replaced_by_completion():
-    run_id = uuid4()
-    recorded = []
-    budget = offline.OfflineBudget(1, lambda: None, lambda _: None, record_call=recorded.append)
-    budget.on_chat_model_start({}, [], run_id=run_id)
-    budget.on_llm_error(RuntimeError("scripted failure"), run_id=run_id)
-    budget.on_llm_end(None, run_id=run_id)
-    (call,) = recorded
-    assert call.run_id == run_id
-    assert call.status == "failed"
-    assert call.usage_source == "unavailable"
-
-
-def test_offline_model_rejects_further_calls_after_unknown_terminal_receipt():
-    run_id = uuid4()
-    authorized = []
-
-    def lost_receipt(_):
-        raise RuntimeError("recording receipt unavailable")
-
-    budget = offline.OfflineBudget(2, lambda: None, authorized.append, record_call=lost_receipt)
-    budget.on_chat_model_start({}, [], run_id=run_id)
-    with pytest.raises(RuntimeError, match="recording receipt unavailable"):
-        budget.on_llm_end(None, run_id=run_id)
-    with pytest.raises(OfflineAnalysisCancelled):
-        budget.on_chat_model_start({}, [], run_id=uuid4())
-    assert authorized == [run_id]
-
-
-def test_offline_graph_cannot_complete_an_attempt_without_call_budget():
-    with pytest.raises(CallBudgetExceeded):
-        analyze_offline(job(max_llm_calls=1), 1, datetime.now(UTC) + timedelta(minutes=5), Event())
-
-
-def test_offline_graph_does_not_start_after_cancellation():
-    cancelled = Event()
-    cancelled.set()
-    with pytest.raises(OfflineAnalysisCancelled):
-        analyze_offline(job(), 1, datetime.now(UTC) + timedelta(minutes=5), cancelled)
-
-
-def test_offline_graph_stops_when_canceled_during_analysis(monkeypatch):
-    cancelled = Event()
-    call = ScriptedModel._call
-
-    def cancel_after_first_response(self, *args, **kwargs):
-        response = call(self, *args, **kwargs)
-        cancelled.set()
-        return response
-
-    monkeypatch.setattr(ScriptedModel, "_call", cancel_after_first_response)
-    with pytest.raises(OfflineAnalysisCancelled):
-        analyze_offline(job(), 1, datetime.now(UTC) + timedelta(minutes=5), cancelled)
+def historical_result(request, root, *, registry=None):
+    job = TypeAdapter(HistoricalJob).validate_python(request)
+    return analyze_historical(job, job.portfolio.as_of, root, owner_identity_registry=registry)
 
 
 def archive_job(tmp_path, records):
@@ -255,9 +140,7 @@ def test_verified_archive_observations_reach_actual_graph_prompts_and_evidence(t
         return original_call(self, messages, stop=stop, run_manager=run_manager, **kwargs)
 
     monkeypatch.setattr(ScriptedModel, "_call", observe)
-    result = analyze_offline(
-        request, 1, datetime.now(UTC) + timedelta(minutes=5), Event(), archive_root=tmp_path
-    )
+    result = historical_result(request, tmp_path)
     market = result["reports"]["TSLA"]["market_report"]
     expected_snapshot = load_snapshot(
         tmp_path,
@@ -285,7 +168,7 @@ def test_verified_archive_observations_reach_actual_graph_prompts_and_evidence(t
 
 
 @pytest.mark.parametrize("scenario", ["tampered", "missing", "uncovered"])
-def test_invalid_archive_stops_before_permit_or_model_call(tmp_path, monkeypatch, scenario):
+def test_invalid_archive_stops_before_model_call(tmp_path, monkeypatch, scenario):
     request = archive_job(tmp_path, [archived_bar("bar", "12.5", symbol="NVDA")])
     if scenario == "tampered":
         (tmp_path / "market.json").write_bytes(b"{}")
@@ -297,10 +180,7 @@ def test_invalid_archive_stops_before_permit_or_model_call(tmp_path, monkeypatch
 
     monkeypatch.setattr(offline, "_verified_upstream", forbidden)
     with pytest.raises((OSError, ValueError)):
-        analyze_offline(
-            request, 1, datetime.now(UTC) + timedelta(minutes=5), Event(),
-            archive_root=tmp_path, authorize_call=forbidden,
-        )
+        historical_result(request, tmp_path)
 
 
 def test_ticker_reuse_stops_research_before_mixing_issuer_observations(tmp_path, monkeypatch):
@@ -318,10 +198,7 @@ def test_ticker_reuse_stops_research_before_mixing_issuer_observations(tmp_path,
 
     monkeypatch.setattr(offline, "_verified_upstream", forbidden)
     with pytest.raises(ValueError, match="multiple security IDs for TSLA"):
-        analyze_offline(
-            request, 1, datetime.now(UTC) + timedelta(minutes=5), Event(),
-            archive_root=tmp_path, authorize_call=forbidden,
-        )
+        historical_result(request, tmp_path)
 
 
 def test_offline_bound_research_preserves_selection_projection_and_excludes_former_issuer(monkeypatch):
@@ -339,18 +216,13 @@ def test_offline_bound_research_preserves_selection_projection_and_excludes_form
         return digest(snapshot)
 
     monkeypatch.setattr(StablePointInTimeSnapshot, "sha256", property(count_snapshot_digests))
-    authorized = set()
-    result = analyze_offline(
-        request, 1, datetime.now(UTC) + timedelta(minutes=5), Event(),
-        archive_root=archive_root, owner_identity_registry=registry, authorize_call=authorized.add,
-    )
+    result = historical_result(request, archive_root, registry=registry)
     assert digest_calls == 1
     proof = result["metadata"]["provenance"]
     assert result["result_schema_version"] == "0.3"
     assert proof["identity_registry"] == registry
     assert proof["security_bindings"] == request["security_bindings"]
     assert proof["projected_snapshot_sha256"] == screened["snapshot_sha256"]
-    assert len(authorized) == result["metadata"]["llm_calls"]
     assert "fixture-current" in result["reports"]["TSLA"]["market_report"]
     assert "fixture-previous" not in json.dumps(result["reports"])
 
@@ -367,14 +239,10 @@ def test_offline_bound_research_requires_independent_owner_pin(monkeypatch):
     monkeypatch.setattr(offline, "_verified_upstream", forbidden)
     for owner_pin in (None, registry | {"ref": "another-registry.json"}):
         with pytest.raises(ValueError, match="owner-approved identity registry"):
-            analyze_offline(
-                request, 1, datetime.now(UTC) + timedelta(minutes=5), Event(),
-                archive_root=archive_root, owner_identity_registry=owner_pin,
-                authorize_call=forbidden,
-            )
+            historical_result(request, archive_root, registry=owner_pin)
 
 
-def test_offline_bound_listing_without_issuer_observations_uses_no_permit(tmp_path, monkeypatch):
+def test_historical_bound_listing_without_issuer_observations_fails(tmp_path, monkeypatch):
     examples = Path(__file__).resolve().parents[1] / "examples/selection"
     selection = json.loads((examples / "identity-request.json").read_bytes())
     registry = selection["identity_registry"]
@@ -392,7 +260,4 @@ def test_offline_bound_listing_without_issuer_observations_uses_no_permit(tmp_pa
 
     monkeypatch.setattr(offline, "_verified_upstream", forbidden)
     with pytest.raises(ValueError, match="available issuer observation"):
-        analyze_offline(
-            request, 1, datetime.now(UTC) + timedelta(minutes=5), Event(),
-            archive_root=tmp_path, owner_identity_registry=registry, authorize_call=forbidden,
-        )
+        historical_result(request, tmp_path, registry=registry)

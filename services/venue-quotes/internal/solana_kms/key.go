@@ -28,6 +28,7 @@ const (
 var (
 	kmsKeyResource = regexp.MustCompile(`^key/([0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})$`)
 	accountID      = regexp.MustCompile(`^[0-9]{12}$`)
+	regionName     = regexp.MustCompile(`^[a-z]{2}(?:-[a-z0-9]+)+-[1-9][0-9]*$`)
 )
 
 // API is the subset of the AWS SDK client needed on the signing host.
@@ -42,15 +43,26 @@ type Key struct {
 	public ed25519.PublicKey
 }
 
-// Open pins both an immutable key ARN and the public key from verified policy.
-func Open(ctx context.Context, client API, keyARN string, expected ed25519.PublicKey) (*Key, error) {
+// ValidateIdentity checks a pinned key's configuration without calling AWS.
+func ValidateIdentity(keyARN string, expected ed25519.PublicKey) (region string, err error) {
 	parsed, err := arn.Parse(keyARN)
 	point, pointErr := new(edwards25519.Point).SetBytes(expected)
-	if client == nil || err != nil || parsed.Partition != "aws" || parsed.Service != "kms" ||
-		parsed.Region == "" || !accountID.MatchString(parsed.AccountID) || !kmsKeyResource.MatchString(parsed.Resource) ||
+	if err != nil || parsed.Partition != "aws" || parsed.Service != "kms" ||
+		!regionName.MatchString(parsed.Region) || !accountID.MatchString(parsed.AccountID) || !kmsKeyResource.MatchString(parsed.Resource) ||
 		pointErr != nil || !bytes.Equal(point.Bytes(), expected) ||
 		new(edwards25519.Point).MultByCofactor(point).Equal(edwards25519.NewIdentityPoint()) == 1 {
-		return nil, errors.New("invalid KMS key ARN or expected Ed25519 public key")
+		return "", errors.New("invalid KMS key ARN or expected Ed25519 public key")
+	}
+	return parsed.Region, nil
+}
+
+// Open pins both an immutable key ARN and the public key from verified policy.
+func Open(ctx context.Context, client API, keyARN string, expected ed25519.PublicKey) (*Key, error) {
+	if client == nil {
+		return nil, errors.New("missing KMS client")
+	}
+	if _, err := ValidateIdentity(keyARN, expected); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()

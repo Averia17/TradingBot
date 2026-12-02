@@ -13,14 +13,14 @@ dependencies = [
     "pandas>=3.0,<4",
     "pydantic>=2.10,<3",
     "stockstats>=0.6.9,<0.7",
+    "yfinance>=1.7.0,<2",
 ]
 
 [project.optional-dependencies]
 evaluation = ["nautilus_trader==1.231.0"]
 
 [dependency-groups]
-dev = ["pytest>=8,<10", "ruff>=0.12", "pytest-subtests>=0.13"]
-legacy-analysis = ["tradingagents==0.7.1"]
+dev = ["curl-cffi>=0.16.3,<0.17", "pytest>=8,<10", "ruff>=0.12"]
 paper = ["pandas", "pydantic", "stockstats"]
 
 [project.scripts]
@@ -31,12 +31,6 @@ packages = ["tradingbot"]
 
 [tool.hatch.build.targets.sdist]
 include = ["/tradingbot"]
-
-[tool.uv]
-default-groups = ["dev", "legacy-analysis"]
-
-[tool.uv.sources]
-tradingagents = {path = "vendor/trading-agents", editable = true}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

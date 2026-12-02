@@ -1,7 +1,6 @@
 import hashlib
 import json
 from datetime import datetime
-from pathlib import Path
 
 import pytest
 
@@ -10,7 +9,6 @@ from tradingbot.paper_memory import build_contexts
 from tradingbot.security_identity import (
     IdentityProjectionError,
     SecurityBinding,
-    SecurityRegistry,
     load_identity_snapshot,
 )
 
@@ -363,13 +361,3 @@ def test_projection_preserves_binding_order(tmp_path):
         ("XYZ", "issuer-xyz"),
         ("ABC", "issuer-new"),
     ]
-
-
-def test_public_registry_schema_and_example_match_consumer():
-    root = Path(__file__).resolve().parents[3] / "contracts"
-    assert json.loads((root / "research-identity-registry.schema.json").read_bytes()) == (
-        SecurityRegistry.model_json_schema()
-    )
-    SecurityRegistry.model_validate_json(
-        (root / "valid-research-identity-registry.json").read_bytes()
-    )

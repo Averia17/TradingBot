@@ -20,7 +20,7 @@ import (
 	"tradingbot/trading-api/internal/paper_workflow"
 )
 
-func follow(ctx context.Context, dsn string, args []string, output io.Writer) error {
+func follow(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("paper follow", flag.ContinueOnError)
 	requestPath := flags.String("request", "", "path to a bound paper application request")
 	policyPath := flags.String("policy", "", "path to owner paper risk policy JSON")
@@ -45,7 +45,7 @@ func follow(ctx context.Context, dsn string, args []string, output io.Writer) er
 	if err := checkOwnerPolicy(*policyPath, input.SnapshotContext.Policy); err != nil {
 		return err
 	}
-	research, paper, closeServices, err := openPaperServices(ctx, dsn)
+	research, paper, closeServices, err := openPaperServices()
 	if err != nil {
 		return err
 	}

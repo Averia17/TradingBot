@@ -877,25 +877,3 @@ def _run_replay(
         return result
     finally:
         engine.dispose()
-
-
-def synthetic_probe() -> dict:
-    ready = datetime(2026, 10, 2, 13, 29, tzinfo=UTC)
-    observed = datetime(2026, 10, 2, 13, 30, tzinfo=UTC)
-    expiry = datetime(2026, 10, 2, 13, 31, tzinfo=UTC)
-    quantities = {"TSLA": 1, "NVDA": 2}
-    fixture = Replay(
-        schema_version=REPLAY_VERSION,
-        source_mode="synthetic_fixture",
-        starting_cash_usd="1000.00",
-        commission_bps=0,
-        quotes=tuple(
-            Quote(symbol, observed, observed, "99.99", "100.00", 1000, 1000)
-            for symbol in quantities
-        ),
-        orders=tuple(
-            Order(symbol, symbol, "BUY", quantity, ready, expiry)
-            for symbol, quantity in quantities.items()
-        ),
-    )
-    return run_replay(fixture)

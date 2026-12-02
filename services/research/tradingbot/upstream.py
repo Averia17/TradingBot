@@ -1,26 +1,22 @@
 """Clean upstream checkouts and tested release promotion; never used during trading."""
 
 import argparse
-import ast
 import contextlib
 import json
 import os
 import re
 import subprocess
 import sys
-import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
-from itertools import chain
 from pathlib import Path
 from uuid import uuid4
 
-SUPPORTED = {"trading-agents": "tradingagents", "nautilus-trader": "nautilus_trader"}
+SUPPORTED = {"nautilus-trader": "nautilus_trader"}
 TRADING_AGENTS_URL = "https://github.com/TauricResearch/TradingAgents.git"
 EXPECTED_URLS = {
-    "trading-agents": TRADING_AGENTS_URL,
     "nautilus-trader": "https://github.com/nautechsystems/nautilus_trader.git",
 }
 STABLE_TAG = re.compile(r"v?(\d+\.\d+\.\d+)")
@@ -31,13 +27,14 @@ class UpstreamError(RuntimeError):
     pass
 
 
-def _git(
-    checkout: Path, *args: str, missing_ok: bool = False, timeout: int | None = None
-) -> str:
+def _git(checkout: Path, *args: str, missing_ok: bool = False, timeout: int | None = None) -> str:
     try:
         result = subprocess.run(
             ["git", "-C", str(checkout), *args],
-            capture_output=True, text=True, check=False, timeout=timeout,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise UpstreamError(f"Git operation timed out ({' '.join(args)})") from exc
@@ -109,18 +106,8 @@ def _verify_repo(root: Path, repo: dict) -> None:
         raise UpstreamError(f"HEAD differs from approved lock: {repo['name']}; no reset performed")
 
 
-def _repositories(root: Path, distribution: str | None) -> list[dict]:
-    repositories = [
-        repo for repo in _manifest(root)["repositories"]
-        if distribution is None or SUPPORTED[repo["name"]] == distribution
-    ]
-    if distribution is not None and not repositories:
-        raise UpstreamError(f"Unknown upstream distribution: {distribution}")
-    return repositories
-
-
-def verify(root: Path, *, distribution: str | None = None) -> list[dict]:
-    repositories = _repositories(root, distribution)
+def verify(root: Path) -> list[dict]:
+    repositories = _manifest(root)["repositories"]
     for repo in repositories:
         _verify_repo(root, repo)
     return repositories
@@ -143,9 +130,9 @@ def _exclusive(root: Path):
         path.unlink()
 
 
-def bootstrap(root: Path, *, distribution: str | None = None) -> None:
+def bootstrap(root: Path) -> None:
     with _exclusive(root):
-        for repo in _repositories(root, distribution):
+        for repo in _manifest(root)["repositories"]:
             checkout = _checkout(root, repo)
             if not checkout.exists():
                 checkout.parent.mkdir(parents=True, exist_ok=True)
@@ -219,90 +206,13 @@ def _candidate(root: Path, repo: dict, tag: str) -> str:
     return candidate
 
 
-def _package_version(checkout: Path, commit: str) -> str | None:
-    if not _git(checkout, "ls-tree", "--name-only", commit, "--", "pyproject.toml"):
-        return None
-    metadata = tomllib.loads(_git(checkout, "show", f"{commit}:pyproject.toml"))
-    project = metadata.get("project", {})
-    if project.get("name") != SUPPORTED["trading-agents"]:
-        return None
-    if "version" in project:
-        return project["version"]
-    # Actual TradingAgents v0.6.0 uses setuptools dynamic attr metadata.
-    # Read its constant via AST: importing upstream here could load user .env or
-    # execute changed code before the candidate compatibility gate.
-    declaration = metadata.get("tool", {}).get("setuptools", {}).get("dynamic", {})
-    if "version" in project.get("dynamic", []) and declaration.get("version") == {
-        "attr": "tradingagents.__version__"
-    }:
-        tree = ast.parse(_git(checkout, "show", f"{commit}:tradingagents/__init__.py"))
-        for node in tree.body:
-            if isinstance(node, ast.Assign) and any(
-                isinstance(target, ast.Name) and target.id == "__version__"
-                for target in node.targets
-            ):
-                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                    return node.value.value
-    raise UpstreamError("TradingAgents version metadata changed; update metadata adapter")
-
-
-def _version_key(tag: str) -> tuple[int, ...]:
-    return tuple(map(int, _version(tag).split(".")))
-
-
-def _newer_release_tags(current: str) -> list[str]:
-    url = _github_releases_url(TRADING_AGENTS_URL)
-    current_version = _version_key(current)
-    page_size = 100
-    page = 1
-    tags = set()
-    while True:
-        releases = _fetch_json(f"{url}?per_page={page_size}&page={page}")
-        if not isinstance(releases, list):
-            raise UpstreamError("GitHub releases API did not return a list")
-        for release in releases:
-            if not isinstance(release, dict) or not isinstance(release.get("tag_name"), str):
-                raise UpstreamError("GitHub releases API returned an invalid release entry")
-            tag = release["tag_name"]
-            if release.get("draft") or release.get("prerelease") or not STABLE_TAG.fullmatch(tag):
-                continue
-            if _version_key(tag) > current_version:
-                tags.add(tag)
-        if len(releases) < page_size:
-            return sorted(tags, key=lambda tag: (_version_key(tag), tag), reverse=True)
-        page += 1
-
-
-def _python_candidate(root: Path, repo: dict, tag: str) -> str | None:
-    commit = _candidate(root, repo, tag)
-    version = _package_version(_checkout(root, repo), commit)
-    if version is None:
-        return None
-    if version != _version(tag):
-        raise UpstreamError(f"Release {tag} and TradingAgents Python package version {version} disagree")
-    return commit
-
-
 def _resolve_candidate(
     root: Path, repo: dict, tag: str | None, expected_commit: str | None
 ) -> tuple[str, str]:
     if expected_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_commit):
         raise UpstreamError("Invalid expected commit SHA")
-    if repo["name"] == "trading-agents":
-        tags = (tag,) if tag is not None else chain(_newer_release_tags(repo["ref"]), (repo["ref"],))
-        for release_tag in tags:
-            commit = _python_candidate(root, repo, release_tag)
-            if commit is not None:
-                tag = release_tag
-                break
-        else:
-            raise UpstreamError(
-                f"Release {tag or repo['ref']} has no tradingagents Python package. "
-                "Choose a Python release tag."
-            )
-    else:
-        tag = tag or latest_release(repo)
-        commit = _candidate(root, repo, tag)
+    tag = tag or latest_release(repo)
+    commit = _candidate(root, repo, tag)
     if expected_commit is not None and commit != expected_commit:
         raise UpstreamError("Candidate differs from expected commit; refusing changed release")
     return tag, commit
@@ -323,7 +233,7 @@ def _pin_dependency(root: Path, repo: dict, version: str) -> None:
 def _checks(root: Path, run: Runner) -> None:
     prefix = ["uv", "run", "--frozen", "--extra", "evaluation"]
     run(["uv", "pip", "check"], root)
-    run([*prefix, "tradingbot", "doctor", "--legacy-python"], root)
+    run([*prefix, "tradingbot", "doctor"], root)
     run([*prefix, "ruff", "check", "tradingbot", "tests", "scripts"], root)
     run([*prefix, "pytest", "tests", "--junitxml=runtime/verification/ours.xml"], root)
     run(["uv", "build", "--no-sources"], root)
@@ -363,10 +273,6 @@ def update(
         previous_head = repo["source_commit"]
         previous_branch = _git(checkout, "branch", "--show-current")
         sync = ["uv", "sync", "--frozen", "--extra", "evaluation"]
-        if name == "trading-agents":
-            # Git can change the dynamic __version__ without touching the upstream pyproject.
-            # An editable install must rebuild its metadata on upgrade and rollback.
-            sync.extend(["--reinstall-package", SUPPORTED[name]])
         try:
             _git(checkout, "switch", "--no-overwrite-ignore", "--detach", candidate)
             _pin_dependency(root, repo, _version(tag))
@@ -427,7 +333,7 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
     root = root or Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["bootstrap", "verify", "check", "update"])
-    parser.add_argument("--repo", choices=list(SUPPORTED), default="trading-agents")
+    parser.add_argument("--repo", choices=list(SUPPORTED), default="nautilus-trader")
     parser.add_argument(
         "--ref", help="Explicit stable release tag; otherwise discover the latest runtime release"
     )

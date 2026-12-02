@@ -18,9 +18,9 @@ WORKDIR /opt/tradingbot
 ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy GIT_TERMINAL_PROMPT=0
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-group legacy-analysis --no-install-project
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-install-project
 COPY tradingbot ./tradingbot
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-group legacy-analysis
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev
 COPY --from=research-worker-engine /usr/local/bin/node /usr/local/bin/node
 COPY --from=research-worker-engine /opt/tradingbot/vendor/ ./vendor/
 RUN <<'SH'
@@ -44,10 +44,10 @@ print(json.dumps({
     "compiled_dist_sha256": upstream.compiled_dist_sha256,
     "node_version": upstream.node_version,
     "adapter_contract": ADAPTER_CONTRACT,
-    "research_job_schema_version": "0.1",
-    "research_job_schema_versions": ["0.1", "0.2", "0.3"],
-    "research_result_schema_version": "0.2",
-    "research_result_schema_versions": ["0.2", "0.3", "0.4"],
+    "research_job_schema_version": "0.3",
+    "research_job_schema_versions": ["0.3"],
+    "research_result_schema_version": "0.4",
+    "research_result_schema_versions": ["0.4"],
     "research_job_call_budget": True,
 }, sort_keys=True))
 PY

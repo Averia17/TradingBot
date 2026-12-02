@@ -1,0 +1,152 @@
+package jobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type RefreshJob struct {
+	JobID  string
+	Status string
+}
+
+type RefreshInput struct {
+	CreateJob
+	MarketAsOf time.Time
+}
+
+type PortfolioRefreshReceipt struct {
+	Job        Job
+	Result     Result
+	SnapshotAt time.Time
+	MarketAsOf time.Time
+}
+
+// StartPortfolioRefresh commits a research-only job and its request binding
+// together. A nil input checks for a replay or an active job before the caller
+// reads Accounts and the market archive.
+func (s *Store) StartPortfolioRefresh(ctx context.Context, accountID, registrySHA, requestID string, input *RefreshInput,
+	maxSnapshotAge time.Duration) (RefreshJob, error) {
+	if !paperDispatchUUID.MatchString(accountID) || !paperDispatchUUID.MatchString(requestID) ||
+		!registryDigest.MatchString(registrySHA) || maxSnapshotAge <= 0 {
+		return RefreshJob{}, ErrConflict
+	}
+	tx, err := s.beginWrite(ctx)
+	if err != nil {
+		return RefreshJob{}, err
+	}
+	defer rollback(tx)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 737298))", accountID); err != nil {
+		return RefreshJob{}, err
+	}
+	var job RefreshJob
+	var replayRegistry string
+	err = tx.QueryRow(ctx, `SELECT j.id::text, j.status, j.identity_registry_sha256
+		FROM research_portfolio_refresh p JOIN research_jobs j ON j.id=p.job_id
+		WHERE p.account_id=$1 AND p.request_id=$2`, accountID, requestID).
+		Scan(&job.JobID, &job.Status, &replayRegistry)
+	if err == nil {
+		if replayRegistry != registrySHA {
+			return RefreshJob{}, ErrConflict
+		}
+		return job, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return RefreshJob{}, err
+	}
+	var snapshotAt, marketAsOf time.Time
+	err = tx.QueryRow(ctx, `SELECT j.id::text, j.status, p.snapshot_at, p.market_as_of
+		FROM research_portfolio_refresh p JOIN research_jobs j ON j.id=p.job_id
+		WHERE p.account_id=$1 AND j.identity_registry_sha256=$2 AND j.status IN ('queued','leased')
+			AND p.snapshot_at > clock_timestamp() - make_interval(secs => $3)
+		ORDER BY p.snapshot_at DESC, j.id DESC LIMIT 1`, accountID, registrySHA, maxSnapshotAge.Seconds()).
+		Scan(&job.JobID, &job.Status, &snapshotAt, &marketAsOf)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if input == nil {
+			return RefreshJob{}, ErrNotFound
+		}
+		job, snapshotAt, err = insertPortfolioRefreshJob(ctx, tx, *input, registrySHA, maxSnapshotAge)
+		marketAsOf = input.MarketAsOf
+	}
+	if err != nil {
+		return RefreshJob{}, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO research_portfolio_refresh (account_id, request_id, job_id, snapshot_at, market_as_of)
+		VALUES ($1,$2,$3,$4,$5)`, accountID, requestID, job.JobID, snapshotAt, marketAsOf); err != nil {
+		return RefreshJob{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RefreshJob{}, err
+	}
+	return job, nil
+}
+
+func insertPortfolioRefreshJob(ctx context.Context, tx pgx.Tx, input RefreshInput, registrySHA string,
+	maxSnapshotAge time.Duration) (RefreshJob, time.Time, error) {
+	scope, err := researchClaimScope(input.Request)
+	var snapshot struct {
+		AsOf time.Time `json:"as_of"`
+	}
+	if err != nil || scope != (claimScope{registrySHA, ProviderAnalysisMode}) ||
+		input.PaperDispatch != nil || json.Unmarshal(input.Snapshot, &snapshot) != nil || snapshot.AsOf.IsZero() ||
+		input.MarketAsOf.IsZero() || input.MarketAsOf.After(snapshot.AsOf) {
+		return RefreshJob{}, time.Time{}, ErrConflict
+	}
+	var now time.Time
+	if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
+		return RefreshJob{}, time.Time{}, err
+	}
+	if snapshot.AsOf.After(now) || !snapshot.AsOf.Add(maxSnapshotAge).After(now) {
+		return RefreshJob{}, time.Time{}, ErrAdmissionDeadline
+	}
+	job, created, err := insertJob(ctx, tx, input.CreateJob, scope, false, nil)
+	if err == nil && !created {
+		err = ErrConflict
+	}
+	return RefreshJob{JobID: job.ID, Status: job.Status}, snapshot.AsOf, err
+}
+
+// GetPortfolioRefresh allows lookup of a refresh receipt only within the
+// configured account and registry. Completed payloads come from the job result
+// for this exact receipt.
+func (s *Store) GetPortfolioRefresh(ctx context.Context, accountID, registrySHA, jobID string) (Job, Result, time.Time, error) {
+	if !paperDispatchUUID.MatchString(accountID) || !paperDispatchUUID.MatchString(jobID) || !registryDigest.MatchString(registrySHA) {
+		return Job{}, Result{}, time.Time{}, ErrNotFound
+	}
+	var receipt PortfolioRefreshReceipt
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		var marketAsOf, snapshotAt time.Time
+		err := tx.QueryRow(ctx, `SELECT p.market_as_of, p.snapshot_at
+			FROM research_jobs j JOIN research_portfolio_refresh p ON p.job_id=j.id
+			WHERE j.id=$1 AND j.identity_registry_sha256=$2 AND j.analysis_mode=$3 AND p.account_id=$4
+			LIMIT 1`, jobID, registrySHA, ProviderAnalysisMode, accountID).Scan(&marketAsOf, &snapshotAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		receipt, err = readPortfolioRefreshReceipt(ctx, tx, jobID, snapshotAt, marketAsOf)
+		return err
+	})
+	return receipt.Job, receipt.Result, receipt.MarketAsOf, err
+}
+
+func readPortfolioRefreshReceipt(ctx context.Context, tx pgx.Tx, jobID string, snapshotAt, marketAsOf time.Time) (PortfolioRefreshReceipt, error) {
+	inputs, err := readJobInputs(ctx, tx, jobID)
+	if err != nil {
+		return PortfolioRefreshReceipt{}, err
+	}
+	if !inputs.snapshotAt.Equal(snapshotAt) || marketAsOf.IsZero() || marketAsOf.After(snapshotAt) {
+		return PortfolioRefreshReceipt{}, errors.New("portfolio refresh snapshot does not match research job")
+	}
+	receipt := PortfolioRefreshReceipt{Job: inputs.Job, SnapshotAt: inputs.snapshotAt, MarketAsOf: marketAsOf.UTC()}
+	if receipt.Job.Status == "completed" {
+		receipt.Result, err = readResult(tx.QueryRow(ctx, selectResult, jobID))
+	}
+	return receipt, err
+}

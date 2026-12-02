@@ -2,7 +2,6 @@ package outbox
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -11,15 +10,9 @@ import (
 	"github.com/goware/pgqueue"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-
-	"tradingbot/trade-events/internal/fill_event"
 )
 
-const queueName = "trade-filled-v1"
-
 var ErrConflict = errors.New("trade event ID already exists with different contents")
-
-var publishJob = publishJobSpec[fill_event.Event](queueName)
 
 func publishJobSpec[T any](queueName string) pgqueue.JobSpec[T] {
 	return pgqueue.JobSpec[T]{
@@ -98,24 +91,10 @@ func (o *Outbox) Requeue(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	if task.Queue != queueName && task.Queue != paperQueueName && task.Queue != paperAccountQueue {
+	if task.Queue != paperQueueName && task.Queue != paperAccountQueue {
 		return pgqueue.ErrTaskNotFound
 	}
 	return o.queue.Enable(ctx, id)
-}
-
-// EnqueueTx is called after the authoritative fill write in the caller's pgx
-// transaction. The caller must roll back that transaction if this call fails.
-func (o *Outbox) EnqueueTx(ctx context.Context, tx pgx.Tx, event fill_event.Event) (int64, error) {
-	event.FilledAt = event.FilledAt.UTC()
-	if err := event.Validate(); err != nil {
-		return 0, fmt.Errorf("validate confirmed fill event: %w", err)
-	}
-	payload, err := json.Marshal(event)
-	if err != nil {
-		return 0, fmt.Errorf("encode confirmed fill event: %w", err)
-	}
-	return enqueueExactTask(ctx, tx, queueName, event.ID, payload)
 }
 
 // The pgqueue enqueue API always looks up the ID after a deduplicated insert.

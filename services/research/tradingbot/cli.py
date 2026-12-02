@@ -63,15 +63,11 @@ def analyze(args):
         raise ValueError("use unique uppercase US equity symbols")
     if args.output.exists():
         raise FileExistsError("run output already exists; choose a new path")
-    from tradingbot.adapters.tradingagents import (
-        create_portfolio_model,
-        create_runtime,
-        research_config,
-        usage_model_identities,
-    )
+    from tradingbot.adapters.tradingagents import create_runtime
+    from tradingbot.adapters.tradingagents_worker import configured_runtime
     from tradingbot.budget import CallBudget, capture_usage
     from tradingbot.prepared_analysis import load_prepared_reports
-    from tradingbot.research import collect_reports, create_decisions
+    from tradingbot.research import create_decisions
 
     overrides = json.loads(args.config.read_text(encoding="utf-8-sig")) if args.config else None
     if (args.data_archive is None) != (args.data_sha256 is None):
@@ -80,29 +76,25 @@ def analyze(args):
     if args.data_archive is not None:
         snapshot, reports = load_prepared_reports(args.data_archive, args.data_sha256, book, symbols)
     budget = CallBudget(args.max_calls)
-    runtime_path = args.output.parent / "upstream-runtime"
+    runtime = create_runtime(overrides, budget=budget)
+    upstream = configured_runtime()
     with capture_usage(args.usage_output, budget, "provider_reported"):
         if snapshot is None:
-            runtime = create_runtime(runtime_path, overrides, callbacks=[budget])
-            config = runtime.config
-        else:
-            config = research_config(runtime_path, overrides)
-        budget.configure_identities(usage_model_identities(config))
-        if snapshot is None:
             with budget.role("research"):
-                reports = collect_reports(runtime.adapter, symbols, date, book)
+                reports = runtime.collect_reports(symbols, date, book)
         with budget.role("portfolio_allocator"):
-            model = create_portfolio_model(config, callbacks=[budget])
-            batch = create_decisions(model, reports, book)
+            batch = create_decisions(runtime, reports, book)
     metadata = budget.summary() | {
         "source_mode": "upstream_date_research",
         "analysis_date": date,
         "models": {
-            key: config[key] for key in ("llm_provider", "quick_think_llm", "deep_think_llm")
-        } | {"reasoning_effort": config.get("openai_reasoning_effort")},
+            key: runtime.config[key] for key in ("llm_provider", "quick_think_llm", "deep_think_llm")
+        } | {"reasoning_effort": runtime.config["openai_reasoning"]},
         "config_sha256": hashlib.sha256(
-            json.dumps(config, sort_keys=True, default=str).encode()
+            json.dumps({"config": runtime.config, "routes": runtime.routes}, sort_keys=True).encode()
         ).hexdigest(),
+        "upstream_version": upstream.version,
+        "upstream_sha": upstream.commit,
         "intraday_pit_verified": False,
         "alpha_measured": False,
     }
@@ -173,6 +165,7 @@ def _serve_worker(args) -> None:
             archive_root=args.archive_root,
             identity_registry=registry,
             provider_config=provider_config,
+            worker_token=os.getenv("TRADINGBOT_RESEARCH_WORKER_TOKEN"),
         )
     finally:
         for signum, handler in handlers.items():
@@ -182,37 +175,35 @@ def _serve_worker(args) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    demo = commands.add_parser("demo", help="Offline synthetic fixture; no API calls")
-    demo.add_argument(
-        "--output",
-        type=Path,
-        default=Path("runtime") / f"demo-{datetime.now(UTC):%Y%m%d-%H%M%S-%f}",
-    )
     schema = commands.add_parser("schema", help="Export the exact research JSON contract")
     schema.add_argument("--output", type=Path, required=True)
     schema.add_argument(
         "--document", choices=("decision-batch", "llm-usage", "perp-screen"),
         default="decision-batch",
     )
-    doctor = commands.add_parser("doctor", help="Verify the pinned worker without credentials")
-    doctor.add_argument("--legacy-python", action="store_true", help="Verify the legacy analysis tools")
+    commands.add_parser("doctor", help="Verify the pinned worker without credentials")
     commands.add_parser("provider-login", help="Sign in the worker's pinned ChatGPT provider")
-    commands.add_parser(
-        "probe-engine", help="Nautilus synthetic cash/positions compatibility probe"
-    )
-    worker = commands.add_parser("worker", help="Poll Trading API for research (offline by default)")
+    worker = commands.add_parser("worker", help="Poll Trading API for prepared-provider research")
     worker.add_argument("--control-url", default="http://127.0.0.1:8080", help="Trading API origin")
     worker.add_argument("--worker-id", help="Worker identity (generated by default)")
     worker.add_argument(
         "--archive-root",
         type=Path,
+        default=os.getenv("TRADINGBOT_RESEARCH_ARCHIVE_ROOT") or None,
         help="Require verified local data manifests under this directory",
     )
-    worker.add_argument("--identity-registry-ref", help="Owner-approved archive-relative registry")
-    worker.add_argument("--identity-registry-sha256", help="Owner-approved registry SHA-256")
+    worker.add_argument(
+        "--identity-registry-ref", default=os.getenv("TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF") or None,
+        help="Owner-approved archive-relative registry",
+    )
+    worker.add_argument(
+        "--identity-registry-sha256", default=os.getenv("TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256") or None,
+        help="Owner-approved registry SHA-256",
+    )
     worker.add_argument(
         "--provider-config", type=Path,
-        help="Enable prepared-provider jobs with an owner-approved model configuration",
+        default=os.getenv("TRADINGBOT_RESEARCH_PROVIDER_CONFIG") or None,
+        help="Owner-approved model configuration",
     )
     worker.add_argument(
         "--poll-interval", type=float, default=1, help="Polling interval in seconds"
@@ -294,7 +285,6 @@ def main(argv=None) -> int:
     perp = commands.add_parser("perp-research", help="Select a perpetual entry for research")
     perp.add_argument("--study", type=Path, required=True)
     perp.add_argument("--screen-binary", type=Path, required=True)
-    perp.add_argument("--fixture-forecast", type=Path, help="Scripted forecast for synthetic input")
     perp.add_argument("--config", type=Path)
     perp.add_argument("--max-calls", type=int, choices=range(1, 65), default=64, metavar="1-64")
     perp.add_argument("--usage-output", type=Path)
@@ -328,31 +318,22 @@ def main(argv=None) -> int:
                     components[name] = version(name)
                 except PackageNotFoundError:
                     components[name] = "not installed"
-            if args.legacy_python:
-                from tradingbot.adapters.tradingagents import check_compatibility
+            from tradingbot.tradingagents_worker_runtime import (
+                ADAPTER_CONTRACT,
+                verify_worker_runtime,
+            )
 
-                adapter = check_compatibility()
-            else:
-                from tradingbot.tradingagents_worker_runtime import (
-                    ADAPTER_CONTRACT,
-                    verify_worker_runtime,
-                )
-
-                runtime = verify_worker_runtime()
-                adapter = {
-                    "compatible": True,
-                    "adapter_contract": ADAPTER_CONTRACT,
-                    "version": runtime.version,
-                    "source_commit": runtime.commit,
-                    "node_version": runtime.node_version,
-                }
+            runtime = verify_worker_runtime()
+            adapter = {
+                "compatible": True,
+                "adapter_contract": ADAPTER_CONTRACT,
+                "version": runtime.version,
+                "source_commit": runtime.commit,
+                "node_version": runtime.node_version,
+            }
             components["tradingagents"] = adapter["version"]
             components["tradingagents_adapter"] = adapter
             print(json.dumps(components, indent=2))
-        elif args.command == "probe-engine":
-            from tradingbot.nautilus_probe import run_synthetic_probe
-
-            print(json.dumps(run_synthetic_probe(), indent=2))
         elif args.command == "perp-research":
             from tradingbot.perp_research import run_perp_research
 
@@ -409,19 +390,7 @@ def main(argv=None) -> int:
                 "records": len(archive["records"]),
             }))
         else:
-            if args.command == "demo":
-                from tradingbot.demo import demo_batch
-
-                batch, reports, book = demo_batch()
-                save_run(
-                    args.output,
-                    batch,
-                    reports,
-                    book,
-                    {"source_mode": "synthetic_fixture", "llm_calls": 0, "alpha_measured": False},
-                )
-            else:
-                batch = analyze(args)
+            batch = analyze(args)
             print(batch.model_dump_json(indent=2))
             print(f"Artifacts: {args.output.resolve()}", file=sys.stderr)
     except (UpstreamCompatibilityError, UpstreamError) as exc:

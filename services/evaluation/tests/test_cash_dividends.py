@@ -1,9 +1,6 @@
-from datetime import UTC, datetime
-
 import pytest
+from service import command, output, replay_file
 from test_replay import order, quote, replay_input
-
-from tradingbot_evaluation.replay import load_replay, run_replay
 
 
 def at(seconds):
@@ -21,8 +18,8 @@ def dividend(**changes):
     } | changes
 
 
-def test_native_cash_credit_uses_shares_held_at_entitlement_after_position_is_sold():
-    fixture = load_replay(
+def test_native_cash_credit_uses_shares_held_at_entitlement_after_position_is_sold(tmp_path):
+    data = (
         replay_input(
             quotes=[
                 quote("TSLA", 12, "99.00", "100.00"),
@@ -36,7 +33,7 @@ def test_native_cash_credit_uses_shares_held_at_entitlement_after_position_is_so
             cash_dividends=[dividend()],
         )
     )
-    result = run_replay(fixture)
+    result = output("replay", replay_file(tmp_path, data))
     assert [(fill["price_usd"], fill["commission_usd"]) for fill in result["fills"]] == [
         ("100.00", "2.00"),
         ("110.00", "2.20"),
@@ -51,9 +48,8 @@ def test_native_cash_credit_uses_shares_held_at_entitlement_after_position_is_so
     assert event["status"] == "paid"
 
 
-def test_boundary_precedes_equal_time_fill_and_native_cash_is_available_at_payment():
-    result = run_replay(
-        load_replay(
+def test_boundary_precedes_equal_time_fill_and_native_cash_is_available_at_payment(tmp_path):
+    data = (
             replay_input(
                 starting_cash_usd="100.00",
                 commission_bps=0,
@@ -69,8 +65,8 @@ def test_boundary_precedes_equal_time_fill_and_native_cash_is_available_at_payme
                 ],
                 cash_dividends=[dividend()],
             )
-        )
     )
+    result = output("replay", replay_file(tmp_path, data))
     assert {fill["intent_id"] for fill in result["fills"]} == {
         "before_record",
         "on_record",
@@ -81,8 +77,8 @@ def test_boundary_precedes_equal_time_fill_and_native_cash_is_available_at_payme
     assert result["cash_dividend_events"][0]["entitled_shares"] == "1"
 
 
-def test_pending_dividend_has_no_cash_until_the_explicit_later_horizon():
-    fixture = load_replay(
+def test_pending_dividend_has_no_cash_until_the_explicit_later_horizon(tmp_path):
+    data = (
         replay_input(
             commission_bps=0,
             quotes=[quote("TSLA", 12, "99.00", "100.00"), quote("TSLA", 14, "99.00", "100.00")],
@@ -95,11 +91,12 @@ def test_pending_dividend_has_no_cash_until_the_explicit_later_horizon():
             ],
         )
     )
-    pending = run_replay(fixture)
+    fixture = replay_file(tmp_path, data)
+    pending = output("replay", fixture)
     assert pending["ending_cash_usd"] == "900.00"
     assert pending["simulated_dividend_cash_usd"] == "0.00"
     assert [event["status"] for event in pending["cash_dividend_events"]] == ["pending_payment"]
-    paid = run_replay(fixture, through=datetime(2026, 10, 2, 13, 30, 16, tzinfo=UTC))
+    paid = output("replay", fixture, "--through", at(16))
     assert paid["ending_cash_usd"] == "901.37"
     assert paid["simulated_dividend_cash_usd"] == "1.37"
     assert [event["action_id"] for event in paid["cash_dividend_events"]] == ["TSLA-dividend"]
@@ -116,6 +113,6 @@ def test_pending_dividend_has_no_cash_until_the_explicit_later_horizon():
         [dividend(), dividend()],
     ],
 )
-def test_invalid_or_ambiguous_cash_dividend_records_are_rejected(events):
-    with pytest.raises(ValueError):
-        load_replay(replay_input(cash_dividends=events))
+def test_invalid_or_ambiguous_cash_dividend_records_are_rejected(tmp_path, events):
+    result = command("replay", replay_file(tmp_path, replay_input(cash_dividends=events)))
+    assert result.returncode == 2

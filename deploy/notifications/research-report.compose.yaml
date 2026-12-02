@@ -1,0 +1,30 @@
+services:
+  research-report-gateway:
+    profiles: [analytics]
+    image: nginx:stable-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    entrypoint: [nginx, -c, /etc/nginx/research-report.conf, -g, 'daemon off;']
+    user: '101:101'
+    configs:
+      - source: research-report-gateway
+        target: /etc/nginx/research-report.conf
+    networks: [analytics-api, research-local-api]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  notifications:
+    environment:
+      TRADINGBOT_TELEGRAM_RESEARCH_URL: http://research-report-gateway:8080
+    depends_on:
+      research-report-gateway:
+        condition: service_started
+
+configs:
+  research-report-gateway:
+    file: ./research-report.nginx.conf
+
+networks:
+  research-local-api:
+    external: true
+    name: ${TRADINGBOT_RESEARCH_LOCAL_API_NETWORK:-tradingbot-research_local-api}

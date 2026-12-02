@@ -13,7 +13,7 @@ import (
 	"tradingbot/trading-api/internal/paper_workflow"
 )
 
-func apply(ctx context.Context, dsn string, args []string, output io.Writer, clock func() time.Time) error {
+func apply(ctx context.Context, args []string, output io.Writer, clock func() time.Time) error {
 	flags := flag.NewFlagSet("paper apply", flag.ContinueOnError)
 	policyPath := flags.String("policy", "", "path to owner paper risk policy JSON")
 	requestPath := flags.String("request", "", "path to the research decision application request JSON")
@@ -39,7 +39,7 @@ func apply(ctx context.Context, dsn string, args []string, output io.Writer, clo
 			return fmt.Errorf("read paper quote: %w", err)
 		}
 	}
-	research, store, closeServices, err := openPaperServices(ctx, dsn)
+	research, store, closeServices, err := openPaperServices()
 	if err != nil {
 		return err
 	}

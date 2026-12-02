@@ -31,7 +31,7 @@ func ReadConfig() (Config, error) {
 
 	topic := strings.TrimSpace(os.Getenv("TRADINGBOT_TRADE_TOPIC"))
 	if topic == "" {
-		topic = fill_event.DefaultTopic
+		topic = fill_event.PaperTopic
 	}
 	if !topicPattern.MatchString(topic) || topic == "." || topic == ".." {
 		return Config{}, errors.New("TRADINGBOT_TRADE_TOPIC must contain a valid Kafka topic name")

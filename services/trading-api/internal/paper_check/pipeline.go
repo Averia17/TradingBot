@@ -62,23 +62,6 @@ type accountPipelineRow struct {
 	Valid       bool      `json:"valid"`
 }
 
-func checkPipeline(ctx context.Context, tx pgx.Tx, stallAfter time.Duration, r *report) error {
-	selected := ""
-	if r.Research != nil {
-		selected = r.Research.JobID
-	}
-	rows, truncated, err := readResearchPipeline(ctx, tx, r.AccountID, selected, r.CheckedAt)
-	if err != nil {
-		return err
-	}
-	applications, err := readAccountPipeline(ctx, tx, r.AccountID, pipelineJobIDs(rows), r.CheckedAt)
-	if err != nil {
-		return err
-	}
-	composePipeline(r, rows, truncated, applications, stallAfter)
-	return checkFillRelay(ctx, tx, stallAfter, r)
-}
-
 func readResearchPipeline(ctx context.Context, tx pgx.Tx, accountID, selected string, checkedAt time.Time) ([]researchPipelineRow, bool, error) {
 	// Only the jobs owner reads these tables. Limit candidates before validating
 	// the stored hashes and identity bindings.

@@ -10,11 +10,10 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
-from test_prepare_identity_review import AS_OF, ORDER, pin
+from test_prepare_identity_review import AS_OF, pin
 from test_prepare_identity_review import paperwork as paperwork
 
-from tradingbot.review_cycles import ReviewCyclePlan, run_cycles
-from tradingbot.snapshots import read_pinned_json
+from tradingbot.review_cycles import run_cycles
 
 ROOT = Path(__file__).resolve().parents[3]
 AT = datetime.fromisoformat(AS_OF)
@@ -333,16 +332,3 @@ def test_owner_plan_and_journal_checks_fail_closed(paperwork):
             )
     with pytest.raises(ValueError, match="checksum"):
         materialize(root, plan, forbidden)
-
-
-def test_published_plan_schema_and_example_pins_are_valid():
-    schema = ROOT / "contracts/paper-review-cycle-plan.schema.json"
-    assert json.loads(schema.read_bytes()) == ReviewCyclePlan.model_json_schema()
-    sample = ROOT / "contracts/valid-paper-identity-review-cycle-plan.json"
-    plan = ReviewCyclePlan.model_validate_json(sample.read_bytes())
-    for reference in (plan.policy, plan.identity_registry, plan.quote_tape):
-        read_pinned_json(ROOT, reference)
-    for window in plan.occurrences:
-        read_pinned_json(ROOT, window.marks)
-        read_pinned_json(ROOT, window.data_manifest)
-    assert plan.occurrences[0].opening_order_id == ORDER

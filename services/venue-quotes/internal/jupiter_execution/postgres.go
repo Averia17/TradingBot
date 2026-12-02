@@ -19,7 +19,7 @@ import (
 
 const receiptColumns = `owner, intent_id::text, reservation_id::text, provider_request_id, signature,
 	approval_hash, last_valid_block_height, provider_status, provider_code, provider_slot, claimed_at, provider_observed_at,
-	settlement_expectation, settlement`
+	settlement_expectation, settlement, failed_settlement, execution_transport`
 
 type Postgres struct {
 	pool *pgxpool.Pool
@@ -71,6 +71,12 @@ func checkAttemptConstraints(ctx context.Context, pool *pgxpool.Pool) error {
 	if rows.Err() != nil || len(needed) != 0 {
 		return ErrUnavailable
 	}
+	var transportBound bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_constraint
+		WHERE conrelid = 'jupiter_execution_attempts'::regclass
+		AND conname = 'jupiter_execution_transport_identity' AND contype = 'c' AND convalidated)`).Scan(&transportBound); err != nil || !transportBound {
+		return ErrUnavailable
+	}
 	return nil
 }
 
@@ -90,11 +96,11 @@ func (db *Postgres) claim(ctx context.Context, candidate record) (record, bool, 
 		return record{}, false, ErrInvalid
 	}
 	row := db.pool.QueryRow(ctx, `INSERT INTO jupiter_execution_attempts
-		(owner, intent_id, reservation_id, provider_request_id, signature, approval_hash, last_valid_block_height, provider_status, claimed_at, settlement_expectation)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'unknown', $8, $9)
+		(owner, intent_id, reservation_id, provider_request_id, signature, approval_hash, last_valid_block_height, provider_status, claimed_at, settlement_expectation, execution_transport)
+		VALUES ($1, $2, $3, NULLIF($4, ''), $5, $6, $7, 'unknown', $8, $9, $10)
 		ON CONFLICT (owner, intent_id) DO NOTHING RETURNING `+receiptColumns,
 		candidate.Owner, candidate.IntentID, candidate.ReservationID, candidate.ProviderRequestID, candidate.Signature,
-		candidate.approvalHash, candidate.LastValidBlockHeight, candidate.ClaimedAt, expectation)
+		candidate.approvalHash, candidate.LastValidBlockHeight, candidate.ClaimedAt, expectation, candidate.ExecutionTransport)
 	attempt, err := scanReceipt(row)
 	if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrConflict) {
 		return attempt, err == nil, err
@@ -128,7 +134,8 @@ func (db *Postgres) saveSettlement(ctx context.Context, attempt record, observed
 		return solana_balance.Settlement{}, ErrUnavailable
 	}
 	row := db.pool.QueryRow(ctx, `UPDATE jupiter_execution_attempts SET settlement=$1
-		WHERE owner=$2 AND intent_id=$3 AND approval_hash=$4 AND settlement IS NULL RETURNING `+receiptColumns,
+		WHERE owner=$2 AND intent_id=$3 AND approval_hash=$4 AND settlement IS NULL
+			AND failed_settlement IS NULL RETURNING `+receiptColumns,
 		encoded, attempt.Owner, attempt.IntentID, attempt.approvalHash)
 	saved, err := scanReceipt(row)
 	if errors.Is(err, ErrNotFound) {
@@ -141,6 +148,37 @@ func (db *Postgres) saveSettlement(ctx context.Context, attempt record, observed
 		return solana_balance.Settlement{}, solana_balance.ErrSettlementMismatch
 	}
 	return *saved.settlement, nil
+}
+
+func (db *Postgres) saveFailure(ctx context.Context, attempt record, observed solana_balance.FailedSettlement) (solana_balance.FailedSettlement, error) {
+	if !attempt.acceptsFailure(observed) {
+		return solana_balance.FailedSettlement{}, solana_balance.ErrSettlementMismatch
+	}
+	encoded, err := json.Marshal(observed)
+	if err != nil {
+		return solana_balance.FailedSettlement{}, ErrUnavailable
+	}
+	row := db.pool.QueryRow(ctx, `UPDATE jupiter_execution_attempts SET failed_settlement=$1
+		WHERE owner=$2 AND intent_id=$3 AND approval_hash=$4 AND settlement IS NULL
+			AND failed_settlement IS NULL RETURNING `+receiptColumns,
+		encoded, attempt.Owner, attempt.IntentID, attempt.approvalHash)
+	saved, err := scanReceipt(row)
+	if errors.Is(err, ErrNotFound) {
+		saved, err = db.lookup(ctx, attempt.Owner, attempt.IntentID)
+	}
+	if err != nil {
+		return solana_balance.FailedSettlement{}, err
+	}
+	prior := saved.failure
+	if prior == nil || saved.approvalHash != attempt.approvalHash || !prior.SameExecution(observed) {
+		return solana_balance.FailedSettlement{}, solana_balance.ErrSettlementMismatch
+	}
+	return *prior, nil
+}
+
+func (attempt record) acceptsFailure(observed solana_balance.FailedSettlement) bool {
+	return attempt.expectation != nil && observed.Matches(attempt.Signature, attempt.expectation.SignedTransactionSHA256,
+		attempt.expectation.MaximumFeeLamports, 1)
 }
 
 func sameSettlement(a, b solana_balance.Settlement) bool {
@@ -165,11 +203,11 @@ func (attempt record) acceptsSettlement(observed solana_balance.Settlement) bool
 
 func scanReceipt(row pgx.Row) (record, error) {
 	r := record{Receipt: Receipt{SchemaVersion: "1", Network: quotes.SolanaMainnet}}
-	var slot *string
-	var expectation, settlement []byte
-	err := row.Scan(&r.Owner, &r.IntentID, &r.ReservationID, &r.ProviderRequestID, &r.Signature,
+	var providerID, slot *string
+	var expectation, settlement, failed []byte
+	err := row.Scan(&r.Owner, &r.IntentID, &r.ReservationID, &providerID, &r.Signature,
 		&r.approvalHash, &r.LastValidBlockHeight, &r.ProviderStatus, &r.ProviderCode,
-		&slot, &r.ClaimedAt, &r.ProviderObservedAt, &expectation, &settlement)
+		&slot, &r.ClaimedAt, &r.ProviderObservedAt, &expectation, &settlement, &failed, &r.ExecutionTransport)
 	var pgErr *pgconn.PgError
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -177,6 +215,20 @@ func scanReceipt(row pgx.Row) (record, error) {
 	case errors.As(err, &pgErr) && pgErr.Code == "23505":
 		return record{}, ErrConflict
 	case err != nil:
+		return record{}, ErrUnavailable
+	}
+	switch r.ExecutionTransport {
+	case "":
+		if providerID == nil || !ValidProviderRequestID(*providerID) {
+			return record{}, ErrUnavailable
+		}
+		r.ProviderRequestID = *providerID
+	case jupiter.SolanaRPCTransport:
+		if providerID != nil || r.ProviderCode != nil || slot != nil || r.ProviderStatus == "rejected" || expectation == nil {
+			return record{}, ErrUnavailable
+		}
+		r.SchemaVersion = "2"
+	default:
 		return record{}, ErrUnavailable
 	}
 	if slot != nil {
@@ -193,7 +245,13 @@ func scanReceipt(row pgx.Row) (record, error) {
 	if expectation != nil && (json.Unmarshal(expectation, &r.expectation) != nil || r.expectation == nil || !r.expectation.Valid()) {
 		return record{}, ErrUnavailable
 	}
+	if r.ExecutionTransport == jupiter.SolanaRPCTransport && r.expectation.LoadedAddresses == nil {
+		return record{}, ErrUnavailable
+	}
 	if settlement != nil && (json.Unmarshal(settlement, &r.settlement) != nil || r.settlement == nil || !r.acceptsSettlement(*r.settlement)) {
+		return record{}, ErrUnavailable
+	}
+	if failed != nil && (r.settlement != nil || json.Unmarshal(failed, &r.failure) != nil || r.failure == nil || !r.acceptsFailure(*r.failure)) {
 		return record{}, ErrUnavailable
 	}
 	return r, nil

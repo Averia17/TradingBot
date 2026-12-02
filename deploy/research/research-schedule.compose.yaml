@@ -1,0 +1,14 @@
+services:
+  trading-api:
+    environment:
+      TRADINGBOT_RESEARCH_REFRESH_INTERVAL: ${TRADINGBOT_RESEARCH_REFRESH_INTERVAL:-1h}
+      TRADINGBOT_TELEGRAM_RESEARCH_ARCHIVE_ROOT: /archive
+      TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF: ${TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF:?set the research input descriptor relative to the archive root}
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF: ${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF:?set the research identity registry path}
+    volumes:
+      - type: bind
+        source: ${TRADINGBOT_RESEARCH_ARCHIVE_DIR:-${TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR:-${TRADINGBOT_PAPER_ARCHIVE_DIR:?set the research worker archive directory}}}
+        target: /archive
+        read_only: true
+        bind:
+          create_host_path: false

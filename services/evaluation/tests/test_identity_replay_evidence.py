@@ -1,10 +1,9 @@
 import json
-import subprocess
-import sys
 from dataclasses import dataclass
 
 import msgspec
 import pytest
+from service import command
 from test_identity_research_replay import identity_inputs
 from test_replay_evidence import manifest_document
 from test_research_replay import digest, encode, load, store
@@ -256,9 +255,7 @@ def test_cli_writes_bound_evidence_for_statistics(tmp_path):
     ):
         files[name] = tmp_path / f"{name}.json"
         files[name].write_bytes(raw)
-    runtime = [sys.executable, "-m", "tradingbot_evaluation"]
-    command = [
-        *runtime,
+    arguments = [
         "replay-evidence",
         str(files["protocol"]),
         str(files["tape"]),
@@ -269,13 +266,13 @@ def test_cli_writes_bound_evidence_for_statistics(tmp_path):
         "--identity-registry",
         str(files["registry"]),
     ]
-    stdout = subprocess.run(command, capture_output=True, check=True, timeout=30).stdout
-    assert stdout == subprocess.run(command, capture_output=True, check=True, timeout=30).stdout
+    derived = command(*arguments)
+    assert derived.returncode == 0, derived.stderr.decode()
+    stdout = derived.stdout
+    assert stdout == command(*arguments).stdout
     retained = tmp_path / "evidence.json"
     retained.write_bytes(stdout)
-    report = subprocess.run(
-        [
-            *runtime,
+    report = command(
             "statistics",
             str(files["protocol"]),
             str(retained),
@@ -283,11 +280,8 @@ def test_cli_writes_bound_evidence_for_statistics(tmp_path):
             frozen,
             "--evidence-sha256",
             digest(stdout),
-        ],
-        capture_output=True,
-        check=True,
-        timeout=30,
     )
+    assert report.returncode == 0, report.stderr.decode()
     value = json.loads(report.stdout)
     assert value["verification_scope"]["evidence_file_hash_verified"] is True
     assert (

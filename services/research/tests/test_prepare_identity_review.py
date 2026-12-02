@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from service import TESTDATA
 
 from tradingbot.cli import main
 from tradingbot.contracts import PortfolioSnapshot
@@ -30,7 +31,7 @@ def paperwork(tmp_path):
         target.write_bytes(path.read_bytes())
         return target
 
-    policy = copy(ROOT / "contracts/valid-paper-policy.json")
+    policy = copy(TESTDATA / "valid-paper-policy.json")
     marks = copy(EXAMPLES / "entry-cycles/marks.json")
     options = {
         "archive_root": tmp_path,

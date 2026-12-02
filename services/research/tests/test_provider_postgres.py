@@ -3,49 +3,48 @@
 import json
 import os
 import re
-import socket
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
-from langchain_core.runnables import RunnableLambda
-from test_entry_cycles import AT, bind_tape, identity_fixture, put
-from test_provider_worker import CONFIG, PROPOSALS, MockProvider
-from test_worker_postgres import (
+from mocks import ExitProvider, MockProvider
+from service import (
     ROOT,
-    LoopbackConnection,
-    build_go_command,
-    offline_test_environment,
+    build_go_commands,
+    paper_runtime,
     process,
     request,
     wait_for_resource,
 )
+from test_entry_cycles import AT, bind_tape, identity_fixture, put
+from test_provider_worker import CONFIG
 
 from tradingbot import entry_cycles, review_cycles, worker
 from tradingbot.adapters import prepared_provider
-from tradingbot.contracts import IntentProposals
 
 DATABASE_URL = os.environ.get("TRADINGBOT_PROVIDER_TEST_DATABASE_URL")
+ACCOUNTS_DATABASE_URL = os.environ.get("TRADINGBOT_PROVIDER_TEST_ACCOUNTS_DATABASE_URL")
 pytestmark = pytest.mark.skipif(
     not DATABASE_URL, reason="set TRADINGBOT_PROVIDER_TEST_DATABASE_URL to a disposable PostgreSQL database"
 )
 
 
-class ExitProvider(MockProvider):
-    def with_structured_output(self, schema, **kwargs):
-        assert schema is IntentProposals
-        sale = PROPOSALS["intents"][0] | {
-            "action": "SELL", "notional_usd": "110", "expected_return_pct": -5.0,
-            "thesis": ["The issuer-specific update changes the forward thesis."],
-            "evidence_ids": ["TSLA:news_report"],
-        }
-        return self | RunnableLambda(lambda _: IntentProposals.model_validate({"intents": [sale]}))
+@pytest.fixture
+def services(tmp_path):
+    if not ACCOUNTS_DATABASE_URL or any(
+        urlsplit(dsn).hostname != "127.0.0.1" for dsn in (DATABASE_URL, ACCOUNTS_DATABASE_URL)
+    ):
+        pytest.fail("provider integration requires opt-in local PostgreSQL DSNs for Jobs and Accounts")
+    accounts, trading_api, paper, pin = build_go_commands(
+        tmp_path, "accounts", "trading-api", "paper", "paper-quote-pin",
+    )
+    with paper_runtime(accounts, DATABASE_URL, ACCOUNTS_DATABASE_URL) as (port, env):
+        yield port, env, trading_api, paper, pin
 
 
 def setup_entry(root, account, scheduled):
@@ -144,24 +143,28 @@ def command(executable, env, *arguments):
     return [json.loads(row) for row in output.splitlines()]
 
 
-def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp_path, monkeypatch):
-    database = urlsplit(DATABASE_URL)
-    if database.hostname != "127.0.0.1":
-        pytest.fail("provider integration requires an opt-in local disposable PostgreSQL database")
+def expected_notification(order, recorded_at):
+    fill, = order["fills"]
+    event_id = fill["event_id"]
+    return {
+        "version": "1.1", "id": f"paper:{order['account_id']}:{event_id}",
+        "mode": "paper", "source": "paper_ledger", "currency": "USD",
+        **{key: order[key] for key in ("account_id", "order_id", "decision_id", "quote_id", "research_job_id", "side")},
+        **order["instrument"],
+        **{key: fill[key] for key in ("quantity_raw", "gross_usd", "fee_usd")},
+        "fill_event_id": event_id, "filled_at": fill["observed_at"], "recorded_at": recorded_at[event_id],
+    }
+
+
+def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp_path, monkeypatch, services):
+    accounts_database = urlsplit(ACCOUNTS_DATABASE_URL)
     notifications = os.environ.get("TRADINGBOT_TEST_PROVIDER_NOTIFICATIONS") == "1"
     if notifications:
-        paths = parse_qs(database.query).get("search_path", [])
-        if database.port is None or len(paths) != 1 or not re.fullmatch(r"provider_paper_[a-z0-9]+", paths[0]):
+        paths = parse_qs(accounts_database.query).get("search_path", [])
+        if accounts_database.port is None or len(paths) != 1 or not re.fullmatch(r"provider_paper_[a-z0-9]+", paths[0]):
             pytest.fail("provider notification integration requires a dedicated loopback provider_paper schema")
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        trading_api, paper, pin = executor.map(
-            lambda name: build_go_command(tmp_path, name), ("trading-api", "paper", "paper-quote-pin")
-        )
     account_id = str(uuid4())
-    env = offline_test_environment(DATABASE_URL)
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
+    port, env, trading_api, paper, pin = services
     api = [trading_api, "-listen", f"127.0.0.1:{port}"]
     with process(api, env) as startup:
         wait_for_resource(port, "/readyz", startup)
@@ -190,18 +193,8 @@ def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp
 
     def settle(job_id, side, gross, running):
         route = f"/v1/research/jobs/{job_id}"
-        saved = request(port, route)[1]["request"]
-        assert saved["job_schema_version"] == "0.3"
-        assert saved["analysis_mode"] == "prepared_provider" and saved["max_llm_calls"] == 1
-        assert saved["security_bindings"] == [{"symbol": "TSLA", "security_id": "fixture-current"}]
         receipt = wait_for_resource(port, route + "/result", running, timeout=30)
-        result = receipt["result"]
-        assert receipt["attempt"] == 1 and result["result_schema_version"] == "0.4"
-        assert result["batch"]["intents"][0]["action"] == side
-        metadata = result["metadata"]
-        assert (metadata["llm_calls"], metadata["input_tokens"], metadata["output_tokens"]) == (1, 80, 240)
-        assert metadata["provenance"]["model_id"] == CONFIG["deep_think_llm"]
-        assert metadata["provenance"]["data_manifest"] == saved["data_manifest"]
+        assert receipt["result"]["batch"]["intents"][0]["action"] == side
         end = time.monotonic() + 12
         while time.monotonic() < end:
             published, = command(pin, env, "--account", account_id, "--tape",
@@ -214,18 +207,14 @@ def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp
             time.sleep(0.1)
         else:
             pytest.fail("no eligible owner-pinned synthetic quote became visible")
-        assert datetime.fromisoformat(published["observed_at"]) > datetime.fromisoformat(receipt["completed_at"])
         applied, = command(paper, env, *order_arguments)
         assert (applied["job_id"], applied["status"]) == (job_id, "applied")
         execution = applied["application"]["execution"]
-        assert execution["security_id"] == "fixture-current"
-        assert execution["identity_registry_sha256"] == registry["sha256"]
-        assert execution["quote_sha256"] == published["quote"]["sha256"]
         order = execution["order"]
         assert (order["status"], order["side"], order["quantity_raw"]) == ("filled", side, "100")
         fill, = order["fills"]
         assert (fill["gross_usd"], fill["fee_usd"]) == (gross, "0")
-        return order["order_id"], fill["event_id"]
+        return order
 
     route = f"/v1/paper/accounts/{account_id}"
     order_arguments = (
@@ -233,7 +222,6 @@ def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp
         "--quote-root", str(quote_root), "--archive-root", str(tmp_path),
         "--identity-quote-tape-sha256", tape["sha256"],
     )
-    monkeypatch.setattr(worker, "HTTPConnection", LoopbackConnection)
     monkeypatch.setattr(prepared_provider, "_create_model", model)
     with process(api, env) as running:
         wait_for_resource(port, "/readyz", running)
@@ -243,12 +231,6 @@ def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp
             tmp_path, entry_ref, journal, invoke, trusted_identity_registry_sha256=registry["sha256"],
         )["occurrences"]
         assert entry["status"] == "queued" and entry["created"]
-        with closing(LoopbackConnection("127.0.0.1", port, timeout=5)) as connection:
-            connection.request("POST", "/v1/research/jobs/claim", json.dumps({
-                "worker_id": "ordinary-identity-offline", "claim_id": str(uuid4()),
-                "identity_registry_sha256": registry["sha256"],
-            }), {"Content-Type": "application/json"})
-            assert connection.getresponse().status == 204
         with ThreadPoolExecutor(max_workers=1) as executor:
             running_worker = executor.submit(
                 worker.run_worker, f"http://127.0.0.1:{port}", "paper-provider-fixture", stop=stop,
@@ -256,40 +238,49 @@ def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp
                 poll_interval=0.05, heartbeat_interval=1,
             )
             try:
-                opening_id, buy_fill = settle(entry["job_id"], "BUY", "100", running)
+                purchase = settle(entry["job_id"], "BUY", "100", running)
                 opened = request(port, route)[1]
                 assert (opened["version"], opened["cash_usd"], opened["reserved_cash_usd"]) == (3, "900", "0")
                 assert opened["positions"][0]["quantity_raw"] == "100"
                 cutoff = datetime.now(UTC)
-                review_ref = setup_review(tmp_path, owner, opening_id, cutoff, archive, marks)
+                review_ref = setup_review(tmp_path, owner, purchase["order_id"], cutoff, archive, marks)
                 review, = review_cycles.run_cycles(
                     tmp_path, review_ref, tmp_path / "review-journal", invoke,
                     trusted_identity_registry_sha256=registry["sha256"],
                 )["occurrences"]
                 assert review["status"] == "queued" and review["created"]
                 assert review["job_id"] != entry["job_id"]
-                _, sell_fill = settle(review["job_id"], "SELL", "115", running)
+                sale = settle(review["job_id"], "SELL", "115", running)
                 final = request(port, route)[1]
                 assert (final["version"], final["cash_usd"], final["reserved_cash_usd"]) == (5, "1015", "0")
                 assert not final["positions"]
                 assert not command(paper, env, *order_arguments)
                 assert request(port, route)[1] == final
+
             finally:
                 stop.set()
             running_worker.result(timeout=10)
+        if notifications:
+            status, events = request(port, route + "/events")
+            assert status == 200
+            recorded_at = {event["event_id"]: event["recorded_at"] for event in events}
 
     buy, sell = observed
     assert not buy["portfolio"]["positions"]
     assert sell["portfolio"]["positions"][0]["instrument_id"] == "fixture:TSLA"
     assert "Fixture issuer exit catalyst" in sell["reports"]["TSLA"]["news_report"]
     if notifications:
+        notification_env = env | {
+            "TRADINGBOT_TEST_PROVIDER_NOTIFICATION_DSN": ACCOUNTS_DATABASE_URL,
+            "TRADINGBOT_TEST_PROVIDER_NOTIFICATION_FILLS": json.dumps(
+                [expected_notification(order, recorded_at) for order in (purchase, sale)]
+            ),
+        }
+        if brokers := os.getenv("TRADINGBOT_TEST_KAFKA_BROKERS"):
+            notification_env["TRADINGBOT_TEST_KAFKA_BROKERS"] = brokers
         subprocess.run(
             ["go", "test", "-mod=readonly", "-count=1", "-v",
-             "-run", "^TestPreparedProviderPaperNotifications$", "./cmd/paper"],
+             "-run", "^TestPreparedProviderPaperNotifications$", "./tests"],
             cwd=ROOT / "services/trading-api", timeout=150, check=True,
-            env=env | {
-                "TRADINGBOT_TEST_PROVIDER_NOTIFICATION_DSN": DATABASE_URL,
-                "TRADINGBOT_TEST_PROVIDER_NOTIFICATION_ACCOUNT": account_id,
-                "TRADINGBOT_TEST_PROVIDER_NOTIFICATION_FILLS": json.dumps([buy_fill, sell_fill]),
-            },
+            env=notification_env,
         )

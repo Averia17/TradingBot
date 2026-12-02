@@ -25,7 +25,7 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := runWithTradingAPI(ctx, os.Getenv("TRADINGBOT_TRADING_API_URL"), os.Getenv("TRADINGBOT_OFFLINE_TEST_DATABASE_URL"), os.Args[1:], os.Stdout)
+	err := runWithTradingAPI(ctx, os.Getenv("TRADINGBOT_TRADING_API_URL"), os.Args[1:], os.Stdout)
 	stop()
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
 		slog.Error("local paper quote pin failed", "error", err)
@@ -57,16 +57,7 @@ type accountResearchReader interface {
 	ReadyPaperDispatch(context.Context, string, string) ([]jobs.PaperDispatchTask, error)
 }
 
-type researchConnection interface {
-	accountResearchReader
-	Close()
-}
-
-func run(ctx context.Context, dsn string, args []string, output io.Writer) error {
-	return runWithTradingAPI(ctx, "", dsn, args, output)
-}
-
-func runWithTradingAPI(ctx context.Context, origin, offlineDSN string, args []string, output io.Writer) error {
+func runWithTradingAPI(ctx context.Context, origin string, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("paper-quote-pin", flag.ContinueOnError)
 	jobID := flags.String("job", "", "research job ID")
 	accountID := flags.String("account", "", "virtual account UUID for durable paper dispatch")
@@ -78,7 +69,7 @@ func runWithTradingAPI(ctx context.Context, origin, offlineDSN string, args []st
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || (*jobID == "") == (*accountID == "") || *tapePath == "" || *digest == "" || *directory == "" || (origin == "" && offlineDSN == "") {
+	if flags.NArg() != 0 || (*jobID == "") == (*accountID == "") || *tapePath == "" || *digest == "" || *directory == "" || origin == "" {
 		return errors.New("provide one of --job or --account with --tape, --sha256, --quote-root and TRADINGBOT_TRADING_API_URL")
 	}
 	if *accountID != "" && *requestPath != "" || *jobID != "" && *poll != 0 {
@@ -103,7 +94,11 @@ func runWithTradingAPI(ctx context.Context, origin, offlineDSN string, args []st
 		return fmt.Errorf("open local paper quote root: %w", err)
 	}
 	defer root.Close()
-	research, err := openResearch(ctx, origin, offlineDSN)
+	token, err := accounts_http.InternalToken()
+	if err != nil {
+		return err
+	}
+	research, err := jobs_http.NewClient(origin, token)
 	if err != nil {
 		return err
 	}
@@ -119,23 +114,6 @@ func runWithTradingAPI(ctx context.Context, origin, offlineDSN string, args []st
 		return err
 	}
 	return encoder.Encode(result)
-}
-
-func openResearch(ctx context.Context, origin, offlineDSN string) (researchConnection, error) {
-	if origin != "" {
-		token, err := accounts_http.InternalToken()
-		if err != nil {
-			return nil, err
-		}
-		return jobs_http.NewClient(origin, token)
-	}
-	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	research, err := jobs.Open(startup, offlineDSN)
-	if err != nil {
-		return nil, errors.New("offline research fixture storage startup failed")
-	}
-	return research, nil
 }
 
 func pinCompleted(ctx context.Context, research researchReader, root *os.Root, tape *paper_quotes.Tape, jobID string, requestBytes []byte) (pinResult, error) {

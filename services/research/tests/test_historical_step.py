@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from service import TESTDATA
 
 from tradingbot.adapters import offline
 from tradingbot.budget import CallBudgetExceeded
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 @pytest.fixture
 def step(tmp_path):
-    document = json.loads((ROOT / "contracts/valid-research-historical-step.json").read_bytes())
+    document = json.loads((TESTDATA / "valid-research-historical-step.json").read_bytes())
     document["completed_at"] = "2020-01-02T16:01:00.123456Z"
     document["job"]["portfolio"]["as_of"] = "2020-01-02T16:00:00Z"
     archive = {

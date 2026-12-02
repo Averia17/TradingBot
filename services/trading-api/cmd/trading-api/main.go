@@ -13,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"tradingbot/trading-api/internal/accounts"
 	"tradingbot/trading-api/internal/accounts_http"
 	"tradingbot/trading-api/internal/jobs"
 	"tradingbot/trading-api/internal/jobs_http"
@@ -39,29 +38,18 @@ func main() {
 }
 
 func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn, identityRegistrySHA256 string) error {
+	researchRoles, err := researchAccessFrom(os.Getenv)
+	if err != nil {
+		return err
+	}
 	var store *jobs.Store
 	var paper trading_api.PaperAccountStore
-	fixtureDSN := os.Getenv("TRADINGBOT_OFFLINE_TEST_DATABASE_URL")
 	accountsURL := os.Getenv("TRADINGBOT_ACCOUNTS_URL")
 	token, err := accounts_http.InternalToken()
 	if err != nil {
 		return err
 	}
-	switch {
-	case fixtureDSN != "":
-		if accountsURL != "" || dsn != "" && dsn != fixtureDSN {
-			return errors.New("offline fixture storage cannot be combined with service storage")
-		}
-		dsn = fixtureDSN
-		startup, cancel := context.WithTimeout(ctx, time.Minute)
-		paperStore, err := accounts.Open(startup, fixtureDSN)
-		cancel()
-		if err != nil {
-			return errors.New("offline fixture account storage startup failed")
-		}
-		defer paperStore.Close()
-		paper = paperStore
-	case accountsURL != "":
+	if accountsURL != "" {
 		accountClient, err := accounts_http.NewClient(accountsURL, token)
 		if err != nil {
 			return err
@@ -88,6 +76,11 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 	if err != nil {
 		return err
 	}
+	if researchRoles.enabled && store == nil {
+		return errors.New("protected research jobs require durable storage")
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", researchRoles.wrap(handler))
 	if store != nil && token != "" {
 		internal, err := jobs_http.NewHandler(store, jobs_http.Config{
 			Token: token, RegistrySHA256: identityRegistrySHA256, MaxResearchAge: maxResearchAge,
@@ -95,11 +88,24 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 		if err != nil {
 			return err
 		}
-		mux := http.NewServeMux()
 		mux.Handle(jobs_http.PathPrefix, internal)
 		mux.Handle(paper_check.JobsPath, paper_check.NewJobsHandler(dsn, token))
-		mux.Handle("/", handler)
-		handler = mux
+	}
+	reportAccount := os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_ACCOUNT_ID")
+	watchlist := os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST")
+	if reportAccount != "" {
+		if store == nil {
+			return errors.New("Telegram research requires research job storage")
+		}
+		report, err := trading_api.NewPortfolioResearchHandler(reportAccount, identityRegistrySHA256, watchlist, store, paper)
+		if err != nil {
+			return err
+		}
+		mux.Handle(trading_api.PortfolioResearchPath, report)
+	}
+	schedule, err := configurePortfolioRefresh(mux, reportAccount, watchlist, identityRegistrySHA256, maxResearchAge, store, paper)
+	if err != nil {
+		return err
 	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
 	if err != nil {
@@ -107,7 +113,7 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 	}
 	defer listener.Close()
 	server := &http.Server{
-		Handler:           handler,
+		Handler:           mux,
 		ReadHeaderTimeout: 2 * time.Second,
 		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      10 * time.Second,
@@ -115,6 +121,18 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 		MaxHeaderBytes:    8 * 1024,
 	}
 	slog.Info("trading API listening", "address", listener.Addr())
+	if schedule != nil {
+		scheduleCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		defer func() {
+			cancel()
+			<-done
+		}()
+		go func() {
+			defer close(done)
+			schedule(scheduleCtx)
+		}()
+	}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
 	select {

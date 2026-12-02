@@ -4,9 +4,9 @@ from pathlib import Path
 
 import msgspec
 import pytest
+from service import TESTDATA
 
 from tradingbot_evaluation.__main__ import main
-from tradingbot_evaluation.research_costs import ResearchPermitArchive, ResearchRates
 
 
 def invoke(tmp_path, capsys, rate, *archives, template=None, permit_archives=()):
@@ -182,17 +182,12 @@ def test_archive_validation_and_rate_wire_schema(tmp_path, capsys, archive, rate
         == 2
     )
     assert "rate schedule SHA-256" in capsys.readouterr().err
-    root = Path(__file__).resolve().parents[3]
-    schema_path = root / "contracts" / "research-model-rates.schema.json"
-    assert msgspec.json.decode(schema_path.read_bytes()) == {
-        "$schema": "https://json-schema.org/draft/2020-12/schema"
-    } | msgspec.json.schema(ResearchRates)
 
 
 def test_shared_research_usage_fixture_prices_with_evaluation_cli(capsys):
     root = Path(__file__).resolve().parents[3]
     rate_path = root / "services/evaluation/examples/research-rate-schedule.json"
-    usage_path = root / "contracts/valid-research-llm-usage.json"
+    usage_path = TESTDATA / "valid-research-llm-usage.json"
     assert (
         main(
             [
@@ -280,12 +275,8 @@ def test_postgres_permit_archive_prices_new_attempt_without_assuming_old_expense
 
 def test_published_permit_archive_schema_and_partial_costs(capsys):
     root = Path(__file__).resolve().parents[3]
-    schema = root / "contracts/research-permit-archive.schema.json"
-    assert msgspec.json.decode(schema.read_bytes()) == {
-        "$schema": "https://json-schema.org/draft/2020-12/schema"
-    } | msgspec.json.schema(ResearchPermitArchive)
     rate_path = root / "services/evaluation/examples/research-rate-schedule.json"
-    archive_path = root / "contracts/valid-research-permit-archive.json"
+    archive_path = TESTDATA / "valid-research-permit-archive.json"
     assert (
         main(
             [

@@ -29,6 +29,7 @@ type SubmissionService interface {
 	Submit(context.Context, jupiter_execution.Request) (jupiter_execution.Receipt, error)
 	Receipt(context.Context, string) (jupiter_execution.Receipt, error)
 	Settlement(context.Context, string) (solana_balance.Settlement, error)
+	FailedSettlement(context.Context, string) (solana_balance.FailedSettlement, error)
 }
 
 // RegisterTransactions adds public chain observations and private execution routes.
@@ -40,6 +41,7 @@ func RegisterTransactions(mux *http.ServeMux, chain ChainStatusProvider, executo
 	mux.Handle("POST /v1/swaps/execute", privateExecution(enabled, credential, limited(executionSlots, executeHandler(executor))))
 	mux.Handle("GET /v1/swaps/attempts/{intent_id}", privateExecution(enabled, credential, limited(executionSlots, receiptHandler(executor))))
 	mux.Handle("GET /v1/swaps/attempts/{intent_id}/settlement", privateExecution(enabled, credential, limited(executionSlots, settlementHandler(executor))))
+	mux.Handle("GET /v1/swaps/attempts/{intent_id}/failed-settlement", privateExecution(enabled, credential, limited(executionSlots, failedSettlementHandler(executor))))
 	mux.Handle("GET /v1/swaps/status", limited(statusSlots, transactionStatusHandler(chain)))
 }
 
@@ -125,6 +127,17 @@ func settlementHandler(executor SubmissionService) http.HandlerFunc {
 		}
 		settlement, err := executor.Settlement(r.Context(), r.PathValue("intent_id"))
 		writeExecutionResponse(w, http.StatusOK, settlement, err)
+	}
+}
+
+func failedSettlementHandler(executor SubmissionService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			writeError(w, http.StatusBadRequest, invalidExecutionCode)
+			return
+		}
+		proof, err := executor.FailedSettlement(r.Context(), r.PathValue("intent_id"))
+		writeExecutionResponse(w, http.StatusOK, proof, err)
 	}
 }
 

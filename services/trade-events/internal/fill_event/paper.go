@@ -1,3 +1,4 @@
+// Package fill_event defines the wire payload for committed paper fills.
 package fill_event
 
 import (
@@ -14,6 +15,10 @@ import (
 
 // PaperTopic carries authoritative virtual ledger fills under the 1.1 contract.
 const PaperTopic = "tradingbot.trade.filled.paper.v1"
+
+const maxSize = 4 * 1024
+
+var errInvalidJSON = errors.New("invalid paper fill JSON")
 
 //go:embed paper-fill-event.schema.json
 var paperSchemaJSON []byte

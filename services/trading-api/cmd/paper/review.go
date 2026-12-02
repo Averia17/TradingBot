@@ -19,7 +19,7 @@ type reviewReceipt struct {
 	Catalyst *paper_thesis.Trigger `json:"catalyst_review,omitempty"`
 }
 
-func review(ctx context.Context, dsn string, args []string, output io.Writer, now time.Time) error {
+func review(ctx context.Context, args []string, output io.Writer, now time.Time) error {
 	flags := flag.NewFlagSet("paper review", flag.ContinueOnError)
 	account := flags.String("account", "", "virtual paper account UUID")
 	order := flags.String("order", "", "opening order UUID from paper")
@@ -42,7 +42,7 @@ func review(ctx context.Context, dsn string, args []string, output io.Writer, no
 	if err != nil {
 		return err
 	}
-	research, store, closeServices, err := openPaperServices(ctx, dsn)
+	research, store, closeServices, err := openPaperServices()
 	if err != nil {
 		return err
 	}

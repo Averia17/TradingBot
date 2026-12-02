@@ -21,6 +21,9 @@ var (
 	errInvalidStoredJob = errors.New("invalid immutable research job")
 )
 
+// Matches the prepared worker's cap for a completion with archived evidence.
+const maxProviderCompletionBytes = 8 << 20
+
 type resultDocument struct {
 	SchemaVersion string                       `json:"result_schema_version"`
 	Batch         json.RawMessage              `json:"batch"`
@@ -33,7 +36,11 @@ type resultDocument struct {
 }
 
 func (h jobHTTP) complete(w http.ResponseWriter, r *http.Request, jobID string) {
-	body, ok := readJSONBody(w, r)
+	limit := int64(maxJSONBody)
+	if h.identityRegistrySHA256 != "" {
+		limit = maxProviderCompletionBytes
+	}
+	body, ok := readJSONBodyWithLimit(w, r, limit)
 	if !ok {
 		return
 	}
@@ -46,12 +53,19 @@ func (h jobHTTP) complete(w http.ResponseWriter, r *http.Request, jobID string) 
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
+	if len(body) > maxJSONBody {
+		var version string
+		if json.Unmarshal(fields["result_schema_version"], &version) != nil || version != providerResultVersion {
+			writeError(w, http.StatusRequestEntityTooLarge, "body_too_large")
+			return
+		}
+	}
 	document, err := parseResultDocument(fields)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_result")
 		return
 	}
-	payload, err := json.Marshal(document)
+	payload, err := marshalResearchResult(document)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_result")
 		return
@@ -90,6 +104,24 @@ func (h jobHTTP) complete(w http.ResponseWriter, r *http.Request, jobID string) 
 		w.Header().Set("Location", "/v1/research/jobs/"+result.JobID+"/result")
 		writeResult(w, createStatus(created), result)
 	}
+}
+
+func marshalResearchResult(document resultDocument) ([]byte, error) {
+	if document.SchemaVersion != providerResultVersion {
+		return json.Marshal(document)
+	}
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(document); err != nil {
+		return nil, err
+	}
+	payload := bytes.TrimSuffix(buffer.Bytes(), []byte{'\n'})
+	if len(payload) <= maxJSONBody {
+		// Preserve canonical bytes for results admitted before the larger bound.
+		return json.Marshal(document)
+	}
+	return payload, nil
 }
 
 func (h jobHTTP) getResult(w http.ResponseWriter, r *http.Request, jobID string) {
@@ -181,7 +213,8 @@ func (d resultDocument) matchesReportHashes() bool {
 func (d resultDocument) validate(job jobs.Job, dbNow time.Time, maxAge time.Duration) error {
 	var request jobRequest
 	if err := contract.Decode(job.Request, nil, &request); err != nil || request.ID != job.ID ||
-		contract.CheckSymbols(request.RequestedSymbols) != nil {
+		contract.CheckSymbols(request.RequestedSymbols) != nil ||
+		(request.StrategyProfile != "" || request.AddOnlyCashReserveBPS != 0) && request.Version != providerJobSchemaVersion {
 		return errInvalidStoredJob
 	}
 	switch request.Version {
@@ -227,7 +260,9 @@ func (d resultDocument) validate(job jobs.Job, dbNow time.Time, maxAge time.Dura
 		return errInvalidStoredJob
 	}
 	if !d.batchValid || d.checkedBatch.CheckFreshness(dbNow, maxAge) != nil ||
-		!d.checkedBatch.Expires.Equal(d.ExpiresAt) || contract.CheckAllocation(d.checkedBatch, portfolio, request.RequestedSymbols) != nil {
+		!d.checkedBatch.Expires.Equal(d.ExpiresAt) ||
+		contract.CheckAllocationWithReserve(d.checkedBatch, portfolio, request.RequestedSymbols, request.AddOnlyCashReserveBPS) != nil ||
+		!request.StrategyProfile.AllowsEntries(d.checkedBatch) {
 		return errInvalidResult
 	}
 	if len(d.Reports) != len(request.RequestedSymbols) {
@@ -244,31 +279,49 @@ func (d resultDocument) validate(job jobs.Job, dbNow time.Time, maxAge time.Dura
 // ValidateArchivedResearchResult reuses admission checks at the durable receipt
 // time. Freshness policy was applied on admission and may have changed since.
 func ValidateArchivedResearchResult(job jobs.Job, result jobs.Result) error {
+	_, err := decodeArchivedResearchResult(job, result)
+	return err
+}
+
+func decodeArchivedResearchResult(job jobs.Job, result jobs.Result) (resultDocument, error) {
 	if result.JobID != job.ID || job.Status != "completed" || job.CreatedAt.IsZero() ||
 		result.CompletedAt.Before(job.CreatedAt) || result.Attempt < 1 || result.Attempt > 3 {
-		return errInvalidResult
+		return resultDocument{}, errInvalidResult
 	}
 	var fields map[string]json.RawMessage
 	if contract.Decode(result.Payload, nil, &fields) != nil ||
 		!hasExactKeys(fields, "result_schema_version", "batch", "reports", "metadata") {
-		return errInvalidResult
+		return resultDocument{}, errInvalidResult
 	}
 	document, err := parseResultDocument(fields)
 	if err != nil {
-		return err
+		return resultDocument{}, err
 	}
 	if metadata, ok := document.Metadata.(workerResultMetadata); ok && metadata.Provenance.Attempt != result.Attempt {
-		return errInvalidResult
+		return resultDocument{}, errInvalidResult
 	}
-	return document.validate(job, result.CompletedAt, time.Duration(1<<63-1))
+	if err := document.validate(job, result.CompletedAt, time.Duration(1<<63-1)); err != nil {
+		return resultDocument{}, err
+	}
+	return document, nil
 }
 
 func writeResult(w http.ResponseWriter, status int, result jobs.Result) {
-	writeJSON(w, status, struct {
+	receipt := struct {
 		JobID       string          `json:"job_id"`
 		Status      string          `json:"status"`
 		Attempt     int             `json:"attempt"`
 		CompletedAt time.Time       `json:"completed_at"`
 		Result      json.RawMessage `json:"result"`
-	}{result.JobID, "completed", result.Attempt, result.CompletedAt.UTC(), result.Payload})
+	}{result.JobID, "completed", result.Attempt, result.CompletedAt.UTC(), result.Payload}
+	if len(result.Payload) <= maxJSONBody {
+		writeJSON(w, status, receipt)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	encoder := json.NewEncoder(w)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(receipt)
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -24,6 +25,7 @@ var botTokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
 type Telegram struct {
 	client *http.Client
 	botURL string
+	botID  string
 	chatID int64
 }
 
@@ -41,7 +43,8 @@ func NewTelegram(token, chatID string) (*Telegram, error) {
 			return http.ErrUseLastResponse
 		},
 	}
-	return &Telegram{client: client, botURL: "https://api.telegram.org/bot" + token, chatID: id}, nil
+	botID, _, _ := strings.Cut(token, ":")
+	return &Telegram{client: client, botURL: "https://api.telegram.org/bot" + token, botID: botID, chatID: id}, nil
 }
 
 func (t *Telegram) Send(ctx context.Context, message string) error {
@@ -58,11 +61,23 @@ type telegramKeyboard struct {
 }
 
 func (t *Telegram) sendMessage(ctx context.Context, message string, keyboard *telegramKeyboard) error {
+	return t.sendMessageWithPreview(ctx, message, keyboard, false)
+}
+
+func (t *Telegram) sendMessageWithPreview(ctx context.Context, message string, keyboard *telegramKeyboard, disablePreview bool) error {
+	type previewOptions struct {
+		IsDisabled bool `json:"is_disabled"`
+	}
+	var preview *previewOptions
+	if disablePreview {
+		preview = &previewOptions{IsDisabled: true}
+	}
 	payload, err := json.Marshal(struct {
 		ChatID   int64             `json:"chat_id"`
 		Text     string            `json:"text"`
 		Keyboard *telegramKeyboard `json:"reply_markup,omitempty"`
-	}{t.chatID, message, keyboard})
+		Preview  *previewOptions   `json:"link_preview_options,omitempty"`
+	}{t.chatID, message, keyboard, preview})
 	if err != nil {
 		return fmt.Errorf("encode Telegram request: %w", err)
 	}

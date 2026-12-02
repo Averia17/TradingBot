@@ -1,10 +1,10 @@
 import json
 from datetime import UTC, datetime, time
 from hashlib import sha256
-from pathlib import Path
 
 import msgspec
 import pytest
+from service import TESTDATA
 
 from tradingbot_evaluation.__main__ import main
 from tradingbot_evaluation.benchmarks import benchmark_nav_series, run_benchmarks
@@ -242,8 +242,7 @@ def test_frozen_equal_weight_binding_is_strict_and_normalized():
 
 
 def test_durable_research_cli_input_feeds_frozen_daily_evidence(tmp_path, capsys):
-    root = Path(__file__).resolve().parents[3]
-    export = root / "contracts" / "valid-research-replay-export.json"
+    export = TESTDATA / "valid-research-replay-export.json"
     execution = quote("TSLA", 4, "99.99", "100.00")
     execution["observed_at"] = execution["available_at"] = "2026-10-04T12:02:00Z"
     tape = tmp_path / "tape.json"

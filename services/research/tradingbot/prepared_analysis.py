@@ -8,6 +8,22 @@ from tradingbot.snapshots import PointInTimeSnapshot, load_snapshot
 
 REPORTS_BY_KIND = {"bar": "market_report", "filing": "fundamentals_report", "news": "news_report"}
 MAX_REPORT_BYTES = 64 * 1024
+MAX_PREPARED_COMPLETION_BYTES = 8 * 1024**2
+# Leave room in the completion and Telegram report for the generated batch,
+# provenance and response envelope.
+_MAX_PREPARED_EVIDENCE_WIRE_BYTES = MAX_PREPARED_COMPLETION_BYTES - 1024**2
+
+
+class PreparedEvidenceTooLarge(ValueError):
+    """The prepared evidence will not fit in a research completion."""
+
+
+def check_prepared_completion_size(reports: dict[str, dict[str, str]]) -> None:
+    # The report texts are themselves JSON. Count their escaped wire bytes
+    # before requesting a paid model permit.
+    encoded = json.dumps(reports, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    if len(encoded) > _MAX_PREPARED_EVIDENCE_WIRE_BYTES:
+        raise PreparedEvidenceTooLarge("prepared research evidence exceeds the completion budget")
 
 
 def load_prepared_reports(

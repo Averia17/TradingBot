@@ -50,7 +50,11 @@ func (c SnapshotContext) CheckPortfolio(portfolio contract.Portfolio) error {
 // Snapshot projects a paper account into the wire format used by research.
 // Amounts outside the research contract's exact range require a new contract.
 func Snapshot(account accounts.Account, context SnapshotContext, asOf time.Time) (contract.Portfolio, error) {
-	rules, marks, err := context.inputs(asOf)
+	return snapshotPortfolio(account, context, asOf, false)
+}
+
+func snapshotPortfolio(account accounts.Account, context SnapshotContext, asOf time.Time, allowEmptyMarks bool) (contract.Portfolio, error) {
+	rules, marks, err := context.validateInputs(asOf, allowEmptyMarks)
 	if err != nil {
 		return contract.Portfolio{}, err
 	}
@@ -98,13 +102,17 @@ func Snapshot(account accounts.Account, context SnapshotContext, asOf time.Time)
 }
 
 func (c SnapshotContext) inputs(at time.Time) (map[accounts.Instrument]paper_risk.InstrumentRule, map[accounts.Instrument]paper_risk.Mark, error) {
+	return c.validateInputs(at, false)
+}
+
+func (c SnapshotContext) validateInputs(at time.Time, allowEmptyMarks bool) (map[accounts.Instrument]paper_risk.InstrumentRule, map[accounts.Instrument]paper_risk.Mark, error) {
 	if !uuidPattern.MatchString(c.AccountID) || c.SnapshotVersion < 1 || at.IsZero() {
 		return nil, nil, fmt.Errorf("%w: invalid paper snapshot identity", ErrInvalid)
 	}
 	if err := c.Policy.Validate(); err != nil {
 		return nil, nil, err
 	}
-	if len(c.Marks) == 0 || len(c.Marks) > len(c.Policy.Instruments) {
+	if (len(c.Marks) == 0 && !allowEmptyMarks) || len(c.Marks) > len(c.Policy.Instruments) {
 		return nil, nil, fmt.Errorf("%w: invalid paper mark count", ErrInvalid)
 	}
 	rules := make(map[accounts.Instrument]paper_risk.InstrumentRule, len(c.Policy.Instruments))

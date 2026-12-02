@@ -14,7 +14,7 @@ import (
 	"tradingbot/trading-api/internal/paper_workflow"
 )
 
-func scheduleEntry(ctx context.Context, dsn string, args []string, output io.Writer) error {
+func scheduleEntry(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("paper schedule-entry", flag.ContinueOnError)
 	config := flags.String("config", "", "path to the owner entry schedule request")
 	selection := flags.String("selection", "", "path to the screened research receipt")
@@ -39,7 +39,7 @@ func scheduleEntry(ctx context.Context, dsn string, args []string, output io.Wri
 	if err != nil {
 		return fmt.Errorf("read screened research receipt: %w", err)
 	}
-	research, paper, closeServices, err := openPaperServices(ctx, dsn)
+	research, paper, closeServices, err := openPaperServices()
 	if err != nil {
 		return err
 	}

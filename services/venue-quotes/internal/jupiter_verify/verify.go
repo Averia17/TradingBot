@@ -42,6 +42,7 @@ type RoutePolicy struct {
 	InstructionAccounts      []uint16          `json:"instruction_accounts"`
 	ExpiresAt                time.Time         `json:"expires_at"`
 	NVDAxCLMM                *NVDAxCLMMProfile `json:"nvdax_clmm,omitempty"`
+	ExecutionTransport       string            `json:"execution_transport,omitempty"`
 }
 
 // VerifiedSwap retains the authenticated message independently of any mutable
@@ -91,9 +92,9 @@ func verifyTerms(prepared jupiter.PreparedSwap, policy RoutePolicy, now time.Tim
 		(prepared.ProviderExpiresAt != nil && !now.Before(*prepared.ProviderExpiresAt)) {
 		return 0, 0, 0, errors.New("Jupiter candidate or policy has invalid freshness")
 	}
-	if prepared.SchemaVersion != "1" || prepared.State != "prepared" ||
+	if !matchesExecutionTransport(prepared, policy) || prepared.State != "prepared" ||
 		prepared.Network != quotes.SolanaMainnet || prepared.Router != "metis" ||
-		prepared.TransactionVersion != 0 || prepared.ProviderRequestID == "" ||
+		prepared.TransactionVersion != 0 ||
 		prepared.Owner != policy.Owner || prepared.InputMint != policy.InputMint ||
 		prepared.OutputMint != policy.OutputMint || !allowedPair(prepared, policy) ||
 		prepared.InAmount != policy.InputAmount || policy.MaximumSlippageBPS > 10_000 ||
@@ -124,6 +125,21 @@ func verifyTerms(prepared jupiter.PreparedSwap, policy RoutePolicy, now time.Tim
 		return 0, 0, 0, errors.New("Jupiter candidate fees exceed the supported policy")
 	}
 	return in, quoted, floor, nil
+}
+
+func matchesExecutionTransport(prepared jupiter.PreparedSwap, policy RoutePolicy) bool {
+	if prepared.ExecutionTransport != policy.ExecutionTransport {
+		return false
+	}
+	switch policy.ExecutionTransport {
+	case "":
+		return prepared.SchemaVersion == "1" && prepared.ProviderRequestID != ""
+	case jupiter.SolanaRPCTransport:
+		return prepared.SchemaVersion == "2" && prepared.ProviderRequestID == "" &&
+			policy.NVDAxCLMM != nil && policy.NVDAxCLMM.RouteInstructionFormat == NVDAxRouteV2Format
+	default:
+		return false
+	}
 }
 
 func allowedPair(prepared jupiter.PreparedSwap, policy RoutePolicy) bool {

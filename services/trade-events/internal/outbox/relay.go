@@ -2,7 +2,6 @@ package outbox
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,18 +10,7 @@ import (
 	"github.com/goware/pgqueue"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"golang.org/x/sync/errgroup"
-
-	"tradingbot/trade-events/internal/fill_event"
 )
-
-// Relay publishes committed outbox tasks to Kafka until ctx is canceled.
-func (o *Outbox) Relay(ctx context.Context, producer *kgo.Client, topic string) error {
-	worker := pgqueue.NewWorker(o.queue, pgqueue.WithReapInterval(5*time.Second))
-	if err := pgqueue.Register(worker, publishJob, &relay{producer: producer, topic: topic}); err != nil {
-		return err
-	}
-	return worker.Start(ctx)
-}
 
 func runHandoff(ctx context.Context, worker *pgqueue.Worker, name string, queueOne func(context.Context) (bool, error)) error {
 	group, runCtx := errgroup.WithContext(ctx)
@@ -91,18 +79,6 @@ func (o *Outbox) handoff(ctx context.Context, queueName, key string, payload []b
 type relay struct {
 	producer *kgo.Client
 	topic    string
-}
-
-func (r *relay) RunTask(ctx context.Context, job *pgqueue.Job[fill_event.Event]) pgqueue.Result {
-	event := job.Payload
-	if err := event.Validate(); err != nil {
-		return pgqueue.Fail(fmt.Errorf("invalid fill event: %w", err))
-	}
-	payload, err := json.Marshal(event)
-	if err != nil {
-		return pgqueue.Fail(fmt.Errorf("encode fill event: %w", err))
-	}
-	return r.publish(ctx, job.Task.ID, event.ID, event.ID, payload)
 }
 
 func (r *relay) publish(ctx context.Context, taskID int64, id, key string, payload []byte) pgqueue.Result {

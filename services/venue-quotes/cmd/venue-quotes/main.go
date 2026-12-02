@@ -8,12 +8,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
-	"tradingbot/venue-quotes/internal/binance"
-	"tradingbot/venue-quotes/internal/dzengi"
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/quote_http"
 )
@@ -29,26 +26,22 @@ func main() {
 }
 
 func run(ctx context.Context) error {
-	name := os.Getenv("TRADINGBOT_QUOTE_PROVIDER")
-	if name != "" && name != "jupiter" && name != "dzengi" && name != "binance" {
-		return errors.New("unsupported TRADINGBOT_QUOTE_PROVIDER")
+	if name := os.Getenv("TRADINGBOT_QUOTE_PROVIDER"); name != "" && name != "jupiter" {
+		return errors.New("TRADINGBOT_QUOTE_PROVIDER must be jupiter when set")
+	}
+	development, err := jupiter.DevelopmentMode(os.Getenv)
+	if err != nil {
+		return err
 	}
 	var provider quote_http.Provider
-	if name == "" || name == "jupiter" {
-		client := jupiter.New(strings.TrimSpace(os.Getenv("TRADINGBOT_JUPITER_API_KEY")))
+	if !development {
+		apiKey, err := jupiter.ReadAPIKey(os.Getenv)
+		if err != nil {
+			return err
+		}
+		client := jupiter.New(apiKey)
 		defer client.CloseIdleConnections()
 		provider = client
-	}
-	handler := quote_http.Handler(provider)
-	if name == "" || name == "dzengi" {
-		client := dzengi.New()
-		defer client.CloseIdleConnections()
-		quote_http.RegisterOrderBook(handler, "/v1/order-book", client)
-	}
-	if name == "" || name == "binance" {
-		client := binance.New()
-		defer client.CloseIdleConnections()
-		quote_http.RegisterOrderBook(handler, "/v1/order-book/binance", client)
 	}
 
 	address := os.Getenv("TRADINGBOT_QUOTE_LISTEN")
@@ -60,7 +53,7 @@ func run(ctx context.Context) error {
 		return err
 	}
 	server := &http.Server{
-		Handler: handler, ReadHeaderTimeout: 2 * time.Second,
+		Handler: quote_http.Handler(provider), ReadHeaderTimeout: 2 * time.Second,
 		ReadTimeout: 3 * time.Second, WriteTimeout: 13 * time.Second,
 		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8 * 1024,
 	}

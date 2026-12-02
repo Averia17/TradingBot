@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TradingBot · Подтверждение политики</title>
+  <link rel="stylesheet" href="/review.css">
+  <script defer src="/approval.js"></script>
+</head>
+<body>
+  <main id="review" data-authority="{{ .Authority }}" data-message="{{ .MessageBase64 }}">
+    <header>
+      <h1>Подтверждение политики</h1>
+      <p>Подпись разрешает TradingBot совершать сделки с указанного кошелька в пределах этой политики до истечения её срока.</p>
+      <dl>
+        <dt>Торговый кошелёк</dt><dd><code>{{ .Wallet }}</code></dd>
+        <dt>Подписывает Phantom</dt><dd><code>{{ .Authority }}</code></dd>
+        <dt>Действует до</dt><dd><time id="expires-at" datetime="{{ .ExpiresAt }}">{{ .ExpiresAt }} (UTC)</time></dd>
+      </dl>
+    </header>
+    {{ range .Routes }}
+    <section>
+      <h2>{{ if .Label }}{{ .Label }}{{ else }}Профиль маршрута{{ end }}</h2>
+      <dl>
+        <dt>SHA-256 профиля</dt><dd><code>{{ .ProfileSHA256 }}</code></dd>
+        <dt>Максимальный вход</dt><dd>{{ if eq .MaximumInputAmount "18446744073709551615" }}В пределах доступного баланса кошелька{{ else }}{{ .MaximumInputAmount }} в минимальных единицах токена{{ end }}</dd>
+        <dt>Минимальный выход на единицу входа</dt><dd>{{ .MinimumOutputNumerator }} / {{ .MinimumOutputDenominator }}</dd>
+        <dt>Максимальная сетевая комиссия</dt><dd>{{ .MaximumFeeLamports }} лампортов</dd>
+        <dt>Максимальное проскальзывание</dt><dd>{{ .MaximumSlippageBPS }} б. п.</dd>
+      </dl>
+    </section>
+    {{ end }}
+    <details>
+      <summary>Точный текст подписи</summary>
+      <pre>{{ .Message }}</pre>
+    </details>
+    <div class="actions">
+      <button id="approve" type="button">Подписать политику в Phantom</button>
+      <p id="status" role="status" aria-live="polite"></p>
+    </div>
+  </main>
+</body>
+</html>

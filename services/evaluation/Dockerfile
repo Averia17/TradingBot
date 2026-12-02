@@ -20,4 +20,4 @@ COPY --from=build /opt/evaluation/.venv ./.venv
 COPY --from=build /opt/evaluation/uv.lock ./uv.lock
 USER 65532:65532
 ENTRYPOINT ["/opt/evaluation/.venv/bin/tradingbot-evaluation"]
-CMD ["probe-engine"]
+CMD ["doctor"]

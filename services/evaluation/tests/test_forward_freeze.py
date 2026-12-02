@@ -4,6 +4,7 @@ from pathlib import Path
 
 import msgspec
 import pytest
+from service import command
 
 from tradingbot_evaluation.__main__ import main
 from tradingbot_evaluation.forward_freeze import (
@@ -235,17 +236,23 @@ def test_rejects_escaped_symlink(bundle):
         forward_configuration_sha256(root, plan)
 
 
-def test_rejects_unknown_versions_fields_and_duplicates():
-    doc = _plan_doc()
-    doc["schema_version"] = "0.2"
-    with pytest.raises(ValueError, match="schema_version"):
-        _load(doc)
-    doc["schema_version"] = "0.1"
-    doc["unregistered"] = "unknown"
-    with pytest.raises(ValueError, match="[Uu]nknown field"):
-        _load(doc)
-    with pytest.raises(ValueError, match="[Dd]uplicate"):
-        load_forward_plan(b'{"schema_version":"0.1","schema_version":"0.1"}')
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"schema_version": "0.2"}, b"schema_version"),
+        ({"schema_version": "0.1", "unregistered": "unknown"}, b"unknown field"),
+        (b'{"schema_version":"0.1","schema_version":"0.1"}', b"duplicate"),
+    ],
+    ids=["invalid_version", "unknown_field", "duplicate_field"],
+)
+def test_forward_config_invalid_plan(bundle, payload, message):
+    root, plan = bundle
+    path = root / "plan.json"
+    path.write_bytes(payload if isinstance(payload, bytes) else json.dumps(plan | payload).encode())
+    result = command("forward-config-sha256", path, "--root", root)
+    assert result.returncode == 2
+    assert message in result.stderr.lower()
+
 
 
 def test_file_missing_or_unbounded_is_rejected(bundle, monkeypatch):
@@ -259,16 +266,3 @@ def test_file_missing_or_unbounded_is_rejected(bundle, monkeypatch):
     monkeypatch.setattr("tradingbot_evaluation.forward_freeze.MAX_ARTIFACT_BYTES", 128)
     with pytest.raises(ValueError, match="artifact size"):
         forward_configuration_sha256(root, plan)
-
-
-def test_checked_in_contracts_match_serialized_documents():
-    from tradingbot_evaluation.forward_freeze import ForwardFreeze, ForwardPlan
-
-    for path, contract in (("forward-plan", ForwardPlan), ("forward-freeze", ForwardFreeze)):
-        published = json.loads((ROOT / "contracts" / (path + ".schema.json")).read_bytes())
-        assert published == {
-            "$schema": "https://json-schema.org/draft/2020-12/schema"
-        } | msgspec.json.schema(contract)
-    plan = load_forward_plan((ROOT / "contracts" / "valid-forward-plan.json").read_bytes())
-    digest = forward_configuration_sha256(ROOT, plan)
-    assert len(digest) == 64

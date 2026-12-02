@@ -72,6 +72,10 @@ func priceHandler(market Market) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "invalid_price_request")
 			return
 		}
+		if market == nil {
+			writeError(w, http.StatusServiceUnavailable, "price_provider_disabled")
+			return
+		}
 		price, err := market.Price(r.Context(), mints[0])
 		writeProviderResponse(w, price, err, "invalid_price_request")
 	}

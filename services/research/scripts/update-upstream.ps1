@@ -9,7 +9,12 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $taskRoot = Split-Path -Parent $PSScriptRoot
 $taskCommand = if ($CheckOnly) { 'check' } else { 'update' }
-$taskArguments = @('run', '--no-project', '--python', '3.12', 'python', 'scripts/upstream.py', $taskCommand, '--repo', $Repository)
+$taskArguments = @('run', '--no-project', '--python', '3.12', 'python')
+if ($Repository -eq 'trading-agents') {
+    $taskArguments += @('-m', 'tradingbot.tradingagents_worker_runtime', $taskCommand)
+} else {
+    $taskArguments += @('scripts/upstream.py', $taskCommand, '--repo', $Repository)
+}
 if ($Release) { $taskArguments += @('--ref', $Release) }
 Push-Location $taskRoot
 try {

@@ -21,11 +21,23 @@ import (
 // NVDAxCLMMProfile pins a single authorized account and lookup layout, the
 // observed Token-2022 mint configuration and the owner's compute ceilings.
 type NVDAxCLMMProfile struct {
-	MessageLayoutSHA256 string                                   `json:"message_layout_sha256"`
-	MintDataSHA256      string                                   `json:"mint_data_sha256"`
-	LoadedAddresses     solana_balance.SettlementLoadedAddresses `json:"loaded_addresses"`
-	ComputeBudgetCaps   ComputeBudgetCaps                        `json:"compute_budget_caps"`
+	// The zero value means legacy Route and preserves existing signed hashes.
+	RouteInstructionFormat string                                   `json:"route_instruction_format,omitempty"`
+	MessageLayoutSHA256    string                                   `json:"message_layout_sha256"`
+	MintDataSHA256         string                                   `json:"mint_data_sha256"`
+	LoadedAddresses        solana_balance.SettlementLoadedAddresses `json:"loaded_addresses"`
+	ComputeBudgetCaps      ComputeBudgetCaps                        `json:"compute_budget_caps"`
 }
+
+// NVDAxRouteV2Format explicitly opts a signed CLMM profile into RouteV2.
+const NVDAxRouteV2Format = "route_v2"
+
+var (
+	// Jupiter RouteV2 and one Borsh RoutePlanStepV2 for RaydiumClmmV2.
+	// https://docs.rs/jupiter-solana-client/1.0.2/src/jupiter_solana_client/generated/instructions/route_v2.rs.html
+	nvdaCLMMRouteV2Discriminator = [...]byte{187, 100, 250, 204, 49, 196, 175, 20}
+	nvdaCLMMRouteV2Plan          = [...]byte{1, 0, 0, 0, 40, 0x10, 0x27, 0, 1}
+)
 
 type nvdaSigningChain interface {
 	SigningPreflight
@@ -71,7 +83,8 @@ func verifyNVDAxForSigning(ctx context.Context, chain nvdaSigningChain, prepared
 	if err != nil || layout != profile.MessageLayoutSHA256 ||
 		message.Header.NumRequiredSignatures != 1 || message.Header.NumReadonlySignedAccounts != 0 ||
 		message.Header.NumReadonlyUnsignedAccounts != policy.ReadonlyUnsignedAccounts ||
-		len(message.AddressTableLookups) != 1 || message.AddressTableLookups[0].AccountKey != nvdaCLMMTable ||
+		len(message.AddressTableLookups) != 1 ||
+		(policy.ExecutionTransport == "" && message.AddressTableLookups[0].AccountKey != nvdaCLMMTable) ||
 		!samePublicKeys(message.AccountKeys, policy.AccountKeys) || message.AccountKeys[0].String() != policy.Owner {
 		return VerifiedSwap{}, errors.New("NVDAx message differs from the authorized account layout")
 	}
@@ -86,9 +99,7 @@ func verifyNVDAxForSigning(ctx context.Context, chain nvdaSigningChain, prepared
 		return VerifiedSwap{}, errors.New("NVDAx compute and base fees differ from the authorized quote")
 	}
 	route := message.Instructions[2]
-	if len(route.Data) != nvdaCLMMRouteDataLength || !bytes.Equal(route.Data[:len(nvdaCLMMRoutePrefix)], nvdaCLMMRoutePrefix[:]) ||
-		binary.LittleEndian.Uint64(route.Data[16:24]) != inputAmount || binary.LittleEndian.Uint64(route.Data[24:32]) != quoted ||
-		binary.LittleEndian.Uint16(route.Data[32:34]) != prepared.SlippageBPS || route.Data[34] != 0 ||
+	if !matchesNVDAxInstruction(route.Data, profile.RouteInstructionFormat, inputAmount, quoted, prepared.SlippageBPS) ||
 		!slices.Equal(route.Accounts, policy.InstructionAccounts) {
 		return VerifiedSwap{}, errors.New("NVDAx instruction differs from its approved swap and amounts")
 	}
@@ -126,6 +137,24 @@ func verifyNVDAxForSigning(ctx context.Context, chain nvdaSigningChain, prepared
 	}, nil
 }
 
+func matchesNVDAxInstruction(data []byte, format string, input, quote uint64, slippage uint16) bool {
+	switch format {
+	case "":
+		return len(data) == nvdaCLMMRouteDataLength && bytes.Equal(data[:len(nvdaCLMMRoutePrefix)], nvdaCLMMRoutePrefix[:]) &&
+			binary.LittleEndian.Uint64(data[16:24]) == input && binary.LittleEndian.Uint64(data[24:32]) == quote &&
+			binary.LittleEndian.Uint16(data[32:34]) == slippage && data[34] == 0
+	case NVDAxRouteV2Format:
+		return len(data) == 39 && bytes.Equal(data[:8], nvdaCLMMRouteV2Discriminator[:]) &&
+			binary.LittleEndian.Uint64(data[8:16]) == input && binary.LittleEndian.Uint64(data[16:24]) == quote &&
+			binary.LittleEndian.Uint16(data[24:26]) == slippage &&
+			binary.LittleEndian.Uint16(data[26:28]) == 0 && // platform fee
+			binary.LittleEndian.Uint16(data[28:30]) == 0 && // positive slippage fee
+			bytes.Equal(data[30:], nvdaCLMMRouteV2Plan[:])
+	default:
+		return false
+	}
+}
+
 func samePublicKeys(actual solana.PublicKeySlice, expected []string) bool {
 	if len(actual) != len(expected) {
 		return false
@@ -158,15 +187,27 @@ func checkNVDAxCLMMAccounts(message solana.Message, resolved solana_balance.Look
 		key      solana.PublicKey
 		writable bool
 	}
-	// Legacy Jupiter Route, followed by the named Raydium SwapV2 CPI roles.
+	// Legacy Jupiter Route roles. The fee and optional destination use the
+	// Jupiter program as a sentinel.
 	roles := []role{
 		{solana.Token2022ProgramID, false}, {owner, true}, {input, true}, {output, true}, {jupiterProgram, false},
 		{outMint, false}, {jupiterProgram, false}, {eventAuthority, false}, {jupiterProgram, false},
+	}
+	if policy.NVDAxCLMM != nil && policy.NVDAxCLMM.RouteInstructionFormat == NVDAxRouteV2Format {
+		// RouteV2 names both mints and token programs. Require the optional
+		// destination sentinel observed for the owner ATA route.
+		roles = []role{
+			{owner, true}, {input, true}, {output, true}, {inMint, false}, {outMint, false},
+			{inProgram, false}, {outProgram, false}, {jupiterProgram, false}, {eventAuthority, false}, {jupiterProgram, false},
+		}
+	}
+	// Both Jupiter methods use the same named Raydium SwapV2 CPI roles.
+	roles = append(roles, []role{
 		{nvdaCLMMProgram, false}, {owner, true}, {nvdaCLMMReadonly[5], false}, {nvdaCLMMWritable[0], true},
 		{input, true}, {output, true}, {inVault, true}, {outVault, true}, {nvdaCLMMWritable[3], true},
 		{solana.TokenProgramID, false}, {solana.Token2022ProgramID, false}, {solana.MemoProgramID, false},
 		{inMint, false}, {outMint, false},
-	}
+	}...)
 	indices := policy.InstructionAccounts
 	if len(indices) < len(roles)+2 || len(indices) > len(roles)+5 {
 		return solana.PublicKey{}, solana.PublicKey{}, invalid

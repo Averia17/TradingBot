@@ -1,4 +1,4 @@
-"""Run a local synthetic evaluation or report the installed runtime identity."""
+"""Run a historical evaluation or report the installed runtime identity."""
 
 import argparse
 import json
@@ -37,7 +37,6 @@ from tradingbot_evaluation.replay import (
     Replay,
     load_replay,
     run_replay,
-    synthetic_probe,
 )
 from tradingbot_evaluation.replay_evidence import (
     derive_identity_replay_evidence,
@@ -85,7 +84,6 @@ def _parser() -> argparse.ArgumentParser:
         return subparser
 
     command("doctor", _doctor, "Report installed versions and lock identity")
-    command("probe-engine", lambda _: synthetic_probe(), "Run the two-equity native smoke fixture")
     command("schema", _schema, "Write the replay input JSON schema to stdout").set_defaults(
         contract=Replay
     )

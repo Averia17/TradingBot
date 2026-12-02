@@ -59,16 +59,18 @@ type securityBinding struct {
 }
 
 type jobRequest struct {
-	Version          string            `json:"job_schema_version"`
-	ID               string            `json:"job_id"`
-	Portfolio        json.RawMessage   `json:"portfolio"`
-	RequestedSymbols []string          `json:"requested_symbols"`
-	DataManifest     manifest          `json:"data_manifest"`
-	PolicyVersion    string            `json:"policy_version"`
-	MaxLLMCalls      int               `json:"max_llm_calls"`
-	IdentityRegistry *manifest         `json:"identity_registry,omitempty"`
-	SecurityBindings []securityBinding `json:"security_bindings,omitempty"`
-	AnalysisMode     string            `json:"analysis_mode,omitempty"`
+	Version               string                           `json:"job_schema_version"`
+	ID                    string                           `json:"job_id"`
+	Portfolio             json.RawMessage                  `json:"portfolio"`
+	RequestedSymbols      []string                         `json:"requested_symbols"`
+	DataManifest          manifest                         `json:"data_manifest"`
+	PolicyVersion         string                           `json:"policy_version"`
+	MaxLLMCalls           int                              `json:"max_llm_calls"`
+	IdentityRegistry      *manifest                        `json:"identity_registry,omitempty"`
+	SecurityBindings      []securityBinding                `json:"security_bindings,omitempty"`
+	AnalysisMode          string                           `json:"analysis_mode,omitempty"`
+	StrategyProfile       contract.ResearchStrategyProfile `json:"strategy_profile,omitempty"`
+	AddOnlyCashReserveBPS contract.AddOnlyCashReserveBPS   `json:"add_only_cash_reserve_bps,omitempty"`
 }
 
 func validIdentityRegistry(registry *manifest) bool {

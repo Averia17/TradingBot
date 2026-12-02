@@ -1,0 +1,189 @@
+package tests
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestPortfolioCommand(t *testing.T) {
+	payload := strings.Replace(string(fixture(t, "valid-paper-portfolio-report")), `"7d"`, `"30d"`, 1)
+	for _, tc := range []struct {
+		name, body, button, text string
+	}{
+		{"summary_success", payload, "", "1013.5 USD"},
+		{"positions_success", payload, "Позиции", "equity:ABC"},
+		{"performance_success", payload, "Доходность", "1.25%"},
+		{"invalid_amount", strings.Replace(payload, `"1013.5"`, `"1e3"`, 1), "", "Отчёт PAPER сейчас недоступен."},
+		{"invalid_schema", strings.Replace(payload, `"1.0"`, `"2.0"`, 1), "", "Отчёт PAPER сейчас недоступен."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			analytics := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/portfolio" || r.URL.Query().Get("period") != "30d" {
+					t.Errorf("unexpected analytics request %s %s", r.Method, r.URL)
+				}
+				requests.Add(1)
+				fmt.Fprint(w, tc.body)
+			})
+			bot, stub := telegramCommands(t)
+			ctx := startCommands(t, bot, analytics.URL, analytics.URL, "")
+			stub.command(1, ownerID, "/portfolio")
+			got := reply(t, ctx, stub)
+			if tc.button != "" {
+				stub.click(2, ownerID, findButton(t, got, tc.button))
+				got = reply(t, ctx, stub)
+			}
+			if !strings.Contains(got.Text, tc.text) || requests.Load() != 1 || len(stub.replies) != 0 {
+				t.Fatalf("unexpected Telegram response %q, analytics requests=%d", got.Text, requests.Load())
+			}
+		})
+	}
+}
+
+func TestPortfolioUnauthorizedUser(t *testing.T) {
+	analytics := testServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("unauthorized command reached analytics")
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	bot, stub := telegramCommands(t)
+	ctx := startCommands(t, bot, analytics.URL, "", "")
+	stub.command(1, ownerID+1, "/portfolio")
+	waitFor(t, ctx, func() bool { return stub.offset.Load() == 2 })
+	if len(stub.replies) != 0 {
+		t.Fatal("unauthorized command received a portfolio reply")
+	}
+}
+
+func TestResearchArchive(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		var reads atomic.Int32
+		research := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/v1/research/portfolio-report" ||
+				r.URL.RawQuery != "" || r.Header.Get("Accept") != "application/json" {
+				t.Errorf("unexpected research request %s %s", r.Method, r.URL)
+			}
+			reads.Add(1)
+			fmt.Fprintf(w, `{"schema_version":"1.0","status":"ready","report_id":%q,"as_of":"2026-10-19T20:00:00Z",
+				"sections":[{"title":"Портфель","text":"Анализ позиций"},
+				{"title":"AAPL","text":"Инструментальный тезис"}]}`, strings.Repeat("a", 64))
+		})
+		bot, stub := telegramCommands(t)
+		ctx := startCommands(t, bot, "", research.URL, "")
+		stub.command(1, ownerID, "/start")
+		start := reply(t, ctx, stub)
+		button := findButton(t, start, "Аналитика TradingAgents")
+		stub.click(2, ownerID+1, button)
+		stub.click(3, ownerID, button)
+		first := reply(t, ctx, stub)
+		if !first.Preview.Disabled || !strings.Contains(first.Text, "Анализ позиций") {
+			t.Fatalf("invalid first page: %q", first.Text)
+		}
+		stub.click(4, ownerID, findButton(t, first, "Дальше"))
+		second := reply(t, ctx, stub)
+		if !strings.Contains(second.Text, "Инструментальный тезис") || reads.Load() != 1 || stub.clicks.Load() != 2 {
+			t.Fatalf("invalid paged archive response: %q, reads=%d, callbacks=%d", second.Text, reads.Load(), stub.clicks.Load())
+		}
+	})
+	for _, tc := range []struct{ name, body, text string }{
+		{"empty_archive", `{"schema_version":"1.0","status":"not_available"}`, "Сохранённых отчётов"},
+		{"invalid_archive", `{"schema_version":"1.0","status":"ready","sections":[]}`, "Отчёт TradingAgents сейчас недоступен."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			research := testServer(t, func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, tc.body) })
+			bot, stub := telegramCommands(t)
+			ctx := startCommands(t, bot, "", research.URL, "")
+			stub.command(1, ownerID, "/research")
+			if message := reply(t, ctx, stub); !strings.Contains(message.Text, tc.text) {
+				t.Fatalf("unexpected reply: %q", message.Text)
+			}
+		})
+	}
+}
+
+func TestResearchRefreshSuccess(t *testing.T) {
+	const jobID = "9a7e35e4-7fae-40be-9d96-c586cb95bad2"
+	token := strings.Repeat("a", 64)
+	var starts, reads atomic.Int32
+	research := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			t.Error("missing refresh authorization")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v1/research/portfolio-refresh":
+			starts.Add(1)
+			var body struct {
+				RequestID string `json:"request_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.RequestID) != 36 {
+				t.Errorf("invalid refresh request: %v", err)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprintf(w, `{"schema_version":"1.0","status":"queued","job_id":%q}`, jobID)
+		case "GET /v1/research/portfolio-refresh/" + jobID:
+			reads.Add(1)
+			fmt.Fprintf(w, `{"schema_version":"1.0","status":"completed","job_id":%q,
+				"report":{"schema_version":"1.0","status":"ready","report_id":%q,"as_of":"2026-10-19T20:00:00Z",
+				"sections":[{"title":"Портфель","text":"Анализ завершённого задания"}]}}`, jobID, strings.Repeat("a", 64))
+		default:
+			t.Errorf("unexpected research request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	bot, stub := telegramCommands(t)
+	ctx := startCommands(t, bot, "", research.URL, token)
+	stub.command(1, ownerID, "/start")
+	button := findButton(t, reply(t, ctx, stub), "Запустить анализ TradingAgents")
+	stub.click(2, ownerID, button)
+	if message := reply(t, ctx, stub); !strings.Contains(message.Text, "в очереди") {
+		t.Fatalf("unexpected queued reply: %q", message.Text)
+	}
+	if message := reply(t, ctx, stub); !strings.Contains(message.Text, "Анализ завершённого задания") ||
+		starts.Load() != 1 || reads.Load() != 1 {
+		t.Fatalf("unexpected completion: %q, starts=%d, reads=%d", message.Text, starts.Load(), reads.Load())
+	}
+}
+
+func TestResearchRefreshRefusal(t *testing.T) {
+	const jobID = "9a7e35e4-7fae-40be-9d96-c586cb95bad2"
+	for _, tc := range []struct {
+		name, body, text string
+		status           int
+	}{
+		{"empty_inputs", `{"error":"research_input_unavailable"}`, "Актуальные данные для запуска TradingAgents пока недоступны.", http.StatusServiceUnavailable},
+		{"expired_job", fmt.Sprintf(`{"schema_version":"1.0","status":"expired","job_id":%q}`, jobID), "Истёк срок выполнения анализа TradingAgents.", http.StatusOK},
+		{"failed_job", fmt.Sprintf(`{"schema_version":"1.0","status":"failed","job_id":%q}`, jobID), "Анализ TradingAgents завершился ошибкой.", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			research := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/research/portfolio-refresh" {
+					t.Errorf("unexpected refresh request %s %s", r.Method, r.URL)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			})
+			bot, stub := telegramCommands(t)
+			ctx := startCommands(t, bot, "", research.URL, strings.Repeat("a", 64))
+			stub.command(1, ownerID, "/research")
+			if got := reply(t, ctx, stub).Text; got != tc.text {
+				t.Fatalf("unexpected Telegram response %q", got)
+			}
+		})
+	}
+}
+
+func findButton(t *testing.T, message telegramMessage, label string) string {
+	t.Helper()
+	for _, row := range message.Keyboard.Rows {
+		for _, button := range row {
+			if button.Text == label && button.Data != "" && len(button.Data) <= 64 {
+				return button.Data
+			}
+		}
+	}
+	t.Fatalf("Telegram response omitted button %q: %+v", label, message)
+	return ""
+}

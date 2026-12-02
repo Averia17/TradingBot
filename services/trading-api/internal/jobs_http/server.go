@@ -270,6 +270,7 @@ func (h handler) validateCreate(input createRequest) (jobs.CreateJob, contract.P
 	var fields map[string]json.RawMessage
 	var id, version, policyVersion string
 	if contract.Decode(input.Request, contract.ResearchJobs, &fields) != nil ||
+		fields["strategy_profile"] != nil || fields["add_only_cash_reserve_bps"] != nil ||
 		json.Unmarshal(fields["job_id"], &id) != nil || id != input.ID ||
 		json.Unmarshal(fields["job_schema_version"], &version) != nil ||
 		json.Unmarshal(fields["policy_version"], &policyVersion) != nil ||

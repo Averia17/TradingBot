@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from service import TESTDATA
 
 from tradingbot.identity_audit import MAX_IDENTITY_EXPORT_BYTES, audit_identity_export
 from tradingbot.prepared_analysis import build_prepared_reports
@@ -26,9 +27,9 @@ def encoded(value):
 
 @pytest.fixture
 def case(tmp_path):
-    job = json.loads((ROOT / "contracts/valid-research-identity-job.json").read_bytes())
+    job = json.loads((TESTDATA / "valid-research-identity-job.json").read_bytes())
     result = json.loads(
-        (ROOT / "contracts/valid-research-identity-result-request.json").read_bytes()
+        (TESTDATA / "valid-research-identity-result-request.json").read_bytes()
     )
     result.pop("worker_id")
     result.pop("lease_token")
@@ -152,7 +153,8 @@ def test_audit_preserves_go_completion_order_for_distinct_jobs(tmp_path, case):
 
 
 @pytest.mark.parametrize("source", ["local_archive", "synthetic_fixture"])
-def test_prepared_audit_rebuilds_reports_from_the_pinned_local_archive(tmp_path, case, source):
+@pytest.mark.parametrize("settings", [{}, {"strategy_profile": "swing_3d_v1"}, {"add_only_cash_reserve_bps": 2000}])
+def test_prepared_audit_rebuilds_reports_from_the_pinned_local_archive(tmp_path, case, source, settings):
     job, result, owner = case
     archive_path = tmp_path / job["data_manifest"]["ref"]
     archive = json.loads(archive_path.read_bytes())
@@ -173,6 +175,7 @@ def test_prepared_audit_rebuilds_reports_from_the_pinned_local_archive(tmp_path,
     archive_path.write_bytes(archive_bytes)
     job["data_manifest"]["sha256"] = digest(archive_bytes)
     job.update(job_schema_version="0.3", analysis_mode="prepared_provider", max_llm_calls=1)
+    job.update(settings)
     projected = load_identity_snapshot(
         tmp_path,
         job["data_manifest"],
@@ -207,11 +210,22 @@ def test_prepared_audit_rebuilds_reports_from_the_pinned_local_archive(tmp_path,
             verify(raw, tmp_path, owner)
         return
     assert verify(raw, tmp_path, owner)["status"] == "verified"
+    if "add_only_cash_reserve_bps" in settings:
+        saved_intent = result["batch"]["intents"][0]
+        result["batch"]["intents"][0] = saved_intent | {
+            "action": "BUY", "notional_usd": job["portfolio"]["cash_usd"],
+            "confidence": 0.8, "expected_return_pct": 2.0,
+        }
+        with pytest.raises(ValueError, match="add-only cash reserve"):
+            verify(seal(), tmp_path, owner)
+        result["batch"]["intents"][0] = saved_intent
     result["reports"]["TSLA"]["market_report"] += "\nchanged"
     with pytest.raises(ValueError, match="prepared reports differ"):
         verify(seal(), tmp_path, owner)
     job["job_schema_version"] = "0.2"
     del job["analysis_mode"]
+    for field in settings:
+        del job[field]
     with pytest.raises(ValueError, match="result version"):
         verify(seal(), tmp_path, owner)
 

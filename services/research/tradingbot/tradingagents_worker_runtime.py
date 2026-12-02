@@ -10,8 +10,20 @@ import subprocess
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from tradingbot.upstream import TRADING_AGENTS_URL, UpstreamError, _exclusive, _git, _version
+from tradingbot.upstream import (
+    TRADING_AGENTS_URL,
+    Runner,
+    UpstreamError,
+    _checks,
+    _exclusive,
+    _git,
+    _report,
+    _run,
+    _version,
+    latest_release,
+)
 
 ADAPTER_CONTRACT = "tradingagents-worker/1"
 _MIN_NODE_MAJOR = 22
@@ -23,6 +35,7 @@ _BUILT_ENTRY_POINTS = (
     "models/providers.js",
 )
 _BUILD_STAMP = ".tradingbot-build.json"
+_LOCK_FILE = "tradingagents_worker_lock.json"
 
 
 @dataclass(frozen=True)
@@ -37,7 +50,7 @@ class WorkerRuntime:
 
 
 def _lock() -> dict:
-    lock = json.loads(files("tradingbot").joinpath("tradingagents_worker_lock.json").read_text())
+    lock = json.loads(files("tradingbot").joinpath(_LOCK_FILE).read_text(encoding="utf-8"))
     if (
         lock["repository"] != TRADING_AGENTS_URL
         or not re.fullmatch(r"[0-9a-f]{40}", lock["source_commit"])
@@ -74,6 +87,10 @@ def _node() -> tuple[Path, str]:
     return node, detected.removeprefix("v")
 
 
+def _package_lock_digest(data: bytes) -> str:
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
 def _verify_source(source: Path, lock: dict, *, allow_empty: bool = False) -> bool:
     if not source.is_dir():
         raise UpstreamError("TradingAgents worker checkout is missing. Run the research bootstrap.")
@@ -90,14 +107,14 @@ def _verify_source(source: Path, lock: dict, *, allow_empty: bool = False) -> bo
         raise UpstreamError("TradingAgents worker HEAD differs from its release lock")
     try:
         metadata = json.loads((source / "package.json").read_text(encoding="utf-8"))
-        package_lock = (source / "package-lock.json").read_bytes().replace(b"\r\n", b"\n")
+        package_lock = (source / "package-lock.json").read_bytes()
     except (OSError, ValueError) as exc:
         raise UpstreamError("Could not read the pinned TradingAgents worker package") from exc
     if (
         metadata.get("name") != "tradingagents"
         or metadata.get("type") != "module"
         or metadata.get("version") != _version(lock["ref"])
-        or hashlib.sha256(package_lock).hexdigest() != lock["package_lock_sha256"]
+        or _package_lock_digest(package_lock) != lock["package_lock_sha256"]
     ):
         raise UpstreamError("TradingAgents worker package metadata differs from its release lock")
     return True
@@ -146,6 +163,10 @@ def verify_worker_runtime(root: Path | None = None) -> WorkerRuntime:
         if override
         else _source(root or Path(__file__).resolve().parents[1], lock)
     )
+    return _verify_runtime(source, lock)
+
+
+def _verify_runtime(source: Path, lock: dict) -> WorkerRuntime:
     _verify_source(source, lock)
     dist = source / "dist"
     if not (source / "node_modules" / "zod" / "package.json").is_file() or any(
@@ -178,74 +199,183 @@ def verify_worker_runtime(root: Path | None = None) -> WorkerRuntime:
 
 
 def install_worker_runtime(root: Path) -> WorkerRuntime:
-    lock = _lock()
+    with _exclusive(root):
+        return _install(root, _lock())
+
+
+def _install(root: Path, lock: dict) -> WorkerRuntime:
     _node()
     npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
     if npm is None:
         raise UpstreamError("TradingAgents worker bootstrap requires npm")
     source = _source(root, lock)
-    with _exclusive(root):
-        if not source.exists():
-            source.mkdir(parents=True)
-            _git(source, "init")
-            _git(source, "remote", "add", "upstream", lock["repository"])
-        if not _verify_source(source, lock, allow_empty=True):
-            _git(
-                source,
-                "fetch",
-                "--depth",
-                "1",
-                "--no-tags",
-                "upstream",
-                f"refs/tags/{lock['ref']}",
-                timeout=60,
-            )
-            if _git(source, "rev-parse", "FETCH_HEAD^{commit}") != lock["source_commit"]:
-                raise UpstreamError(
-                    "TradingAgents worker release tag does not match the pinned commit"
-                )
-            _git(source, "switch", "--no-overwrite-ignore", "--detach", lock["source_commit"])
-            _verify_source(source, lock)
-        dist = source / "dist"
-        modules = source / "node_modules"
-        if any(path.is_symlink() or path.is_junction() for path in (dist, modules)):
-            raise UpstreamError("TradingAgents worker build directories must be local")
-        stamp = dist / _BUILD_STAMP
-        stamp.unlink(missing_ok=True)
+    if not source.exists():
+        source.mkdir(parents=True)
+        _git(source, "init")
+        _git(source, "remote", "add", "upstream", lock["repository"])
+    if not _verify_source(source, lock, allow_empty=True):
+        if _fetch_tag(source, "upstream", lock["ref"]) != lock["source_commit"]:
+            raise UpstreamError("TradingAgents worker release tag does not match the pinned commit")
+        _git(source, "switch", "--no-overwrite-ignore", "--detach", lock["source_commit"])
+        _verify_source(source, lock)
+    dist = source / "dist"
+    modules = source / "node_modules"
+    if any(path.is_symlink() or path.is_junction() for path in (dist, modules)):
+        raise UpstreamError("TradingAgents worker build directories must be local")
+    stamp = dist / _BUILD_STAMP
+    stamp.unlink(missing_ok=True)
+    try:
+        subprocess.run(
+            [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+            cwd=source,
+            check=True,
+            timeout=300,
+        )
+        subprocess.run([npm, "run", "build"], cwd=source, check=True, timeout=90)
+        subprocess.run(
+            [npm, "prune", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
+            cwd=source,
+            check=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UpstreamError(
+            "Could not install or compile the pinned TradingAgents worker package"
+        ) from exc
+    stamp.write_text(json.dumps(_stamp_identity(lock, dist)) + "\n", encoding="utf-8")
+    return _verify_runtime(source, lock)
+
+
+def _fetch_tag(source: Path, remote: str, tag: str) -> str:
+    _git(source, "fetch", "--depth", "1", "--no-tags", remote, f"refs/tags/{tag}", timeout=60)
+    return _git(source, "rev-parse", "FETCH_HEAD^{commit}")
+
+
+def _candidate_lock(current: dict, tag: str | None, expected_commit: str | None) -> dict:
+    if expected_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", expected_commit):
+        raise UpstreamError("Invalid expected commit SHA")
+    if tag is None:
+        latest = latest_release({"url": current["repository"]})
+        tag = max(
+            (current["ref"], latest), key=lambda item: tuple(map(int, _version(item).split(".")))
+        )
+    version = _version(tag)
+    with TemporaryDirectory(prefix="tradingbot-upstream-tag-") as temporary:
+        checkout = Path(temporary)
+        _git(checkout, "init", "--bare")
+        commit = _fetch_tag(checkout, current["repository"], tag)
+        if expected_commit is not None and commit != expected_commit:
+            raise UpstreamError("Candidate differs from expected commit")
+        if version == _version(current["ref"]) and commit != current["source_commit"]:
+            raise UpstreamError("TradingAgents worker release tag moved to a different commit")
         try:
-            subprocess.run(
-                [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-                cwd=source,
-                check=True,
-                timeout=300,
+            metadata = json.loads(_git(checkout, "show", f"{commit}:package.json"))
+            package_lock = subprocess.check_output(
+                ["git", "-C", str(checkout), "show", f"{commit}:package-lock.json"],
+                stderr=subprocess.DEVNULL,
+                timeout=10,
             )
-            subprocess.run([npm, "run", "build"], cwd=source, check=True, timeout=90)
-            subprocess.run(
-                [npm, "prune", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
-                cwd=source,
-                check=True,
-                timeout=120,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, UpstreamError, subprocess.SubprocessError) as exc:
             raise UpstreamError(
-                "Could not install or compile the pinned TradingAgents worker package"
+                f"Release {tag} has no supported TradingAgents Node package"
             ) from exc
-        stamp.write_text(json.dumps(_stamp_identity(lock, dist)) + "\n", encoding="utf-8")
-        return verify_worker_runtime(root)
+    if not isinstance(metadata, dict) or (
+        metadata.get("name"),
+        metadata.get("type"),
+        metadata.get("version"),
+    ) != ("tradingagents", "module", version):
+        raise UpstreamError(f"Release {tag} has incompatible TradingAgents Node package metadata")
+    candidate = {
+        "repository": current["repository"],
+        "ref": tag,
+        "source_commit": commit,
+        "package_lock_sha256": _package_lock_digest(package_lock),
+    }
+    if version == _version(current["ref"]):
+        if candidate["package_lock_sha256"] != current["package_lock_sha256"]:
+            raise UpstreamError(
+                "TradingAgents worker release package lock differs from the current pin"
+            )
+        return current
+    return candidate
+
+
+def check_worker_release(tag: str | None = None, expected_commit: str | None = None) -> dict:
+    current = _lock()
+    candidate = _candidate_lock(current, tag, expected_commit)
+    return {
+        "repository": candidate["repository"],
+        "current": current["ref"],
+        "latest": candidate["ref"],
+        "candidate_commit": candidate["source_commit"],
+        "package_lock_sha256": candidate["package_lock_sha256"],
+        "update_available": candidate != current,
+    }
+
+
+def update_worker_runtime(
+    root: Path,
+    tag: str | None = None,
+    expected_commit: str | None = None,
+    *,
+    run: Runner = _run,
+) -> dict:
+    with _exclusive(root):
+        current = _lock()
+        candidate = _candidate_lock(current, tag, expected_commit)
+        if candidate == current:
+            return {"status": "up_to_date", **current}
+        path = root / "tradingbot" / _LOCK_FILE
+        previous = path.read_bytes()
+        runtime = _install(root, candidate)
+        try:
+            path.write_text(json.dumps(candidate, indent=2) + "\n", encoding="utf-8")
+            _checks(root, run)
+            _verify_runtime(runtime.source, candidate)
+            return _report(
+                root,
+                {
+                    "status": "promoted",
+                    **candidate,
+                    "previous_commit": current["source_commit"],
+                    "compiled_dist_sha256": runtime.compiled_dist_sha256,
+                },
+            )
+        except (Exception, KeyboardInterrupt) as exc:
+            try:
+                path.write_bytes(previous)
+            except OSError as restore_exc:
+                raise UpstreamError(
+                    "Could not restore the previous TradingAgents worker lock"
+                ) from restore_exc
+            raise UpstreamError(
+                f"TradingAgents worker candidate failed; previous lock restored: {exc}"
+            ) from exc
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("install", "verify"))
+    parser.add_argument("command", choices=("install", "verify", "check", "update"))
     parser.add_argument("--root", type=Path)
+    parser.add_argument("--ref", help="Explicit stable release tag")
+    parser.add_argument("--expected-commit", help="Require this exact candidate SHA")
     args = parser.parse_args()
+    root = args.root or Path(__file__).resolve().parents[1]
     try:
+        if args.command == "check":
+            print(json.dumps(check_worker_release(args.ref, args.expected_commit)))
+            return
+        if args.command == "update":
+            print(json.dumps(update_worker_runtime(root, args.ref, args.expected_commit)))
+            return
+        if args.ref is not None or args.expected_commit is not None:
+            parser.error("--ref and --expected-commit require check or update")
         runtime = (
-            install_worker_runtime(args.root or Path(__file__).resolve().parents[1])
+            install_worker_runtime(root)
             if args.command == "install"
             else verify_worker_runtime(args.root)
         )
-    except UpstreamError as exc:
+    except (UpstreamError, OSError, ValueError) as exc:
         parser.exit(2, f"TradingAgents worker unavailable: {exc}\n")
     print(
         json.dumps(

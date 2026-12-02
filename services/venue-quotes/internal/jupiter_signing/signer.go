@@ -22,6 +22,7 @@ import (
 )
 
 var ErrReservation = errors.New("Jupiter swap does not match an active reservation")
+var ErrWalletMode = errors.New("Jupiter wallet mode does not support this signing operation")
 
 // MessageKey may be backed by KMS. Only the signing identity has access to it.
 type MessageKey interface {
@@ -39,6 +40,21 @@ type ReservationSource interface {
 	FenceSignedSwap(context.Context, Reservation, SignedBinding) error
 }
 
+// WalletExposureSource durably retains a reservation before releasing unsigned
+// bytes to a wallet. FenceSignedSwap requires the exact prior exposure for an
+// external signature. Exposure persists past the local approval deadline.
+type WalletExposureSource interface {
+	ReservationSource
+	FenceWalletExposure(context.Context, Reservation, WalletExposure) error
+}
+
+type WalletExposure struct {
+	UnsignedTransactionSHA256 string    `json:"unsigned_transaction_sha256"`
+	RecentBlockhash           string    `json:"recent_blockhash"`
+	LastValidBlockHeight      string    `json:"last_valid_block_height"`
+	ApprovalExpiresAt         time.Time `json:"approval_expires_at"`
+}
+
 type Reservation struct {
 	IntentID        string
 	ReservationID   string
@@ -52,17 +68,19 @@ type SignedBinding struct {
 	Signature               string
 	LastValidBlockHeight    string
 	ApprovalExpiresAt       time.Time
+	WalletExposure          *WalletExposure `json:"wallet_exposure,omitempty"`
 }
 
 type Request struct {
-	IntentID      string
-	ReservationID string
-	Prepared      jupiter.PreparedSwap
+	IntentID      string               `json:"intent_id"`
+	ReservationID string               `json:"reservation_id"`
+	Prepared      jupiter.PreparedSwap `json:"prepared"`
 }
 
 type Signer struct {
 	checker      jupiter_verify.SigningPreflight
 	reservations ReservationSource
+	exposures    WalletExposureSource
 	wallet       MessageKey
 	approver     MessageKey
 	walletPublic ed25519.PublicKey
@@ -72,27 +90,57 @@ type Signer struct {
 }
 
 func New(checker jupiter_verify.SigningPreflight, reservations ReservationSource, wallet, approver MessageKey, policy OwnerPolicy) (*Signer, error) {
-	if checker == nil || reservations == nil || wallet == nil || approver == nil ||
+	if wallet == nil {
+		return nil, errors.New("Jupiter signer requires a wallet signing key")
+	}
+	signer, err := newSigner(checker, reservations, approver, policy)
+	if err != nil {
+		return nil, err
+	}
+	if !wallet.PublicKey().Equal(signer.walletPublic) {
+		return nil, errors.New("Jupiter wallet key does not match the owner policy")
+	}
+	signer.wallet = wallet
+	return signer, nil
+}
+
+// NewWithExternalWallet verifies and approves an externally signed swap using
+// the wallet identity pinned by the owner policy.
+func NewWithExternalWallet(checker jupiter_verify.SigningPreflight, reservations ReservationSource, approver MessageKey, policy OwnerPolicy) (*Signer, error) {
+	exposures, supported := reservations.(WalletExposureSource)
+	if !supported {
+		return nil, errors.New("Jupiter external wallet requires a durable exposure source")
+	}
+	signer, err := newSigner(checker, reservations, approver, policy)
+	if err != nil {
+		return nil, err
+	}
+	signer.exposures = exposures
+	return signer, nil
+}
+
+func newSigner(checker jupiter_verify.SigningPreflight, reservations ReservationSource, approver MessageKey, policy OwnerPolicy) (*Signer, error) {
+	if checker == nil || reservations == nil || approver == nil ||
 		policy.hash == "" || !time.Now().Before(policy.expiresAt) {
-		return nil, errors.New("Jupiter signer requires verification, reservations, signing keys and an active policy")
+		return nil, errors.New("Jupiter signer requires verification, reservations, an approval key and an active policy")
 	}
-	walletPublic := slices.Clone(wallet.PublicKey())
-	approvalKey := slices.Clone(approver.PublicKey())
-	if _, err := jupiter_execution.DecodeApprovalPublicKey(base64.StdEncoding.EncodeToString(walletPublic)); err != nil {
-		return nil, errors.New("invalid Jupiter wallet signing key")
+	ownerKey, err := solana.PublicKeyFromBase58(policy.owner)
+	if err != nil || ownerKey.String() != policy.owner {
+		return nil, errors.New("invalid Jupiter policy wallet address")
 	}
-	if _, err := jupiter_execution.DecodeApprovalPublicKey(base64.StdEncoding.EncodeToString(approvalKey)); err != nil ||
+	walletPublic, err := jupiter_execution.DecodeApprovalPublicKey(base64.StdEncoding.EncodeToString(ownerKey[:]))
+	if err != nil {
+		return nil, errors.New("invalid Jupiter policy wallet signing key")
+	}
+	approvalKey, err := jupiter_execution.DecodeApprovalPublicKey(base64.StdEncoding.EncodeToString(approver.PublicKey()))
+	if err != nil ||
 		walletPublic.Equal(approvalKey) || walletPublic.Equal(policy.authority) || approvalKey.Equal(policy.authority) {
 		return nil, errors.New("Jupiter wallet, approval and owner policy require distinct Ed25519 keys")
 	}
-	owner := solana.PublicKeyFromBytes(walletPublic).String()
-	if owner != policy.owner {
-		return nil, errors.New("Jupiter wallet key does not match the owner policy")
-	}
 	return &Signer{
-		checker: checker, reservations: reservations, wallet: wallet, approver: approver,
+		checker: checker, reservations: reservations, approver: approver,
 		walletPublic: walletPublic, approvalKey: approvalKey,
-		owner: owner, policy: policy,
+		owner: policy.owner, policy: policy,
 	}, nil
 }
 
@@ -110,48 +158,16 @@ func PreparedSHA256(prepared jupiter.PreparedSwap) (string, error) {
 // Sign releases only the exact verified transaction and its independent v2
 // approval. The adapter owns the durable claim and submission.
 func (s *Signer) Sign(ctx context.Context, request Request) (jupiter_execution.Request, error) {
-	prepared := request.Prepared
-	if !jupiter_execution.ValidID(request.IntentID) || !jupiter_execution.ValidID(request.ReservationID) ||
-		!jupiter_execution.ValidProviderRequestID(prepared.ProviderRequestID) || prepared.Owner != s.owner {
-		return jupiter_execution.Request{}, ErrReservation
+	if s.wallet == nil {
+		return jupiter_execution.Request{}, ErrWalletMode
 	}
-	digest, err := PreparedSHA256(prepared)
+	verified, err := s.verifyReserved(ctx, request)
 	if err != nil {
 		return jupiter_execution.Request{}, err
 	}
-	reservation, err := s.reservations.ActiveSwap(ctx, request.IntentID, request.ReservationID)
-	if err != nil || reservation.IntentID != request.IntentID || reservation.ReservationID != request.ReservationID ||
-		reservation.PolicySHA256 != s.policy.hash || reservation.CandidateSHA256 != digest {
-		return jupiter_execution.Request{}, ErrReservation
-	}
-	reservation.Route.AccountKeys = slices.Clone(reservation.Route.AccountKeys)
-	reservation.Route.InstructionAccounts = slices.Clone(reservation.Route.InstructionAccounts)
-	if reservation.Route.NVDAxCLMM != nil {
-		profile := *reservation.Route.NVDAxCLMM
-		profile.LoadedAddresses.Writable = slices.Clone(profile.LoadedAddresses.Writable)
-		profile.LoadedAddresses.Readonly = slices.Clone(profile.LoadedAddresses.Readonly)
-		reservation.Route.NVDAxCLMM = &profile
-	}
-	if !s.policy.allows(reservation.Route, time.Now().UTC()) {
-		return jupiter_execution.Request{}, ErrReservation
-	}
-	expiry := reservation.Route.ExpiresAt
-	if prepared.ProviderExpiresAt != nil && prepared.ProviderExpiresAt.Before(expiry) {
-		expiry = *prepared.ProviderExpiresAt
-	}
-	if !time.Now().Before(expiry) {
-		return jupiter_execution.Request{}, ErrReservation
-	}
-	ctx, cancel := context.WithDeadline(ctx, expiry)
+	ctx, cancel := context.WithDeadline(ctx, verified.expiry)
 	defer cancel()
-	verified, err := jupiter_verify.VerifyForSigning(ctx, s.checker, prepared, reservation.Route)
-	if err != nil {
-		return jupiter_execution.Request{}, err
-	}
-	if !s.stillActive(ctx, reservation) {
-		return jupiter_execution.Request{}, ErrReservation
-	}
-	tx, err := verified.UnsignedTransaction()
+	tx, err := verified.swap.UnsignedTransaction()
 	if err != nil {
 		return jupiter_execution.Request{}, err
 	}
@@ -168,15 +184,140 @@ func (s *Signer) Sign(ctx context.Context, request Request) (jupiter_execution.R
 	if err != nil {
 		return jupiter_execution.Request{}, err
 	}
-	settlement, err := verified.BindSigned(encoded)
+	return s.approve(ctx, request, verified, encoded, tx.Signatures[0].String(), nil)
+}
+
+// WalletTransaction releases the unchanged unsigned bytes after validating and
+// atomically retaining the active reservation for external signing.
+func (s *Signer) WalletTransaction(ctx context.Context, request Request) (string, error) {
+	if s.exposures == nil {
+		return "", ErrWalletMode
+	}
+	verified, err := s.verifyReserved(ctx, request)
+	if err != nil {
+		return "", err
+	}
+	exposure, err := verified.walletExposure(request.Prepared.LastValidBlockHeight)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithDeadline(ctx, verified.expiry)
+	defer cancel()
+	if ctx.Err() != nil || s.exposures.FenceWalletExposure(ctx, verified.reservation, exposure) != nil || ctx.Err() != nil {
+		return "", ErrReservation
+	}
+	return request.Prepared.TransactionBase64, nil
+}
+
+// ApproveWalletTransaction accepts only an exact owner-signed copy of a
+// verified candidate whose wallet exposure was already recorded durably.
+func (s *Signer) ApproveWalletTransaction(ctx context.Context, request Request, signedTransaction string) (jupiter_execution.Request, error) {
+	if s.exposures == nil {
+		return jupiter_execution.Request{}, ErrWalletMode
+	}
+	signed, err := jupiter.ValidateSignedSwap(signedTransaction, s.owner)
 	if err != nil {
 		return jupiter_execution.Request{}, err
 	}
+	verified, err := s.verifyReserved(ctx, request)
+	if err != nil {
+		return jupiter_execution.Request{}, err
+	}
+	exposure, err := verified.walletExposure(request.Prepared.LastValidBlockHeight)
+	if err != nil {
+		return jupiter_execution.Request{}, err
+	}
+	ctx, cancel := context.WithDeadline(ctx, verified.expiry)
+	defer cancel()
+	return s.approve(ctx, request, verified, signedTransaction, signed.Signature, &exposure)
+}
+
+type verifiedReservation struct {
+	swap        jupiter_verify.VerifiedSwap
+	reservation Reservation
+	expiry      time.Time
+}
+
+func (verified verifiedReservation) walletExposure(lastValidBlockHeight string) (WalletExposure, error) {
+	tx, err := verified.swap.UnsignedTransaction()
+	if err != nil {
+		return WalletExposure{}, err
+	}
+	raw, err := tx.MarshalBinary()
+	if err != nil {
+		return WalletExposure{}, err
+	}
+	digest := sha256.Sum256(raw)
+	return WalletExposure{
+		UnsignedTransactionSHA256: hex.EncodeToString(digest[:]), RecentBlockhash: tx.Message.RecentBlockhash.String(),
+		LastValidBlockHeight: lastValidBlockHeight, ApprovalExpiresAt: verified.expiry.UTC(),
+	}, nil
+}
+
+func (s *Signer) verifyReserved(ctx context.Context, request Request) (verifiedReservation, error) {
+	prepared := request.Prepared
+	validJupiterOrder := prepared.ExecutionTransport == "" && jupiter_execution.ValidProviderRequestID(prepared.ProviderRequestID)
+	validRPCBuild := prepared.ExecutionTransport == jupiter.SolanaRPCTransport && prepared.ProviderRequestID == ""
+	if !jupiter_execution.ValidID(request.IntentID) || !jupiter_execution.ValidID(request.ReservationID) ||
+		(!validJupiterOrder && !validRPCBuild) || prepared.Owner != s.owner {
+		return verifiedReservation{}, ErrReservation
+	}
+	digest, err := PreparedSHA256(prepared)
+	if err != nil {
+		return verifiedReservation{}, err
+	}
+	reservation, err := s.reservations.ActiveSwap(ctx, request.IntentID, request.ReservationID)
+	if err != nil || reservation.IntentID != request.IntentID || reservation.ReservationID != request.ReservationID ||
+		reservation.PolicySHA256 != s.policy.hash || reservation.CandidateSHA256 != digest {
+		return verifiedReservation{}, ErrReservation
+	}
+	reservation.Route.AccountKeys = slices.Clone(reservation.Route.AccountKeys)
+	reservation.Route.InstructionAccounts = slices.Clone(reservation.Route.InstructionAccounts)
+	if reservation.Route.NVDAxCLMM != nil {
+		profile := *reservation.Route.NVDAxCLMM
+		profile.LoadedAddresses.Writable = slices.Clone(profile.LoadedAddresses.Writable)
+		profile.LoadedAddresses.Readonly = slices.Clone(profile.LoadedAddresses.Readonly)
+		reservation.Route.NVDAxCLMM = &profile
+	}
+	if !s.policy.allows(reservation.Route, time.Now().UTC()) {
+		return verifiedReservation{}, ErrReservation
+	}
+	expiry := reservation.Route.ExpiresAt
+	if prepared.ProviderExpiresAt != nil && prepared.ProviderExpiresAt.Before(expiry) {
+		expiry = *prepared.ProviderExpiresAt
+	}
+	if !time.Now().Before(expiry) {
+		return verifiedReservation{}, ErrReservation
+	}
+	ctx, cancel := context.WithDeadline(ctx, expiry)
+	defer cancel()
+	swap, err := jupiter_verify.VerifyForSigning(ctx, s.checker, prepared, reservation.Route)
+	if err != nil {
+		return verifiedReservation{}, err
+	}
+	if !s.stillActive(ctx, reservation) {
+		return verifiedReservation{}, ErrReservation
+	}
+	return verifiedReservation{swap: swap, reservation: reservation, expiry: expiry}, nil
+}
+
+func (s *Signer) approve(ctx context.Context, request Request, verified verifiedReservation,
+	encoded, signature string, exposure *WalletExposure,
+) (jupiter_execution.Request, error) {
+	settlement, err := verified.swap.BindSigned(encoded)
+	if err != nil {
+		return jupiter_execution.Request{}, err
+	}
+	version := "2"
+	if request.Prepared.ExecutionTransport == jupiter.SolanaRPCTransport {
+		version = "3"
+	}
 	approval, err := json.Marshal(jupiter_execution.Approval{
-		SchemaVersion: "2", Network: quotes.SolanaMainnet, Owner: s.owner,
+		SchemaVersion: version, Network: quotes.SolanaMainnet, Owner: s.owner,
 		IntentID: request.IntentID, ReservationID: request.ReservationID, PolicySHA256: s.policy.hash,
-		SignedTransactionSHA256: settlement.SignedTransactionSHA256, ProviderRequestID: prepared.ProviderRequestID,
-		LastValidBlockHeight: prepared.LastValidBlockHeight, ExpiresAt: expiry.UTC(), Settlement: &settlement,
+		SignedTransactionSHA256: settlement.SignedTransactionSHA256, ProviderRequestID: request.Prepared.ProviderRequestID,
+		ExecutionTransport:   request.Prepared.ExecutionTransport,
+		LastValidBlockHeight: request.Prepared.LastValidBlockHeight, ExpiresAt: verified.expiry.UTC(), Settlement: &settlement,
 	})
 	if err != nil {
 		return jupiter_execution.Request{}, err
@@ -186,10 +327,10 @@ func (s *Signer) Sign(ctx context.Context, request Request) (jupiter_execution.R
 		return jupiter_execution.Request{}, err
 	}
 	binding := SignedBinding{
-		SignedTransactionSHA256: settlement.SignedTransactionSHA256, Signature: tx.Signatures[0].String(),
-		LastValidBlockHeight: prepared.LastValidBlockHeight, ApprovalExpiresAt: expiry.UTC(),
+		SignedTransactionSHA256: settlement.SignedTransactionSHA256, Signature: signature,
+		LastValidBlockHeight: request.Prepared.LastValidBlockHeight, ApprovalExpiresAt: verified.expiry.UTC(), WalletExposure: exposure,
 	}
-	if ctx.Err() != nil || s.reservations.FenceSignedSwap(ctx, reservation, binding) != nil || ctx.Err() != nil {
+	if ctx.Err() != nil || s.reservations.FenceSignedSwap(ctx, verified.reservation, binding) != nil || ctx.Err() != nil {
 		return jupiter_execution.Request{}, ErrReservation
 	}
 	return jupiter_execution.Request{

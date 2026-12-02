@@ -46,6 +46,9 @@ var researchIdentityRegistryMigration string
 //go:embed 010_research_analysis_mode.sql
 var researchAnalysisModeMigration string
 
+//go:embed 011_portfolio_refresh.sql
+var portfolioRefreshMigration string
+
 type Store struct {
 	pool *pgxpool.Pool
 }
@@ -161,7 +164,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		researchJobsMigration, researchLeasesMigration, researchResultsMigration,
 		researchCallBudgetMigration, researchPaperDispatchMigration, researchDailyCallBudgetMigration,
 		researchCalendarMigration, researchCallUsageMigration,
-		researchIdentityRegistryMigration, researchAnalysisModeMigration,
+		researchIdentityRegistryMigration, researchAnalysisModeMigration, portfolioRefreshMigration,
 	}
 	if version < 0 || version > len(migrations) {
 		return fmt.Errorf("unsupported research database schema version %d", version)
@@ -234,6 +237,17 @@ func (s *Store) create(ctx context.Context, input CreateJob, scope claimScope, r
 		return Job{}, false, fmt.Errorf("begin research job transaction: %w", err)
 	}
 	defer rollback(tx)
+	job, created, err := insertJob(ctx, tx, input, scope, requireBoundDispatch, admit)
+	if err != nil || !created {
+		return job, created, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Job{}, false, fmt.Errorf("commit research job: %w", err)
+	}
+	return job, true, nil
+}
+
+func insertJob(ctx context.Context, tx pgx.Tx, input CreateJob, scope claimScope, requireBoundDispatch bool, admit func() error) (Job, bool, error) {
 	requestHash := sha256.Sum256(input.Request)
 	snapshotHash := sha256.Sum256(input.Snapshot)
 	if job, err := existingJob(ctx, tx, input, requestHash[:], snapshotHash[:], requireBoundDispatch); !errors.Is(err, ErrNotFound) {
@@ -252,7 +266,7 @@ func (s *Store) create(ctx context.Context, input CreateJob, scope claimScope, r
 		return Job{}, false, ErrConflict
 	}
 	job := Job{ID: input.ID, Request: input.Request}
-	err = tx.QueryRow(ctx, `INSERT INTO research_jobs (id, snapshot_id, request, request_sha256, identity_registry_sha256, analysis_mode)
+	err := tx.QueryRow(ctx, `INSERT INTO research_jobs (id, snapshot_id, request, request_sha256, identity_registry_sha256, analysis_mode)
 		VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING RETURNING status, created_at`,
 		input.ID, input.SnapshotID, []byte(input.Request), requestHash[:], scope.registrySHA, scope.mode).Scan(&job.Status, &job.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -277,9 +291,6 @@ func (s *Store) create(ctx context.Context, input CreateJob, scope claimScope, r
 		if err := insertPaperDispatch(ctx, tx, job.ID, *input.PaperDispatch); err != nil {
 			return Job{}, false, err
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return Job{}, false, fmt.Errorf("commit research job: %w", err)
 	}
 	job.CreatedAt = job.CreatedAt.UTC()
 	return job, true, nil

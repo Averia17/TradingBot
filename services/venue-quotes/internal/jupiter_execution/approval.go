@@ -13,12 +13,14 @@ import (
 
 	"filippo.io/edwards25519"
 
+	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/quotes"
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 const approvalDomain = "TradingBot Jupiter Swap Approval v1\n"
 const settlementApprovalDomain = "TradingBot Jupiter Swap Approval v2\n"
+const rpcApprovalDomain = "TradingBot Solana RPC Swap Approval v3\n"
 
 var (
 	ErrInvalid      = errors.New("invalid Jupiter execution request")
@@ -50,7 +52,8 @@ type Approval struct {
 	ReservationID           string                                `json:"reservation_id"`
 	PolicySHA256            string                                `json:"policy_sha256"`
 	SignedTransactionSHA256 string                                `json:"signed_transaction_sha256"`
-	ProviderRequestID       string                                `json:"provider_request_id"`
+	ProviderRequestID       string                                `json:"provider_request_id,omitempty"`
+	ExecutionTransport      string                                `json:"execution_transport,omitempty"`
 	LastValidBlockHeight    string                                `json:"last_valid_block_height"`
 	ExpiresAt               time.Time                             `json:"expires_at"`
 	Settlement              *solana_balance.SettlementExpectation `json:"settlement,omitempty"`
@@ -61,8 +64,13 @@ func ApprovalMessage(canonicalJSON []byte) []byte {
 	var header struct {
 		SchemaVersion string `json:"schema_version"`
 	}
-	if json.Unmarshal(canonicalJSON, &header) == nil && header.SchemaVersion == "2" {
-		return append([]byte(settlementApprovalDomain), canonicalJSON...)
+	if json.Unmarshal(canonicalJSON, &header) == nil {
+		switch header.SchemaVersion {
+		case "2":
+			return append([]byte(settlementApprovalDomain), canonicalJSON...)
+		case "3":
+			return append([]byte(rpcApprovalDomain), canonicalJSON...)
+		}
 	}
 	return append([]byte(approvalDomain), canonicalJSON...)
 }
@@ -84,7 +92,7 @@ func validateApproval(req Request, publicKey ed25519.PublicKey, owner, policyHas
 	canonical, err := json.Marshal(a)
 	if err != nil || !bytes.Equal(raw, canonical) || a.Network != quotes.SolanaMainnet ||
 		!ValidID(a.IntentID) || !ValidID(a.ReservationID) || !hashPattern.MatchString(a.SignedTransactionSHA256) ||
-		!ValidProviderRequestID(a.ProviderRequestID) || a.ExpiresAt.IsZero() {
+		a.ExpiresAt.IsZero() {
 		return Approval{}, "", ErrInvalid
 	}
 	if _, valid := quotes.PositiveAmount(a.LastValidBlockHeight); !valid {
@@ -95,11 +103,20 @@ func validateApproval(req Request, publicKey ed25519.PublicKey, owner, policyHas
 		if a.Settlement != nil {
 			return Approval{}, "", ErrInvalid
 		}
-	case "2":
+	case "2", "3":
 		if a.Settlement == nil || !a.Settlement.Valid() || a.Settlement.SignedTransactionSHA256 != a.SignedTransactionSHA256 {
 			return Approval{}, "", ErrInvalid
 		}
 	default:
+		return Approval{}, "", ErrInvalid
+	}
+	if a.SchemaVersion == "3" {
+		// The settlement validator permits lookup addresses only for the
+		// native USDC and NVDAx pair with its exact token decimals.
+		if a.ExecutionTransport != jupiter.SolanaRPCTransport || a.ProviderRequestID != "" || a.Settlement.LoadedAddresses == nil {
+			return Approval{}, "", ErrInvalid
+		}
+	} else if a.ExecutionTransport != "" || !ValidProviderRequestID(a.ProviderRequestID) {
 		return Approval{}, "", ErrInvalid
 	}
 	if a.Owner != owner || a.PolicySHA256 != policyHash {

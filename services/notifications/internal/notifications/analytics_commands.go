@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,11 +24,16 @@ const (
 )
 
 type PortfolioCommands struct {
-	telegram  *Telegram
-	analytics *portfolioClient
-	ownerID   int64
-	cache     [maxCachedReports]cachedPortfolio
-	nextCache int
+	telegram        *Telegram
+	analytics       *portfolioClient
+	research        *researchClient
+	ownerID         int64
+	cache           [maxCachedReports]cachedPortfolio
+	nextCache       int
+	researchMu      sync.Mutex
+	researchReports [2]cachedResearch
+	researchWatch   *researchWatch
+	refreshWorkers  sync.WaitGroup
 }
 
 type cachedPortfolio struct {
@@ -36,9 +42,13 @@ type cachedPortfolio struct {
 }
 
 func NewPortfolioCommands(telegram *Telegram, analyticsURL, owner string) (*PortfolioCommands, error) {
-	analytics, err := newPortfolioClient(analyticsURL)
-	if err != nil {
-		return nil, err
+	var analytics *portfolioClient
+	if analyticsURL != "" {
+		var err error
+		analytics, err = newPortfolioClient(analyticsURL)
+		if err != nil {
+			return nil, err
+		}
 	}
 	id, err := strconv.ParseInt(owner, 10, 64)
 	if err != nil || id <= 0 {
@@ -63,6 +73,7 @@ type analyticsTelegramChat struct {
 type analyticsTelegramUpdate struct {
 	ID      int64 `json:"update_id"`
 	Message *struct {
+		ID   int64                 `json:"message_id"`
 		From analyticsTelegramUser `json:"from"`
 		Chat analyticsTelegramChat `json:"chat"`
 		Text string                `json:"text"`
@@ -80,14 +91,15 @@ type analyticsTelegramUpdate struct {
 // Run holds one long poll for the bot until shutdown. Telegram confirms the
 // previous batch when the next request supplies its offset.
 func (c *PortfolioCommands) Run(ctx context.Context) {
-	slog.Info("polling Telegram for paper portfolio commands")
+	defer c.refreshWorkers.Wait()
+	slog.Info("polling Telegram for portfolio and research commands")
 	var offset int64
 	backoff := 2 * time.Second
 	for ctx.Err() == nil {
 		if err := c.poll(ctx, &offset); err == nil {
 			backoff = 2 * time.Second
 		} else if ctx.Err() == nil {
-			slog.Warn("Telegram portfolio command poll failed", "error", err)
+			slog.Warn("Telegram command poll failed", "error", err)
 			timer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
@@ -135,7 +147,7 @@ func (c *PortfolioCommands) poll(ctx context.Context, offset *int64) error {
 		if err := c.handleUpdate(ctx, update); err != nil && ctx.Err() == nil {
 			// A response may already have reached Telegram. Avoid a blind
 			// resend on an ambiguous result.
-			slog.Warn("Telegram portfolio command response failed", "update_id", update.ID, "error", err)
+			slog.Warn("Telegram command response failed", "update_id", update.ID, "error", err)
 		}
 		*offset = update.ID + 1
 	}
@@ -144,6 +156,12 @@ func (c *PortfolioCommands) poll(ctx context.Context, offset *int64) error {
 
 func (c *PortfolioCommands) handleUpdate(ctx context.Context, update analyticsTelegramUpdate) error {
 	if m := update.Message; m != nil && c.isOwner(m.From, m.Chat) {
+		if c.refreshEnabled() && strings.TrimSpace(m.Text) == "/research" {
+			if m.ID <= 0 {
+				return errors.New("Telegram research request has no message identifier")
+			}
+			return c.startResearch(ctx, fmt.Sprintf("message:%d", m.ID))
+		}
 		return c.handleCommand(ctx, m.Text)
 	}
 	if q := update.Callback; q != nil && q.Message != nil && c.isOwner(q.From, q.Message.Chat) {
@@ -163,6 +181,20 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string) e
 	}
 	maxArgs := 1
 	switch args[0] {
+	case "/research":
+		if c.research != nil && len(args) == 1 {
+			return c.sendResearch(ctx)
+		}
+		return nil
+	case "/start":
+		if c.research != nil && len(args) == 1 {
+			buttons := [][]telegramButton{{c.portfolioResearchButton()}}
+			if c.refreshEnabled() {
+				buttons = append(buttons, []telegramButton{{"Сохранённые отчёты", researchOpenCallback}})
+			}
+			return c.telegram.sendMessage(ctx, "Отчёт TradingAgents по портфелю и списку наблюдения.", &telegramKeyboard{Rows: buttons})
+		}
+		return nil
 	case "/portfolio", "/positions":
 	case "/performance":
 		maxArgs = 2
@@ -176,10 +208,13 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string) e
 	if len(args) > maxArgs || (period != "7d" && period != "30d" && period != "all") {
 		return c.telegram.Send(ctx, "Команды: /portfolio, /positions, /performance [7d|30d|all].")
 	}
+	if c.analytics == nil {
+		return c.sendPortfolioUnavailable(ctx, args[0])
+	}
 	report, err := c.analytics.fetch(ctx, period)
 	if err != nil {
 		slog.Warn("paper portfolio report unavailable", "error", err)
-		return c.telegram.Send(ctx, "Отчёт PAPER сейчас недоступен.")
+		return c.sendPortfolioUnavailable(ctx, args[0])
 	}
 	sum := sha256.Sum256([]byte(report.ID))
 	key := base64.RawURLEncoding.EncodeToString(sum[:12])
@@ -191,6 +226,9 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string) e
 func (c *PortfolioCommands) handleCallback(ctx context.Context, id, data string) error {
 	if id == "" {
 		return nil
+	}
+	if c.research != nil && strings.HasPrefix(data, "research:") {
+		return c.handleResearchCallback(ctx, id, data)
 	}
 	parts := strings.Split(data, ":")
 	if len(parts) != 4 || parts[0] != "report" {
@@ -204,13 +242,17 @@ func (c *PortfolioCommands) handleCallback(ctx context.Context, id, data string)
 		if entry.key == "" || entry.key != parts[1] || !entry.report.hasPage(parts[2], page) {
 			continue
 		}
-		// A failed acknowledgement does not prevent the report reply.
-		if err := c.answerCallback(ctx, id, ""); err != nil && ctx.Err() == nil {
-			slog.Warn("Telegram portfolio button acknowledgement failed", "error", err)
-		}
+		c.acknowledgeCallback(ctx, id)
 		return c.sendView(ctx, parts[2], page, entry.key, entry.report)
 	}
 	return c.answerCallback(ctx, id, "Отчёт устарел. Откройте /portfolio.")
+}
+
+func (c *PortfolioCommands) acknowledgeCallback(ctx context.Context, id string) {
+	// A failed acknowledgement does not prevent the report reply.
+	if err := c.answerCallback(ctx, id, ""); err != nil && ctx.Err() == nil {
+		slog.Warn("Telegram button acknowledgement failed", "error", err)
+	}
 }
 
 func (c *PortfolioCommands) answerCallback(ctx context.Context, id, text string) error {
@@ -238,6 +280,9 @@ func (c *PortfolioCommands) sendView(ctx context.Context, view string, page int,
 	case "portfolio":
 		content = portfolioSummary(report)
 		rows = [][]telegramButton{{button("Позиции", "positions", 0), button("Доходность", "performance", 0)}}
+		if c.research != nil {
+			rows = append(rows, []telegramButton{c.portfolioResearchButton()})
+		}
 	case "performance":
 		content = portfolioPerformance(report)
 		rows = [][]telegramButton{{button("Сводка", "portfolio", 0)}}
@@ -256,4 +301,12 @@ func (c *PortfolioCommands) sendView(ctx context.Context, view string, page int,
 		rows = append(rows, []telegramButton{button("Сводка", "portfolio", 0)})
 	}
 	return c.telegram.sendMessage(ctx, content, &telegramKeyboard{Rows: rows})
+}
+
+func (c *PortfolioCommands) sendPortfolioUnavailable(ctx context.Context, command string) error {
+	const message = "Отчёт PAPER сейчас недоступен."
+	if c.research != nil && command == "/portfolio" {
+		return c.telegram.sendMessage(ctx, message, &telegramKeyboard{Rows: [][]telegramButton{{c.portfolioResearchButton()}}})
+	}
+	return c.telegram.Send(ctx, message)
 }

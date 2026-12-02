@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from tradingbot.ingest import BLSReleaseReview, CaptureManifest, build_archive
+from tradingbot.ingest import build_archive
 from tradingbot.snapshots import load_snapshot
 
 
@@ -245,24 +245,6 @@ def test_import_refuses_byte_changes_ambiguous_vintage_and_future_sec_acceptance
         build_archive(tmp_path, archive([wrong]))
 
 
-def test_published_manifest_schema_and_pins_match_importer():
-    research = Path(__file__).resolve().parents[1]
-    schema = research.parent.parent / "contracts/pit-capture-manifest.schema.json"
-    assert json.loads(schema.read_text(encoding="utf-8")) == CaptureManifest.model_json_schema()
-    root = research / "examples/pit-import"
-    result = build_archive(root, json.loads((root / "manifest.json").read_text(encoding="utf-8")))
-    assert result["source_mode"] == "synthetic_fixture"
-    assert [record["kind"] for record in result["records"]] == [
-        "filing",
-        "filing",
-        "macro",
-        "macro",
-    ]
-    enriched = build_archive(
-        root, json.loads((root / "sec-facts-manifest.json").read_text(encoding="utf-8"))
-    )
-    assert [row["revision"] for row in enriched["records"]] == [1, 2, 1, 2]
-    assert enriched["records"][-1]["payload"]["facts"][0]["value"] == "0.123456789123456788"
 
 
 @pytest.mark.parametrize("visibility", ["source_published", "locally_ingested"])
@@ -270,8 +252,6 @@ def test_reviewed_bls_releases_keep_official_values_without_backdating_receipt(
     tmp_path, visibility
 ):
     research = Path(__file__).resolve().parents[1]
-    schema = research.parent.parent / "contracts/pit-bls-release.schema.json"
-    assert json.loads(schema.read_text(encoding="utf-8")) == BLSReleaseReview.model_json_schema()
     root = research / "examples/pit-import"
     manifest = json.loads((root / "bls-manifest.json").read_text(encoding="utf-8"))
     result = build_archive(root, manifest)

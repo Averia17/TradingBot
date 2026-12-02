@@ -17,41 +17,41 @@ const paperOperationTimeout = 30 * time.Second
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	err := run(ctx, os.Getenv("TRADINGBOT_OFFLINE_TEST_DATABASE_URL"), os.Args[1:], os.Stdout, time.Now)
+	err := run(ctx, os.Args[1:], os.Stdout, time.Now)
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
 		slog.Error("paper command failed", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, dsn string, args []string, output io.Writer, clock func() time.Time) error {
+func run(ctx context.Context, args []string, output io.Writer, clock func() time.Time) error {
 	if len(args) == 0 {
 		return errors.New("use paper snapshot, apply, follow, orders, reconcile, refusals, review, schedule-entry or schedule-review")
 	}
 	command, args := args[0], args[1:]
 	switch command {
 	case "schedule-entry":
-		return scheduleEntry(ctx, dsn, args, output)
+		return scheduleEntry(ctx, args, output)
 	case "schedule-review":
-		return scheduleReview(ctx, dsn, args, output)
+		return scheduleReview(ctx, args, output)
 	case "follow":
-		return follow(ctx, dsn, args, output)
+		return follow(ctx, args, output)
 	case "orders", "dispatch":
-		return runOrders(ctx, dsn, args, output)
+		return runOrders(ctx, args, output)
 	}
 	ctx, cancel := context.WithTimeout(ctx, paperOperationTimeout)
 	defer cancel()
 	switch command {
 	case "snapshot":
-		return snapshot(ctx, dsn, args, output, clock().UTC())
+		return snapshot(ctx, args, output, clock().UTC())
 	case "apply":
-		return apply(ctx, dsn, args, output, clock)
+		return apply(ctx, args, output, clock)
 	case "reconcile":
-		return reconcile(ctx, dsn, args, output)
+		return reconcile(ctx, args, output)
 	case "refusals":
-		return refusals(ctx, dsn, args, output)
+		return refusals(ctx, os.Getenv("TRADINGBOT_ACCOUNTS_DATABASE_URL"), args, output)
 	case "review":
-		return review(ctx, dsn, args, output, clock().UTC())
+		return review(ctx, args, output, clock().UTC())
 	default:
 		return errors.New("unknown paper command")
 	}

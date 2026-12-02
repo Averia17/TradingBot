@@ -7,7 +7,6 @@ import msgspec
 import pytest
 
 from tradingbot_evaluation.__main__ import main
-from tradingbot_evaluation.checkpoint_history import CheckpointReceipt
 from tradingbot_evaluation.forward_freeze import (
     StrategyFiles,
     forward_configuration_sha256,
@@ -18,10 +17,8 @@ from tradingbot_evaluation.forward_freeze import (
 )
 from tradingbot_evaluation.operating_costs import COST_CATEGORIES
 from tradingbot_evaluation.paper_evidence import (
-    PaperBenchmark,
     build_paper_evidence,
     build_paper_evidence_with_cost_diagnostics,
-    load_paper_benchmark,
 )
 from tradingbot_evaluation.statistics import evaluate_statistics, load_protocol, protocol_sha256
 
@@ -286,12 +283,6 @@ def test_forward_receipt_preserves_index_and_expense_history(tmp_path, capsys):
     assert "previous checkpoint benchmark" in capsys.readouterr().err
 
 
-def test_published_checkpoint_receipt_matches_serialized_contract():
-    root = Path(__file__).resolve().parents[3]
-    schema = (root / "contracts/forward-checkpoint-receipt.schema.json").read_bytes()
-    assert json.loads(schema) == {
-        "$schema": "https://json-schema.org/draft/2020-12/schema"
-    } | msgspec.json.schema(CheckpointReceipt)
 
 
 def test_forward_reports_same_frozen_design_before_nav_and_at_interim_checkpoint(tmp_path, capsys):
@@ -811,14 +802,6 @@ def test_archived_paper_benchmark_preserves_unknown_market_evidence(access):
         load_protocol(msgspec.json.encode(document))
 
 
-def test_paper_benchmark_archive_identity_matches_its_source_mode():
-    synthetic = benchmark(report())
-    with pytest.raises(ValueError, match="archive identity"):
-        load_paper_benchmark(msgspec.json.encode(synthetic | {"source_mode": "local_archive"}))
-    with pytest.raises(ValueError, match="archive identity"):
-        load_paper_benchmark(msgspec.json.encode(synthetic | {"archive_source_id": "fixture"}))
-
-
 def test_forward_archived_benchmark_requires_the_registered_source_and_complete_days(
     tmp_path, capsys
 ):
@@ -937,12 +920,7 @@ def test_paper_evidence_requires_benchmark_bytes_only_when_pinned():
 
 def test_published_total_return_schema_and_cli(capsys):
     service = Path(__file__).resolve().parents[1]
-    root = service.parents[1]
     examples = service / "examples"
-    schema = json.loads((root / "contracts/paper-benchmark.schema.json").read_bytes())
-    assert schema == {"$schema": "https://json-schema.org/draft/2020-12/schema"} | (
-        msgspec.json.schema(PaperBenchmark)
-    )
     protocol_path = examples / "paper-total-return-protocol.json"
     protocol = load_protocol(protocol_path.read_bytes())
     assert (

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>NVDAx в Phantom · TradingBot</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <span class="brand">TradingBot</span>
+      <span class="network">Solana Mainnet</span>
+    </header>
+
+    <section class="ticket" aria-labelledby="market">
+      <div class="intro">
+        <h1 id="market">NVDAx <span>↔</span> USDC</h1>
+        <p id="trade-intro">Одна покупка и одна продажа через Phantom.</p>
+      </div>
+      <ol id="trade-steps" class="legs" aria-label="Шаги обмена">
+        <li id="buy-step"><span>01</span><strong>Покупка NVDAx</strong><small>За USDC</small></li>
+        <li id="sell-step"><span>02</span><strong>Продажа NVDAx</strong><small>Обратно в USDC</small></li>
+      </ol>
+      <div class="wallet">
+        <div>
+          <strong id="wallet-status">Phantom</strong>
+          <code id="owner" class="address"></code>
+        </div>
+        <button id="connect" class="secondary" type="button" disabled>Подключить Phantom</button>
+      </div>
+      <dl id="quote" class="quote" hidden>
+        <div><dt>К списанию</dt><dd id="input-amount"></dd></div>
+        <div><dt>Минимум к получению</dt><dd id="minimum-output"></dd></div>
+        <div><dt>Сетевая комиссия</dt><dd id="fee"></dd></div>
+      </dl>
+      <p id="unit-note" class="unit-note" hidden>Raw NVDAx — минимальные единицы сети. В Phantom сумма может отображаться с множителем.</p>
+      <div id="results" class="results" hidden>
+        <p id="buy-result" hidden></p>
+        <p id="sell-result" hidden></p>
+        <p id="net-result" hidden></p>
+      </div>
+      <div class="actions">
+        <p id="status" role="status" aria-live="polite">Загружаем состояние сеанса.</p>
+        <div class="buttons">
+          <button id="prepare" type="button" hidden>Подготовить обмен</button>
+          <button id="sign" type="button" hidden>Подписать в Phantom</button>
+          <button id="retry" type="button" hidden>Повторить отправку той же подписи</button>
+          <button id="reconcile" type="button" hidden>Проверить исполнение</button>
+          <button id="refresh" class="secondary" type="button" disabled>Обновить статус</button>
+        </div>
+      </div>
+      <noscript>Для подключения Phantom нужен JavaScript.</noscript>
+    </section>
+  </main>
+</body>
+</html>

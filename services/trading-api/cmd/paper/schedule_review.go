@@ -15,7 +15,7 @@ import (
 	"tradingbot/trading-api/internal/paper_thesis"
 )
 
-func scheduleReview(ctx context.Context, dsn string, args []string, output io.Writer) error {
+func scheduleReview(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("paper schedule-review", flag.ContinueOnError)
 	config := flags.String("config", "", "path to the review schedule request")
 	archiveRoot := flags.String("archive-root", "", "root of the digest-pinned local archive")
@@ -32,7 +32,7 @@ func scheduleReview(ctx context.Context, dsn string, args []string, output io.Wr
 	if !validPollInterval(*poll) {
 		return errors.New("review poll interval must be zero or between 1s and 1h")
 	}
-	research, paper, closeServices, err := openPaperServices(ctx, dsn)
+	research, paper, closeServices, err := openPaperServices()
 	if err != nil {
 		return err
 	}

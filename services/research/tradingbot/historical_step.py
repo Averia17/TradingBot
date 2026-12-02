@@ -6,7 +6,7 @@ from pathlib import Path
 
 from pydantic import TypeAdapter, field_validator
 
-from tradingbot.adapters.offline import HistoricalVariant, OfflineJobRequest, analyze_historical
+from tradingbot.adapters.offline import HistoricalJob, HistoricalVariant, analyze_historical
 from tradingbot.contracts import DECIMAL_PATTERN, Contract, PortfolioSnapshot
 from tradingbot.snapshots import ArchiveReference, CaptureTime, decode_pinned_json
 
@@ -24,7 +24,7 @@ def _check_wire_amounts(values: dict, fields: tuple[str, ...]) -> None:
 
 
 class HistoricalStep(Contract):
-    job: OfflineJobRequest
+    job: HistoricalJob
     completed_at: datetime
     variant: HistoricalVariant = "full_graph"
 

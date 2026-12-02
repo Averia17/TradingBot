@@ -1,4 +1,4 @@
-"""Thin adapter: existing TA graph -> one typed portfolio arbitration."""
+"""Typed portfolio arbitration over collected research reports."""
 
 import hashlib
 import json
@@ -6,13 +6,17 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from tradingbot.adapters.tradingagents import TradingAgentsAdapter
 from tradingbot.contracts import (
+    SWING_MAX_ENTRY_HOURS,
+    AddOnlyCashReserveBPS,
     DecisionBatch,
     IntentProposals,
     PortfolioSnapshot,
+    StrategyProfile,
     TradeIntent,
+    add_only_cash_limits,
     validate_proposals,
+    validate_strategy_horizons,
 )
 
 
@@ -20,33 +24,63 @@ class DecisionError(ValueError):
     """Unusable AI decision; do not generate an execution order."""
 
 
-def collect_reports(
-    graph: Any, symbols: list[str], trade_date: str, portfolio: PortfolioSnapshot
-) -> dict[str, dict[str, str]]:
-    adapter = graph if isinstance(graph, TradingAgentsAdapter) else TradingAgentsAdapter(graph)
-    try:
-        return adapter.collect_reports(symbols, trade_date, portfolio)
-    except ValueError as exc:
-        raise DecisionError(str(exc)) from exc
+_SWING_PROFILE = (
+    "\nOwner strategy profile swing_3d_v1: seek short-horizon opportunities for new or increased "
+    f"exposure. BUY and ADD require a supported price setup or catalyst over 1–{SWING_MAX_ENTRY_HOURS} hours. "
+    "Consider rotations when the forward opportunity materially improves expected return and risk "
+    "after plausible round-trip costs. Use only cost evidence supplied; explicitly identify unknown costs "
+    "and never invent fees, slippage, or net returns. There is no trade quota. Stay in cash if no setup qualifies. "
+    "Reassess held positions on their forward thesis and risk. The holding horizon can extend beyond 72 hours "
+    "when the thesis remains valid; a loss or original entry price is never a reason by itself to hold. "
+    "Consider REDUCE or SELL when the thesis weakens or risk warrants it, even at a loss. For a held HOLD, "
+    "state why the forward thesis still warrants keeping it, with a concrete next review time or interval "
+    "and the evidence or event that would trigger an earlier reassessment."
+)
+_ADD_ONLY_CASH_RESERVE = (
+    "\nHonor the owner-supplied add_only_cash_reserve limits. The reserve target is the stated basis "
+    "points of current snapshot equity. The total BUY notional across this batch may use only "
+    "unreserved cash above that target, limited by max_total_buy_usd. BUY plus ADD together must "
+    "fit max_total_buy_and_add_usd. If snapshot cash before existing reservations is at or below "
+    "the target, only ADD to a position already held in the snapshot may use the remaining reserve. "
+    "Existing reservations, proposed purchases or sales, and expected sale proceeds do not unlock "
+    "the reserve. These cash limits do not override concentration limits."
+)
 
 
 def create_decisions(
     model: Any,
     reports: dict[str, dict[str, str]],
     portfolio: PortfolioSnapshot,
+    *,
+    strategy_profile: StrategyProfile = None,
+    add_only_cash_reserve_bps: AddOnlyCashReserveBPS = None,
 ) -> DecisionBatch:
     hashes = {
         f"{symbol}:{field}": hashlib.sha256(text.encode("utf-8")).hexdigest()
         for symbol, evidence in reports.items()
         for field, text in evidence.items()
     }
+    cash_limits = (
+        add_only_cash_limits(portfolio, add_only_cash_reserve_bps)
+        if add_only_cash_reserve_bps is not None
+        else None
+    )
     payload = {
         "portfolio": portfolio.model_dump(mode="json"),
-        "equity_usd": str(portfolio.equity_usd),
-        "available_cash_usd": str(portfolio.available_cash_usd),
+        "equity_usd": str(portfolio.equity_usd) if cash_limits is None else format(cash_limits.equity_usd, "f"),
+        "available_cash_usd": (
+            str(portfolio.available_cash_usd) if cash_limits is None else format(cash_limits.available_cash_usd, "f")
+        ),
         "evidence_ids": list(hashes),
         "reports": reports,
     }
+    if cash_limits is not None:
+        payload["add_only_cash_reserve"] = {
+            "target_bps": add_only_cash_reserve_bps,
+            "target_usd": format(cash_limits.target_usd, "f"),
+            "max_total_buy_usd": format(cash_limits.max_total_buy_usd, "f"),
+            "max_total_buy_and_add_usd": format(cash_limits.max_total_buy_and_add_usd, "f"),
+        }
     prompt = [
         {
             "role": "system",
@@ -65,7 +99,8 @@ def create_decisions(
                 "never hold just to recover entry price. No tools, keys, token selection or execution. "
                 "Use evidence timestamps and coverage as supplied; intraday PIT is not independently verified. "
                 "Real executable quotes are unavailable: do not claim cost-adjusted alpha or fills."
-            ),
+            ) + (_SWING_PROFILE if strategy_profile == "swing_3d_v1" else "")
+            + (_ADD_ONLY_CASH_RESERVE if cash_limits is not None else ""),
         },
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
@@ -78,6 +113,9 @@ def create_decisions(
         raise DecisionError("model did not return typed portfolio output")
     try:
         validate_proposals(parsed.intents, portfolio, list(reports))
+        validate_strategy_horizons(parsed.intents, strategy_profile)
+        if cash_limits is not None:
+            cash_limits.validate(parsed.intents)
         for intent in parsed.intents:
             if any(evidence not in hashes for evidence in intent.evidence_ids):
                 raise ValueError("unknown evidence reference")

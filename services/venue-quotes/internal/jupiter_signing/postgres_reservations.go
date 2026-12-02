@@ -33,8 +33,9 @@ var (
 // The account writer is the sole importer and reserving authority. The signing
 // service consumes only the ReservationSource interface.
 type PostgresReservations struct {
-	pool  *pgxpool.Pool
-	owner solana.PublicKey
+	pool    *pgxpool.Pool
+	owner   solana.PublicKey
+	genesis string
 }
 
 // FinalizedSettlementReader is the trusted execution reader that authenticates
@@ -43,13 +44,24 @@ type FinalizedSettlementReader interface {
 	Settlement(context.Context, string) (solana_balance.Settlement, error)
 }
 
-var _ ReservationSource = (*PostgresReservations)(nil)
+// FinalizedFailureReader authenticates a finalized failed transaction for a durable intent.
+type FinalizedFailureReader interface {
+	FailedSettlement(context.Context, string) (solana_balance.FailedSettlement, error)
+}
 
-// OpenPostgresReservations opens a store with 001_reservations.sql applied.
+var _ WalletExposureSource = (*PostgresReservations)(nil)
+
+// OpenPostgresReservations opens a migrated store pinned to Solana mainnet.
 func OpenPostgresReservations(ctx context.Context, databaseURL, owner string) (*PostgresReservations, error) {
+	return OpenPinnedPostgresReservations(ctx, databaseURL, owner, solana_balance.MainnetGenesisHash)
+}
+
+// OpenPinnedPostgresReservations sets the expected genesis in failure proofs.
+// The reservation migrations must already be applied.
+func OpenPinnedPostgresReservations(ctx context.Context, databaseURL, owner, genesis string) (*PostgresReservations, error) {
 	publicKey, ok := reservationPublicKey(owner)
 	config, err := pgxpool.ParseConfig(databaseURL)
-	if databaseURL == "" || err != nil || !ok || !publicKey.IsOnCurve() {
+	if databaseURL == "" || err != nil || !ok || !publicKey.IsOnCurve() || !solana_balance.ValidAddress(genesis) {
 		return nil, ErrReservation
 	}
 	config.MaxConns = 4
@@ -67,11 +79,11 @@ func OpenPostgresReservations(ctx context.Context, databaseURL, owner string) (*
 		pool.Close()
 		return nil, ErrReservationConflict
 	}
-	if _, err := pool.Exec(ctx, "SELECT intent_id, reservation_id, signed_binding, settled_proof FROM jupiter_swap_reservations LIMIT 0"); err != nil {
+	if _, err := pool.Exec(ctx, "SELECT intent_id, reservation_id, signed_binding, settled_proof, failed_proof, wallet_exposure FROM jupiter_swap_reservations LIMIT 0"); err != nil {
 		pool.Close()
 		return nil, ErrReservationStoreUnavailable
 	}
-	return &PostgresReservations{pool: pool, owner: publicKey}, nil
+	return &PostgresReservations{pool: pool, owner: publicKey, genesis: genesis}, nil
 }
 
 func (store *PostgresReservations) Close() { store.pool.Close() }
@@ -129,7 +141,7 @@ func (store *PostgresReservations) ReserveSwap(ctx context.Context, reservation 
 			if !bytes.Equal(prior.encoded, encoded) || prior.minimumSlot != minimumSnapshotSlot {
 				return ErrReservationConflict
 			}
-			if prior.settledProof != nil {
+			if prior.closed() {
 				return ErrReservation
 			}
 			return checkHeldFunds(ctx, tx, snapshot, now, reservation.Route, terms, false)
@@ -164,7 +176,7 @@ func (store *PostgresReservations) ActiveSwap(ctx context.Context, intentID, res
 		if err != nil {
 			return err
 		}
-		if stored.settledProof != nil {
+		if stored.closed() {
 			return ErrReservation
 		}
 		if err := json.Unmarshal(stored.encoded, &reservation); err != nil || reservation.IntentID != intentID || reservation.ReservationID != reservationID {
@@ -182,6 +194,61 @@ func (store *PostgresReservations) ActiveSwap(ctx context.Context, intentID, res
 	return reservation, nil
 }
 
+// FenceWalletExposure records the exact unsigned transaction before the
+// wallet can sign it. Local expiration prevents new signing approvals while
+// the retained hold still protects funds from an externally submitted swap.
+func (store *PostgresReservations) FenceWalletExposure(ctx context.Context, reservation Reservation, exposure WalletExposure) error {
+	terms, encoded, err := store.encodeReservation(reservation)
+	if err != nil {
+		return err
+	}
+	exposure, encodedExposure, err := encodeWalletExposure(exposure, reservation.Route.ExpiresAt)
+	if err != nil {
+		return err
+	}
+	return store.transact(ctx, func(tx pgx.Tx) error {
+		snapshot, now, err := store.lockWallet(ctx, tx)
+		if err != nil {
+			return err
+		}
+		stored, err := readSwapReservation(ctx, tx, reservation.IntentID, reservation.ReservationID)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(stored.encoded, encoded) || (stored.walletExposure != nil && !bytes.Equal(stored.walletExposure, encodedExposure)) ||
+			(stored.walletExposure == nil && stored.signedBinding != nil) {
+			return ErrReservationConflict
+		}
+		if stored.closed() || !now.Before(exposure.ApprovalExpiresAt) || !reservationSnapshotFresh(snapshot, now, stored.minimumSlot) {
+			return ErrReservation
+		}
+		if err := checkHeldFunds(ctx, tx, snapshot, now, reservation.Route, terms, false); err != nil {
+			return err
+		}
+		if stored.walletExposure != nil {
+			return nil
+		}
+		_, err = tx.Exec(ctx, "UPDATE jupiter_swap_reservations SET wallet_exposure = $1 WHERE intent_id = $2", encodedExposure, reservation.IntentID)
+		return reservationDatabaseError(err)
+	})
+}
+
+func encodeWalletExposure(exposure WalletExposure, routeExpiry time.Time) (WalletExposure, []byte, error) {
+	blockhash, err := solana.HashFromBase58(exposure.RecentBlockhash)
+	_, validHeight := quotes.PositiveAmount(exposure.LastValidBlockHeight)
+	if err != nil || blockhash == (solana.Hash{}) || blockhash.String() != exposure.RecentBlockhash ||
+		!validHeight || !reservationHash(exposure.UnsignedTransactionSHA256) ||
+		exposure.ApprovalExpiresAt.IsZero() || exposure.ApprovalExpiresAt.After(routeExpiry) {
+		return WalletExposure{}, nil, ErrReservation
+	}
+	exposure.ApprovalExpiresAt = exposure.ApprovalExpiresAt.UTC()
+	encoded, err := json.Marshal(exposure)
+	if err != nil {
+		return WalletExposure{}, nil, ErrReservation
+	}
+	return exposure, encoded, nil
+}
+
 func (store *PostgresReservations) FenceSignedSwap(ctx context.Context, reservation Reservation, binding SignedBinding) error {
 	terms, encoded, err := store.encodeReservation(reservation)
 	if err != nil {
@@ -197,6 +264,14 @@ func (store *PostgresReservations) FenceSignedSwap(ctx context.Context, reservat
 	if _, ok := quotes.PositiveAmount(binding.LastValidBlockHeight); !ok {
 		return ErrReservation
 	}
+	var encodedExposure []byte
+	if binding.WalletExposure != nil {
+		exposure, wire, err := encodeWalletExposure(*binding.WalletExposure, reservation.Route.ExpiresAt)
+		if err != nil || exposure.LastValidBlockHeight != binding.LastValidBlockHeight || !exposure.ApprovalExpiresAt.Equal(binding.ApprovalExpiresAt) {
+			return ErrReservation
+		}
+		binding.WalletExposure, encodedExposure = &exposure, wire
+	}
 	encodedBinding, err := json.Marshal(binding)
 	if err != nil {
 		return ErrReservation
@@ -210,10 +285,10 @@ func (store *PostgresReservations) FenceSignedSwap(ctx context.Context, reservat
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(stored.encoded, encoded) {
+		if !bytes.Equal(stored.encoded, encoded) || !bytes.Equal(stored.walletExposure, encodedExposure) {
 			return ErrReservationConflict
 		}
-		if stored.settledProof != nil {
+		if stored.closed() {
 			return ErrReservation
 		}
 		if stored.signedBinding != nil {
@@ -259,6 +334,9 @@ func (store *PostgresReservations) ReconcileSwap(ctx context.Context, intentID, 
 		if err != nil {
 			return err
 		}
+		if stored.failedProof != nil {
+			return ErrReservationConflict
+		}
 		if stored.signedBinding == nil {
 			return ErrReservation
 		}
@@ -294,6 +372,65 @@ func (store *PostgresReservations) ReconcileSwap(ctx context.Context, intentID, 
 	})
 }
 
+// ReconcileFailedSwap releases a signed hold only with authenticated on-chain
+// rollback evidence and a finalized snapshot covering the actual fee debit.
+func (store *PostgresReservations) ReconcileFailedSwap(ctx context.Context, intentID, reservationID string, reader FinalizedFailureReader) error {
+	if reader == nil || !jupiter_execution.ValidID(intentID) || !jupiter_execution.ValidID(reservationID) {
+		return ErrReservation
+	}
+	proof, err := reader.FailedSettlement(ctx, intentID)
+	if err != nil {
+		return err
+	}
+	if proof.GenesisHash != store.genesis {
+		return solana_balance.ErrSettlementMismatch
+	}
+	return store.transact(ctx, func(tx pgx.Tx) error {
+		snapshot, now, err := store.lockWallet(ctx, tx)
+		if err != nil {
+			return err
+		}
+		stored, err := readSwapReservation(ctx, tx, intentID, reservationID)
+		if err != nil {
+			return err
+		}
+		if stored.settledProof != nil {
+			return ErrReservationConflict
+		}
+		if stored.signedBinding == nil {
+			return ErrReservation
+		}
+		var reservation Reservation
+		var binding SignedBinding
+		if json.Unmarshal(stored.encoded, &reservation) != nil || json.Unmarshal(stored.signedBinding, &binding) != nil {
+			return ErrReservationStoreUnavailable
+		}
+		if !proof.Matches(binding.Signature, binding.SignedTransactionSHA256, reservation.Route.MaximumFeeLamports, stored.minimumSlot) {
+			return solana_balance.ErrSettlementMismatch
+		}
+		if stored.failedProof != nil {
+			var previous solana_balance.FailedSettlement
+			if json.Unmarshal(stored.failedProof, &previous) != nil {
+				return ErrReservationStoreUnavailable
+			}
+			if !previous.SameExecution(proof) {
+				return ErrReservationConflict
+			}
+			return nil
+		}
+		if !reservationSnapshotFresh(snapshot, now, proof.TransactionSlot) {
+			return ErrReservation
+		}
+		proof.ObservedAt = proof.ObservedAt.UTC()
+		encoded, err := json.Marshal(proof)
+		if err != nil {
+			return solana_balance.ErrSettlementMismatch
+		}
+		_, err = tx.Exec(ctx, "UPDATE jupiter_swap_reservations SET failed_proof = $1 WHERE intent_id = $2", encoded, intentID)
+		return reservationDatabaseError(err)
+	})
+}
+
 func reservationSettlementMatches(route jupiter_verify.RoutePolicy, binding SignedBinding, proof solana_balance.Settlement) bool {
 	output, outputOK := quotes.PositiveAmount(proof.OutputAmount)
 	minimum, minimumOK := quotes.PositiveAmount(route.MinimumOutputAmount)
@@ -305,16 +442,20 @@ func reservationSettlementMatches(route jupiter_verify.RoutePolicy, binding Sign
 }
 
 type storedSwapReservation struct {
-	encoded, signedBinding, settledProof []byte
-	minimumSlot                          uint64
+	encoded, signedBinding, settledProof, failedProof, walletExposure []byte
+	minimumSlot                                                       uint64
+}
+
+func (stored storedSwapReservation) closed() bool {
+	return stored.settledProof != nil || stored.failedProof != nil
 }
 
 func readSwapReservation(ctx context.Context, tx pgx.Tx, intentID, reservationID string) (storedSwapReservation, error) {
 	var stored storedSwapReservation
 	var slot string
-	err := tx.QueryRow(ctx, `SELECT terms, signed_binding, settled_proof, minimum_slot::text FROM jupiter_swap_reservations
+	err := tx.QueryRow(ctx, `SELECT terms, signed_binding, settled_proof, failed_proof, wallet_exposure, minimum_slot::text FROM jupiter_swap_reservations
 		WHERE intent_id = $1 AND reservation_id = $2`, intentID, reservationID).
-		Scan(&stored.encoded, &stored.signedBinding, &stored.settledProof, &slot)
+		Scan(&stored.encoded, &stored.signedBinding, &stored.settledProof, &stored.failedProof, &stored.walletExposure, &slot)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return storedSwapReservation{}, ErrReservation
 	}
@@ -424,10 +565,22 @@ func (store *PostgresReservations) encodeReservation(reservation Reservation) (r
 }
 
 func routeWalletAccountsMatch(route jupiter_verify.RoutePolicy, input, output string) bool {
-	// The verified legacy route uses instruction positions 1, 2 and 3
-	// for owner, source ATA and destination ATA respectively.
+	// Legacy Route starts with the token program. RouteV2 starts with the owner.
+	first := 1
+	if profile := route.NVDAxCLMM; profile != nil {
+		switch profile.RouteInstructionFormat {
+		case "":
+		case jupiter_verify.NVDAxRouteV2Format:
+			first = 0
+		default:
+			return false
+		}
+	}
+	if len(route.InstructionAccounts) < first+3 {
+		return false
+	}
 	for position, address := range []string{route.Owner, input, output} {
-		index := route.InstructionAccounts[position+1]
+		index := route.InstructionAccounts[position+first]
 		if int(index) >= len(route.AccountKeys)-int(route.ReadonlyUnsignedAccounts) || route.AccountKeys[index] != address {
 			return false
 		}
@@ -457,7 +610,8 @@ func checkHeldFunds(ctx context.Context, tx pgx.Tx, snapshot solana_balance.Snap
 	var heldInput, heldFee string
 	err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(input_amount) FILTER (WHERE input_account = $2), 0)::text,
 		COALESCE(SUM(maximum_fee_lamports), 0)::text FROM jupiter_swap_reservations
-		WHERE owner = $1 AND settled_proof IS NULL AND (signed_hash IS NOT NULL OR expires_at > $3)`,
+		WHERE owner = $1 AND settled_proof IS NULL AND failed_proof IS NULL
+		AND (signed_hash IS NOT NULL OR wallet_exposure IS NOT NULL OR expires_at > $3)`,
 		snapshot.Owner, terms.inputAccount, now).Scan(&heldInput, &heldFee)
 	if err != nil {
 		return ErrReservationStoreUnavailable

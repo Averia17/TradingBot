@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from service import command, replay_file
 from test_benchmarks import fixture, quote, timestamp
 
 from tradingbot_evaluation.__main__ import main
@@ -149,16 +150,22 @@ def test_stale_held_price_defers_rebalance_and_reports_missing_mark():
     assert len(report["fills"]) == 2
 
 
-def test_schedule_requires_ordered_aware_nonoverlapping_cutoffs():
-    with pytest.raises(ValueError, match="increasing"):
-        EqualWeightSchedule((timestamp(10), timestamp(5)), 2, 10)
-    with pytest.raises(ValueError, match="timezone"):
-        EqualWeightSchedule((timestamp(10).replace(tzinfo=None),), 2, 10)
-    replay = load_replay(fixture())
-    with pytest.raises(ValueError, match="overlap"):
-        run_benchmarks(
-            replay,
-            start_at=timestamp(0),
-            buy_and_hold_symbol="TSLA",
-            equal_weight_schedule=EqualWeightSchedule((timestamp(1),), 2, 10),
-        )
+@pytest.mark.parametrize(
+    ("cutoffs", "message"),
+    [
+        ((timestamp(10), timestamp(5)), b"increasing"),
+        ((timestamp(10).replace(tzinfo=None),), b"invalid parse_rebalance_at value"),
+        ((timestamp(1),), b"overlap"),
+    ],
+    ids=["invalid_order", "missing_timezone", "overlapping_windows"],
+)
+def test_schedule_invalid_cutoff(tmp_path, cutoffs, message):
+    tape = replay_file(tmp_path, fixture())
+    timing = [arg for cutoff in cutoffs for arg in ("--rebalance-at", cutoff.isoformat())]
+    result = command(
+        "benchmarks", tape, "--start-at", timestamp(0).isoformat(),
+        "--buy-and-hold-symbol", "TSLA", "--rebalance-phase-seconds", 2,
+        "--rebalance-max-mark-age-seconds", 10, *timing,
+    )
+    assert result.returncode == 2
+    assert message in result.stderr

@@ -1,9 +1,7 @@
-import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
+from service import output
 from test_research_replay import at, digest, encode, entry, load, quote, run, store, tape
 
 
@@ -190,7 +188,7 @@ def test_cli_replays_identity_export_and_emits_bound_native_input(tmp_path: Path
         ("tape", wrapped),
         ("identity-registry", registry),
     )
-    args = [sys.executable, "-m", "tradingbot_evaluation", "research-replay"]
+    args = ["research-replay"]
     for name, value in data:
         path = tmp_path / f"{name}.json"
         raw = encode(value)
@@ -198,16 +196,9 @@ def test_cli_replays_identity_export_and_emits_bound_native_input(tmp_path: Path
         if name == "identity-registry":
             args.append("--identity-registry")
         args += [str(path), f"--{name}-sha256", digest(raw)]
-    result = subprocess.run(args, capture_output=True, check=True, timeout=30)
-    assert json.loads(result.stdout)["snapshot_continuity_verified"] is True
+    assert output(*args)["snapshot_continuity_verified"] is True
 
-    emitted = subprocess.run(
-        [*args, "--emit-replay-input"],
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
-    evidence = json.loads(emitted.stdout)
+    evidence = output(*args, "--emit-replay-input")
     assert evidence["schema_version"] == "0.2"
     assert evidence["identity_registry"] == wrapped["identity_registry"]
     assert evidence["instruments"] == wrapped["instruments"]

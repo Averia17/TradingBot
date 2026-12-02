@@ -1,0 +1,259 @@
+package jupiter_autotrade
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"reflect"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"tradingbot/venue-quotes/internal/solana_balance"
+)
+
+const (
+	researchJobsPath    = "/v1/research/jobs"
+	maxJobResponse      = 64 << 10
+	maxResearchResponse = (8 << 20) + (64 << 10)
+)
+
+var (
+	ErrResearchJobNotFound   = errors.New("research job not found")
+	ErrResearchResultInvalid = errors.New("durable research result is stale, unbound or invalid")
+	errResearchUnavailable   = errors.New("Trading API research endpoint unavailable")
+)
+
+// ResearchSource reads durable prepared-provider research over the Trading API.
+// Neither its network credentials nor its results authorize live execution.
+type ResearchSource struct {
+	base  *url.URL
+	token string
+	http  *http.Client
+}
+
+type ResearchPoll struct {
+	Status string
+	Action string
+	Signal *Signal
+}
+
+type researchJobReceipt struct {
+	ID        string             `json:"job_id"`
+	Status    string             `json:"status"`
+	CreatedAt time.Time          `json:"created_at"`
+	Request   researchJobRequest `json:"request"`
+}
+
+func NewResearchSource(baseURL, token string) (*ResearchSource, error) {
+	base, err := url.Parse(baseURL)
+	if err != nil || base.Hostname() == "" || base.User != nil ||
+		base.RawPath != "" || (base.Path != "" && base.Path != "/") ||
+		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" ||
+		(base.Scheme != "https" && !(base.Scheme == "http" && net.ParseIP(base.Hostname()).IsLoopback())) ||
+		strings.ContainsAny(token, " \t\r\n") || len(token) > 1024 {
+		return nil, errors.New("invalid Trading API research source")
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxResponseHeaderBytes = 16 << 10
+	return &ResearchSource{
+		base: base, token: token,
+		http: &http.Client{Transport: transport, Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}, nil
+}
+
+// CheckAccess verifies the Trading API actually separates scheduler and worker
+// credentials. An unprotected dev server cannot satisfy this check.
+func (source *ResearchSource) CheckAccess(ctx context.Context) error {
+	if !researchHashPattern.MatchString(source.token) {
+		return errors.New("dedicated Trading API scheduler token is required")
+	}
+	var response struct {
+		Version string `json:"schema_version"`
+		Role    string `json:"role"`
+	}
+	err := source.exchange(ctx, http.MethodGet, researchJobsPath+"/access", nil, maxJobResponse, &response)
+	if err != nil || response.Version != "1" || response.Role != "scheduler" {
+		return errors.New("protected Trading API scheduler access is unavailable")
+	}
+	return nil
+}
+
+func (source *ResearchSource) Start(ctx context.Context, job ResearchJob) error {
+	if !job.valid() {
+		return errResearchInput
+	}
+	request, err := json.Marshal(job.Request)
+	if err != nil {
+		return errResearchInput
+	}
+	var response researchJobReceipt
+	err = source.exchange(ctx, http.MethodPost, researchJobsPath, request, maxJobResponse, &response)
+	if err != nil {
+		return err
+	}
+	return matchResearchReceipt(job, response)
+}
+
+func (source *ResearchSource) Result(ctx context.Context, job ResearchJob, now time.Time, maxAge time.Duration) (ResearchPoll, error) {
+	if !job.valid() || now.IsZero() || maxAge <= 0 {
+		return ResearchPoll{}, errResearchInput
+	}
+	if now.Before(job.Request.Portfolio.AsOf) || !now.Before(job.ValidUntil) ||
+		!now.Before(job.Request.Portfolio.AsOf.Add(maxAge)) {
+		return ResearchPoll{}, ErrResearchResultInvalid
+	}
+	path := researchJobsPath + "/" + job.ID
+	var response researchJobReceipt
+	if err := source.exchange(ctx, http.MethodGet, path, nil, maxJobResponse, &response); err != nil {
+		return ResearchPoll{}, err
+	}
+	if err := matchResearchReceipt(job, response); err != nil {
+		return ResearchPoll{}, err
+	}
+	if response.CreatedAt.After(now) {
+		return ResearchPoll{}, ErrResearchResultInvalid
+	}
+	if response.Status != "completed" {
+		return ResearchPoll{Status: response.Status}, nil
+	}
+	var result researchResultReceipt
+	if err := source.exchange(ctx, http.MethodGet, path+"/result", nil, maxResearchResponse, &result); err != nil {
+		return ResearchPoll{}, err
+	}
+	return checkResearchResult(job, response.CreatedAt, result, now.UTC(), maxAge)
+}
+
+func (source *ResearchSource) exchange(ctx context.Context, method, path string, body []byte, maxBody int64, decode any) error {
+	endpoint := *source.base
+	endpoint.Path = path
+	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return errResearchUnavailable
+	}
+	req.Header.Set("Accept", "application/json")
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if source.token != "" {
+		req.Header.Set("Authorization", "Bearer "+source.token)
+	}
+	res, err := source.http.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errResearchUnavailable
+	}
+	defer res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusNotFound:
+		return ErrResearchJobNotFound
+	case http.StatusConflict:
+		return ErrResearchJobConflict
+	case http.StatusCreated:
+		if method != http.MethodPost {
+			return errResearchUnavailable
+		}
+	case http.StatusOK:
+	default:
+		return errResearchUnavailable
+	}
+	contentType, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
+	if err != nil || contentType != "application/json" {
+		return errResearchUnavailable
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+	if err != nil || int64(len(raw)) > maxBody {
+		return errResearchUnavailable
+	}
+	if err := decodeResearchJSON(raw, decode); err != nil {
+		return ErrResearchResultInvalid
+	}
+	return nil
+}
+
+func (job ResearchJob) valid() bool {
+	request := job.Request
+	portfolio := request.Portfolio
+	if !solana_balance.ValidAddress(job.Owner) || !researchHashPattern.MatchString(job.SnapshotSHA256) ||
+		!researchUUIDPattern.MatchString(job.ID) || job.ID != request.ID || job.Slot.IsZero() ||
+		!researchHashPattern.MatchString(job.BindingSHA256) ||
+		portfolio.AsOf.IsZero() || portfolio.AsOf.Before(job.Slot) || !job.ValidUntil.After(portfolio.AsOf) ||
+		!researchUUIDPattern.MatchString(portfolio.ID) || portfolio.Currency != "USD" || portfolio.CashAsset != "USDC" ||
+		portfolio.ReservedCash != "0" || request.Version != researchJobVersion || request.AnalysisMode != "prepared_provider" ||
+		request.StrategyProfile != researchStrategy || len(request.RequestedSymbols) != 1 || request.RequestedSymbols[0] != researchSymbol ||
+		len(request.Bindings) != 1 || request.Bindings[0].Symbol != researchSymbol || !researchIDPattern.MatchString(request.Bindings[0].SecurityID) ||
+		!researchIDPattern.MatchString(request.PolicyVersion) || request.MaxLLMCalls != 1 ||
+		!request.DataManifest.valid() || !request.IdentityRegistry.valid() || request.DataManifest.Ref == request.IdentityRegistry.Ref {
+		return false
+	}
+	return job.ID == job.occurrenceID() && portfolio.ID == job.snapshotID() && job.BindingSHA256 == job.bindingSHA()
+}
+
+func matchResearchReceipt(job ResearchJob, receipt researchJobReceipt) error {
+	if receipt.ID != job.ID || receipt.CreatedAt.IsZero() || receipt.CreatedAt.Before(job.Request.Portfolio.AsOf) ||
+		!reflect.DeepEqual(receipt.Request, job.Request) {
+		return ErrResearchJobConflict
+	}
+	switch receipt.Status {
+	case "queued", "leased", "completed", "failed", "expired":
+		return nil
+	default:
+		return ErrResearchResultInvalid
+	}
+}
+
+func decodeResearchJSON(raw []byte, destination any) error {
+	if !utf8.Valid(raw) {
+		return ErrResearchResultInvalid
+	}
+	walker := json.NewDecoder(bytes.NewReader(raw))
+	walker.UseNumber()
+	if err := walkResearchJSON(walker, 0); err != nil {
+		return err
+	}
+	if _, err := walker.Token(); err != io.EOF {
+		return ErrResearchResultInvalid
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(destination)
+}
+
+func walkResearchJSON(decoder *json.Decoder, depth int) error {
+	if depth > 64 {
+		return ErrResearchResultInvalid
+	}
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, composite := token.(json.Delim)
+	if !composite {
+		return nil
+	}
+	seen := map[string]bool{}
+	for decoder.More() {
+		if delim == '{' {
+			key, err := decoder.Token()
+			name, ok := key.(string)
+			if err != nil || !ok || seen[name] {
+				return ErrResearchResultInvalid
+			}
+			seen[name] = true
+		}
+		if err := walkResearchJSON(decoder, depth+1); err != nil {
+			return err
+		}
+	}
+	_, err = decoder.Token()
+	return err
+}

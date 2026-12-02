@@ -22,7 +22,7 @@ type reconciliationReceipt struct {
 	Order         accounts.Order `json:"order"`
 }
 
-func reconcile(ctx context.Context, dsn string, args []string, output io.Writer) error {
+func reconcile(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("paper reconcile", flag.ContinueOnError)
 	input := flags.String("observation", "", "path to a local synthetic observation")
 	expected := flags.String("sha256", "", "SHA-256 of the observation's exact bytes")
@@ -44,7 +44,7 @@ func reconcile(ctx context.Context, dsn string, args []string, output io.Writer)
 	if contract.Decode(raw, contract.PaperReconciliationObservation, &observation) != nil {
 		return errors.New("invalid paper reconciliation observation")
 	}
-	store, err := openAccountService(ctx, dsn)
+	store, err := openAccountService()
 	if err != nil {
 		return err
 	}

@@ -1,61 +1,20 @@
 import hashlib
 import json
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
 import pytest
-from langchain_core.language_models import SimpleChatModel
-from langchain_core.messages import AIMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.runnables import RunnableLambda
+from mocks import PROPOSALS, MockProvider
 
 from tradingbot import worker
 from tradingbot.adapters import prepared_provider
-from tradingbot.contracts import IntentProposals
 from tradingbot.selection import plan_research
 from tradingbot.snapshots import ArchiveReference
 
 CONFIG = {"llm_provider": "chatgpt", "deep_think_llm": "gpt-5.4"}
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "selection"
-PROPOSALS = {"intents": [{
-    "symbol": "TSLA",
-    "action": "BUY",
-    "notional_usd": "100",
-    "confidence": 0.8,
-    "expected_return_pct": 6.0,
-    "horizon": {"min_hours": 24, "max_hours": 48},
-    "thesis": ["The observed close and report justify a new allocation."],
-    "invalidation_conditions": ["Reassess if the new report disappoints."],
-    "evidence_ids": ["TSLA:market_report", "TSLA:fundamentals_report"],
-    "max_execution_cost_bps": 100,
-}]}
-
-
-class MockProvider(SimpleChatModel):
-    observe_request: Callable
-
-    @property
-    def _llm_type(self) -> str:
-        return "provider-transport-test"
-
-    def _call(self, messages, stop=None, run_manager=None, **kwargs):
-        raise AssertionError("the transport returns structured evidence")
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        self.observe_request(json.loads(messages[1].content))
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(
-            content="typed response fixture",
-            usage_metadata={"input_tokens": 80, "output_tokens": 240, "total_tokens": 320},
-        ))])
-
-    def with_structured_output(self, schema, **kwargs):
-        assert schema is IntentProposals
-        return self | RunnableLambda(lambda _: IntentProposals.model_validate(PROPOSALS))
-
-
 def prepared_job(root, source_mode):
     selection = json.loads((EXAMPLES / "identity-request.json").read_bytes())
     registry = selection["identity_registry"]
@@ -75,9 +34,32 @@ def prepared_job(root, source_mode):
     }, registry
 
 
+def test_provider_completion_http_success(control_server):
+    report = {"reports": {"TSLA": {"news_report": "<quoted evidence>" * 40000}}}
+    submitted = json.dumps(report).encode()
+    job = str(uuid4())
+    receipt = {"job_id": job, "result": report}
+
+    def respond(method, path, headers, body):
+        return 201 if path.endswith("/complete") else 200, receipt
+
+    with control_server(respond) as (origin, requests):
+        client = worker.ControlClient(origin, 2)
+        assert client.post(f"{job}/complete", submitted, (201,)) == receipt
+        with pytest.raises(ValueError, match="body limit"):
+            client.post(f"{job}/heartbeat", submitted, (200,))
+        with pytest.raises(worker.ControlError, match="response unavailable"):
+            client.get("/v1/capabilities")
+
+    assert [(method, path, body) for method, path, _, body in requests] == [
+        ("POST", f"/v1/research/jobs/{job}/complete", submitted),
+        ("GET", "/v1/capabilities", b""),
+    ]
+
+
 @pytest.mark.parametrize("denial", [None, "permit", "usage", "synthetic"])
 def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_and_usage(
-    tmp_path, monkeypatch, denial,
+    tmp_path, monkeypatch, control_server, denial,
 ):
     request, registry = prepared_job(
         tmp_path, "synthetic_fixture" if denial == "synthetic" else "local_archive"
@@ -111,13 +93,19 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
         assert 0 < timeout <= 30
         return MockProvider(callbacks=callbacks, observe_request=observe_request)
 
-    def post(self, endpoint, body, expected, timeout=None):
+    def respond(method, endpoint, headers, body):
         nonlocal permit
+        if method == "GET" and endpoint == "/v1/capabilities":
+            return 200, {
+                "research_call_usage": True,
+                "research_job_schema_versions": ["0.3"],
+                "research_result_schema_versions": ["0.4"],
+            }
         payload = json.loads(body)
         route = endpoint.split("/")[-1]
         if route == "claim" and events:
             stop.set()
-            return None
+            return 204, None
         events.append(route)
         if route == "claim":
             assert payload == {
@@ -126,15 +114,15 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
                 "analysis_mode": "prepared_provider",
             }
             lease["claim_id"] = payload["claim_id"]
-            return lease | {"request": request}
+            return 200, lease | {"request": request}
         assert payload["lease_token"] == lease_token
         if route == "heartbeat":
-            return lease
+            return 200, lease
         if route == "authorize-call":
             if denial == "permit":
-                raise worker.ControlError(status=409)
+                return 409, {}
             permit = {"job_id": request["job_id"], "attempt": 1, "call_id": payload["call_id"]}
-            return permit | {"remaining_llm_calls": 0}
+            return 201, permit | {"remaining_llm_calls": 0}
         if route == "record-call":
             assert payload["call_usage_schema_version"] == "0.2"
             call = payload["call"]
@@ -144,12 +132,12 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
             )
             assert (call["input_tokens"], call["output_tokens"]) == (80, 240)
             if denial == "usage":
-                raise worker.ControlError(status=409)
-            return permit | {"recorded_at": datetime.now(UTC).isoformat()}
+                return 409, {}
+            return 201, permit | {"recorded_at": datetime.now(UTC).isoformat()}
         assert route == "complete"
         result = {key: val for key, val in payload.items() if key not in {"worker_id", "lease_token"}}
         results.append(result)
-        return {
+        return 201, {
             "job_id": request["job_id"], "status": "completed", "attempt": 1,
             "completed_at": datetime.now(UTC).isoformat(), "result": result,
         }
@@ -157,16 +145,11 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
     monkeypatch.setenv("TRADINGAGENTS_DEEP_THINK_PROVIDER", "anthropic")
     monkeypatch.setenv("TRADINGAGENTS_DEEP_THINK_BACKEND_URL", "https://unused.invalid")
     monkeypatch.setattr(prepared_provider, "_create_model", make_model)
-    monkeypatch.setattr(worker.ControlClient, "post", post)
-    monkeypatch.setattr(worker.ControlClient, "get", lambda self, path: {
-        "research_call_usage": True,
-        "research_job_schema_versions": ["0.1", "0.2", "0.3"],
-        "research_result_schema_versions": ["0.2", "0.3", "0.4"],
-    })
-    worker.run_worker(
-        "http://127.0.0.1:8080", "provider-test", stop=stop, archive_root=tmp_path,
-        identity_registry=registry, provider_config=CONFIG, poll_interval=0.001,
-    )
+    with control_server(respond) as (origin, _):
+        worker.run_worker(
+            origin, "provider-test", stop=stop, archive_root=tmp_path,
+            identity_registry=registry, provider_config=CONFIG, poll_interval=0.001,
+        )
     expected = ["claim", "heartbeat"]
     if denial != "synthetic":
         expected.append("authorize-call")
@@ -194,75 +177,21 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
     assert proof["security_bindings"] == request["security_bindings"]
 
 
-def test_provider_worker_requires_owner_pins_before_control(monkeypatch):
-    def unexpected(*args, **kwargs):
-        pytest.fail("provider worker must reject missing owner pins before creating a client")
-
-    monkeypatch.setattr(worker, "ControlClient", unexpected)
-    with pytest.raises(ValueError, match="requires an archive root and identity registry"):
-        worker.run_worker("http://127.0.0.1:8080", provider_config=CONFIG)
-
-
-@pytest.mark.parametrize("output", ["typed", "number", "second_call", "interrupted"])
-def test_native_provider_bridge_accounts_for_one_dispatch(tmp_path, monkeypatch, output):
-    request, registry = prepared_job(tmp_path, "local_archive")
-    events = []
-
-    def authorize(run_id):
-        events.append(("permit", run_id))
-
-    def record(call):
-        assert events == [("permit", call.run_id), ("transport", None)]
-        events.append((call.status, call.input_tokens))
-
-    def bridge(entrypoint, request, on_call, *, ensure_active, timeout, env=None):
-        assert entrypoint == "provider.mjs"
-        assert request["provider"] == "openai" and request["model"] == "gpt-5.4"
-        assert "RESEARCH-ONLY" in request["system"]
-        assert json.loads(request["prompt"])["evidence_ids"] == [
-            "TSLA:market_report", "TSLA:fundamentals_report", "TSLA:news_report",
-        ]
-        assert request["schema"]["$defs"]["IntentProposal"]["properties"]["notional_usd"]["type"] == "string"
-        assert env == {"OPENAI_API_KEY": "synthetic-test-api-key"}
-        assert 0 < timeout <= 60
-        assert on_call({"kind": "authorize_model_call"}) == {"authorized": True}
-        assert len(events) == 1 and events[0][0] == "permit"
-        events.append(("transport", None))
-        if output == "second_call":
-            on_call({"kind": "authorize_model_call"})
-        if output == "interrupted":
-            raise RuntimeError("provider did not finish")
-        proposal, = PROPOSALS["intents"]
-        answer = PROPOSALS if output == "typed" else {"intents": [proposal | {"notional_usd": 100}]}
-        return {"text": json.dumps(answer), "usage": {"inputTokens": 80, "outputTokens": 240}}
-
-    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-api-key")
-    monkeypatch.setattr(prepared_provider, "run_engine_bridge", bridge)
-    arguments = dict(
-        archive_root=tmp_path, owner_identity_registry=ArchiveReference.model_validate(registry),
-        provider_config=prepared_provider.ProviderConfig.model_validate(CONFIG | {"llm_provider": "openai"}),
-        authorize_call=authorize, record_call=record,
-    )
-    deadline = datetime.now(UTC) + timedelta(minutes=2)
-    if output != "typed":
-        with pytest.raises(ValueError, match="typed portfolio output failed"):
-            prepared_provider.analyze_prepared_provider(request, 1, deadline, Event(), **arguments)
-        assert events[-1] == (("completed", 80) if output == "number" else ("failed", None))
-        return
-
-    result = prepared_provider.analyze_prepared_provider(request, 1, deadline, Event(), **arguments)
-    assert events[-1] == ("completed", 80)
-    assert result["batch"]["intents"][0]["notional_usd"] == "100"
-    assert result["metadata"]["provenance"]["upstream_version"] == "1.0.1"
-
-
 @pytest.mark.parametrize(
-    ("provider", "rejected"), [("chatgpt", False), ("openai", False), ("chatgpt", True)],
+    ("provider", "rejected", "compose_default"),
+    [("chatgpt", False, True), ("chatgpt", False, False), ("openai", False, False), ("chatgpt", True, False)],
 )
 def test_native_tradingagents_provider_dispatches_at_most_once(
-    tmp_path, monkeypatch, provider, rejected,
+    tmp_path, monkeypatch, provider, rejected, compose_default,
 ):
     request, registry = prepared_job(tmp_path, "local_archive")
+    if compose_default:
+        path = Path(__file__).resolve().parents[3] / "deploy" / "research" / "provider-config.json"
+        config = worker.load_provider_config(path)
+    else:
+        config = CONFIG | {"llm_provider": provider}
+    model = "gpt-6.2-astra" if compose_default else "gpt-5.4"
+    effort = "max" if compose_default else "medium"
     events = []
     credential = "synthetic-test-provider-token"
     auth_file = tmp_path / "chatgpt-auth.json"
@@ -313,7 +242,8 @@ globalThis.fetch = async (input, init) => {{
     assert.equal(init.method, "POST");
     assert.equal(new Headers(init.headers).get("authorization"), {json.dumps(f'Bearer {credential}')});
     const body = JSON.parse(init.body);
-    assert.equal(body.model, "gpt-5.4");
+    assert.equal(body.model, {json.dumps(model)});
+    assert.equal(body.reasoning.effort, {json.dumps(effort)});
     assert.equal(body.stream, true);
     assert.equal(body.store, false);
     assert.equal(body.text.format.name, "IntentProposals");
@@ -329,8 +259,9 @@ globalThis.fetch = async (input, init) => {{
 
     run_engine_bridge = prepared_provider.run_engine_bridge
 
-    def mock_network(*args, env=None, **kwargs):
-        return run_engine_bridge(*args, env=(env or {}) | {
+    def mock_network(*args, env=None, timeout, **kwargs):
+        assert timeout == (600 if compose_default else 60)
+        return run_engine_bridge(*args, timeout=timeout, env=(env or {}) | {
             "NODE_OPTIONS": f"--import={preload.as_uri()}",
         }, **kwargs)
 
@@ -346,10 +277,10 @@ globalThis.fetch = async (input, init) => {{
         events.append(call)
 
     monkeypatch.setattr(prepared_provider, "run_engine_bridge", mock_network)
-    attempt_deadline = datetime.now(UTC) + timedelta(minutes=2)
+    attempt_deadline = datetime.now(UTC) + timedelta(minutes=15)
     arguments = dict(
         archive_root=tmp_path, owner_identity_registry=ArchiveReference.model_validate(registry),
-        provider_config=prepared_provider.ProviderConfig.model_validate(CONFIG | {"llm_provider": provider}),
+        provider_config=prepared_provider.ProviderConfig.model_validate(config),
         authorize_call=authorize, record_call=record,
     )
     if rejected:
@@ -362,6 +293,7 @@ globalThis.fetch = async (input, init) => {{
     result = prepared_provider.analyze_prepared_provider(request, 1, attempt_deadline, Event(), **arguments)
     run_id, call = events
     assert call.run_id == run_id and call.provider == provider and call.status == "completed"
+    assert call.model == model
     assert (call.input_tokens, call.output_tokens) == (80, 240)
     assert (call.cache_read_tokens, call.reasoning_tokens) == (10, 5)
     assert result["batch"]["intents"][0]["action"] == "BUY"

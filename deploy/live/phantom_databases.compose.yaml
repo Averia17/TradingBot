@@ -1,0 +1,53 @@
+x-postgres: &postgres
+  image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+    interval: 2s
+    timeout: 2s
+    retries: 20
+
+services:
+  reservation:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: tradingbot_live_reservation
+      POSTGRES_USER: phantom_reservation
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_PASSWORD_FILE: /run/secrets/phantom_reservation_password
+    ports:
+      - "127.0.0.1:${PHANTOM_LIVE_RESERVATION_PORT:?}:5432"
+    volumes:
+      - reservation-data:/var/lib/postgresql/data
+    secrets:
+      - phantom_reservation_password
+    networks:
+      - reservation
+  submission:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: tradingbot_live_submission
+      POSTGRES_USER: phantom_submission
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_PASSWORD_FILE: /run/secrets/phantom_submission_password
+    ports:
+      - "127.0.0.1:${PHANTOM_LIVE_SUBMISSION_PORT:?}:5432"
+    volumes:
+      - submission-data:/var/lib/postgresql/data
+    secrets:
+      - phantom_submission_password
+    networks:
+      - submission
+
+secrets:
+  phantom_reservation_password:
+    file: "${PHANTOM_LIVE_RESERVATION_PASSWORD_FILE:?}"
+  phantom_submission_password:
+    file: "${PHANTOM_LIVE_SUBMISSION_PASSWORD_FILE:?}"
+
+volumes:
+  reservation-data:
+  submission-data:
+
+networks:
+  reservation:
+  submission:

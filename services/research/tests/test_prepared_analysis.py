@@ -1,15 +1,11 @@
 import hashlib
 import json
 from datetime import UTC, datetime
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage
-from langchain_core.runnables import RunnableLambda
-from pydantic import Field
 
+from tradingbot.adapters import tradingagents
 from tradingbot.cli import main
 from tradingbot.contracts import DecisionBatch, IntentProposals, PortfolioSnapshot
 from tradingbot.llm_usage import LLMUsageReport
@@ -111,18 +107,6 @@ def test_prepared_snapshot_requires_issuer_news_available_at_cutoff(evidence):
         load_prepared_reports(archive, digest, portfolio, ["NVDA"])
 
 
-class PreparedModel(FakeMessagesListChatModel):
-    inputs: list[dict] = Field(default_factory=list)
-
-    def with_structured_output(self, schema, **kwargs):
-        assert schema is IntentProposals
-        return self | RunnableLambda(lambda message: schema.model_validate_json(message.content))
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        self.inputs.append(json.loads(messages[-1].content))
-        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
-
-
 def analyze_args(book, output):
     return [
         "analyze",
@@ -140,52 +124,40 @@ def analyze_args(book, output):
 def test_analyze_prepared_saves_pinned_evidence_and_one_strict_decision(
     evidence, tmp_path, monkeypatch
 ):
-    from tradingagents import llm_clients
-    from tradingagents.graph import trading_graph
-
     portfolio, book, archive, digest, _ = evidence
     output = tmp_path / "run"
     usage_path = tmp_path / "usage.json"
-    model = PreparedModel(
-        responses=[
-            AIMessage(
-                content=json.dumps(
-                    {
-                        "intents": [
-                            {
-                                "symbol": "NVDA",
-                                "action": "BUY",
-                                "notional_usd": "100",
-                                "confidence": 0.6,
-                                "expected_return_pct": 2.5,
-                                "horizon": {"min_hours": 24, "max_hours": 168},
-                                "thesis": ["Review available prepared evidence"],
-                                "invalidation_conditions": ["Issuer retracts the announcement"],
-                                "evidence_ids": [
-                                    "NVDA:market_report",
-                                    "NVDA:fundamentals_report",
-                                    "NVDA:news_report",
-                                ],
-                                "max_execution_cost_bps": 30,
-                            }
-                        ]
-                    }
-                )
-            )
+    response = {
+        "intents": [
+            {
+                "symbol": "NVDA",
+                "action": "BUY",
+                "notional_usd": "100",
+                "confidence": 0.6,
+                "expected_return_pct": 2.5,
+                "horizon": {"min_hours": 24, "max_hours": 168},
+                "thesis": ["Review available prepared evidence"],
+                "invalidation_conditions": ["Issuer retracts the announcement"],
+                "evidence_ids": [
+                    "NVDA:market_report",
+                    "NVDA:fundamentals_report",
+                    "NVDA:news_report",
+                ],
+                "max_execution_cost_bps": 30,
+            }
         ]
-    )
-    tiers = []
+    }
+    inputs = []
 
-    def make_model(config, tier, *, callbacks):
-        tiers.append(tier)
-        model.callbacks = callbacks
-        return SimpleNamespace(get_llm=lambda: model)
+    def offline_bridge(entrypoint, request, permit, **kwargs):
+        assert entrypoint == "manual.mjs"
+        assert request["schema"] == IntentProposals.model_json_schema(mode="serialization")
+        inputs.append(json.loads(request["prompt"]))
+        assert permit({"kind": "authorize_model_call"}) == {"authorized": True}
+        return {"text": json.dumps(response), "usage": [{"inputTokens": 80, "outputTokens": 50}]}
 
-    def unexpected_graph_client(*args, **kwargs):
-        pytest.fail("prepared analysis constructed a network-enabled graph model")
-
-    monkeypatch.setattr(llm_clients, "create_tier_client", make_model)
-    monkeypatch.setattr(trading_graph, "create_tier_client", unexpected_graph_client)
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-fixture-key")
+    monkeypatch.setattr(tradingagents, "run_engine_bridge", offline_bridge)
     assert (
         main(
             analyze_args(book, output)
@@ -201,10 +173,9 @@ def test_analyze_prepared_saves_pinned_evidence_and_one_strict_decision(
         == 0
     )
 
-    assert tiers == ["deep"]
-    assert len(model.inputs) == 1
+    assert len(inputs) == 1
     reports = json.loads((output / "reports.json").read_text(encoding="utf-8"))
-    assert model.inputs[0]["reports"] == reports
+    assert inputs[0]["reports"] == reports
     assert set(reports["NVDA"]) == {"market_report", "fundamentals_report", "news_report"}
     assert "known-bar" in reports["NVDA"]["market_report"]
     assert "199.99" not in reports["NVDA"]["fundamentals_report"]
@@ -246,9 +217,6 @@ def test_analyze_prepared_saves_pinned_evidence_and_one_strict_decision(
 def test_analyze_rejects_invalid_archive_before_budget_or_model(
     evidence, tmp_path, monkeypatch, options
 ):
-    from tradingagents import llm_clients
-    from tradingagents.graph import trading_graph
-
     from tradingbot import budget
 
     _, book, archive, digest, _ = evidence
@@ -259,8 +227,7 @@ def test_analyze_rejects_invalid_archive_before_budget_or_model(
         pytest.fail("invalid archive reached the budget or model boundary")
 
     monkeypatch.setattr(budget, "CallBudget", unexpected)
-    monkeypatch.setattr(llm_clients, "create_tier_client", unexpected)
-    monkeypatch.setattr(trading_graph, "create_tier_client", unexpected)
+    monkeypatch.setattr(tradingagents, "run_engine_bridge", unexpected)
     additional = {
         "wrong_hash": ["--data-archive", str(archive), "--data-sha256", "0" * 64],
         "archive_only": ["--data-archive", str(archive)],

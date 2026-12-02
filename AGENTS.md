@@ -22,21 +22,21 @@ benchmark после комиссий, spread/slippage, chain fees, LLM, дан�
 
 ## Что реально существует
 
-Сейчас работает Python research M1: TradingAgents adapter, typed portfolio
-arbitration, JSON contracts, call budget, offline demo и native Nautilus probe.
+Сейчас Python-контур поддерживает адаптер TradingAgents, типизированное
+распределение портфеля, JSON-контракты и бюджет вызовов.
 `DecisionBatch` версии `0.1` допускает только `execution_mode="research"`.
 Trading API проверяет research batch и с PostgreSQL ведёт задания, аренды,
-общий бюджет вызовов и результаты. Python worker исполняет pinned граф
-TradingAgents с офлайн-моделями и архивными снимками. Go ведёт виртуальный
+общий бюджет вызовов и результаты. Python worker использует закреплённый
+адаптер TradingAgents, настроенного провайдера и архивные снимки. Go ведёт виртуальный
 счёт, точные резервы, полные и частичные исполнения. `paper` связывает
-результат research и виртуальное исполнение по тестовой котировке с policy
+результат research и виртуальное исполнение по закреплённой paper-котировке с policy
 владельца. Nautilus проверяет исторические сценарии в отдельном окружении.
 Go планировщик пересмотра создаёт durable research jobs из состояния
 paper-позиции и хешированных архивных событий. Trading API, Accounts и Trade
 Events владеют отдельными PostgreSQL. Процессы orders и relay получают чужие
 данные по HTTP. События исполнений через outbox Accounts попадают в pgqueue
-Trade Events и Kafka. [ADR-005](docs/decisions/005-service-databases.md). Отдельный Compose-проект
-содержит тестовый HTTP-вход и Telegram consumer.
+Trade Events и Kafka. Уведомления из Kafka отправляет Telegram consumer.
+[ADR-005](docs/decisions/005-service-databases.md).
 Подписание, live execution и развёртывание live-контура остаются в будущих
 срезах.
 [Результаты M1 и upstream-проверок](docs/verification.md) содержат evidence.
@@ -145,7 +145,8 @@ drain либо истекают по lease; повторный attempt прох�
 - `services/research/` содержит Python-пакет `tradingbot`, тесты, locks и updater.
 - `services/trading-api/` содержит Trading API, очередь research jobs и учёт
   виртуального счёта в пакете `internal/accounts`.
-- `services/trade-events/` владеет тестовым exchange endpoint и pgqueue outbox.
+- `services/trade-events/` читает outbox Accounts по HTTP и публикует события
+  через pgqueue в Kafka.
 - `services/notifications/` владеет Kafka consumer и отправкой в Telegram.
 
 Каждый сервис хранит свой код, зависимости и тесты в собственном каталоге.
@@ -175,6 +176,8 @@ commit/push/reset/merge только потому, что этого требу�
 срезы. Bugfix начинать с reproduction test. Проверять поведение и границы,
 включая precision, duplicates, expiry, concurrency и отказ зависимостей.
 Mock только внешние границы; проверять реальные adapters/engines offline.
+Функциональность проверять интеграционными тестами через штатные интерфейсы.
+Тестовые источники, сценарии и fixtures хранить вместе с тестами.
 
 Go: `context.Context` для cancellation/deadlines, bounded concurrency,
 HTTP timeouts/body limits, корректное закрытие ресурсов, явные ошибки и shutdown.
@@ -190,6 +193,19 @@ Breaking change — новая версия и migration plan. Архитект�
 Не переписывать timestamps, плохие результаты или расходы ради красивого backtest.
 
 ## Проверки
+
+Тесты сервиса лежат в `services/<service>/tests/`. Для HTTP-сервиса
+сценарий вызывает реальную ручку по сети. Для worker или CLI используется
+публичный вход процесса через сообщение брокера или команду. Состояние сценария
+создаётся через эти же входы. PostgreSQL применяется с рабочими миграциями в
+отдельной схеме, Kafka запускается как отдельный брокер. SQL в setup нужен
+только для создания и удаления схемы.
+
+В Go `service_test.go` собирает сервис, выделяет ресурсы и регистрирует
+очистку через `t.Cleanup`. Стабы внешних HTTP API находятся в
+`mocks_test.go`, wire-входы в `testdata/`. В Python ту же роль выполняют
+`conftest.py` и `mocks.py`. Сценарии именуются по исходу, например
+`success`, `invalid_amount`, `empty_queue` или `upstream_error`.
 
 Текущий Python контур из корня:
 

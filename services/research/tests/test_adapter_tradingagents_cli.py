@@ -4,8 +4,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from service import cli
 
-from tradingbot.adapters import tradingagents_cli as cli
+from tradingbot.adapters import tradingagents_cli as adapter
 
 
 def _event(seq, kind, **fields):
@@ -47,9 +48,18 @@ def pinned_fixture(tmp_path, monkeypatch):
     binary.write_bytes(b"not a real executable")
     asset = "tradingagents-linux-x64"
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-    monkeypatch.setattr(cli, "_platform_asset", lambda: asset)
-    monkeypatch.setitem(cli.BINARY_SHA256, asset, digest)
+    monkeypatch.setattr(adapter, "_platform_asset", lambda: asset)
+    monkeypatch.setitem(adapter.BINARY_SHA256, asset, digest)
     return binary, digest
+
+
+def report(binary, *, model="openai/fixture", **env):
+    destination = binary.parent / "report"
+    result = cli(
+        binary.parent, "upstream-report", "--binary", binary, "--model", model, "--prompt", "example",
+        "--output", destination, **env,
+    )
+    return result, destination
 
 
 def test_pinned_cli_returns_only_completed_research_with_provenance(pinned_fixture, monkeypatch):
@@ -80,8 +90,17 @@ def test_pinned_cli_returns_only_completed_research_with_provenance(pinned_fixtu
         assert not {"TAURIC_API_KEY", "OPENAI_API_KEY", "TRADINGAGENTS_MODEL"} & env.keys()
         return _stream(_complete(sources=[source], missingCitations=["e2"]))
 
-    monkeypatch.setattr(cli, "_run_jsonl", offline_jsonl)
-    result = cli.run_report(binary, model="openai-compatible/fixture", prompt="example")
+    monkeypatch.setattr(adapter, "_run_jsonl", offline_jsonl)
+    process, destination = report(
+        binary, model="openai-compatible/fixture",
+        TRADINGAGENTS_BASE_URL="http://127.0.0.1:8000/v1",
+        TRADINGAGENTS_MODEL_API_KEY="selected-fixture-key",
+        TRADINGAGENTS_MODEL="unexpected-model",
+        TRADINGAGENTS_SYNC="on",
+    )
+    assert process.returncode == 0, process.stderr.decode()
+    assert [item.name for item in destination.iterdir()] == ["report.json"]
+    result = json.loads((destination / "report.json").read_bytes())
     assert result["report"] == "Synthetic report [e1]."
     assert result["sources"] == [source]
     assert result["missing_citations"] == ["e2"]
@@ -96,9 +115,10 @@ def test_modified_binary_is_rejected_before_it_can_run(pinned_fixture, monkeypat
     binary, _ = pinned_fixture
     binary.write_bytes(b"modified executable")
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-api-key")
-    monkeypatch.setattr(cli, "_run_jsonl", lambda *a, **k: pytest.fail("must verify before launch"))
-    with pytest.raises(cli.TradingAgentsCLIError, match="SHA-256"):
-        cli.run_report(binary, model="openai/fixture", prompt="example")
+    monkeypatch.setattr(adapter, "_run_jsonl", lambda *a, **k: pytest.fail("must verify before launch"))
+    result, output = report(binary, OPENAI_API_KEY="fixture-api-key")
+    assert result.returncode == 2 and b"SHA-256" in result.stderr
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(
@@ -120,33 +140,38 @@ def test_modified_binary_is_rejected_before_it_can_run(pinned_fixture, monkeypat
 def test_incompatible_or_unsuccessful_output_fails_closed(pinned_fixture, monkeypatch, stdout):
     binary, _ = pinned_fixture
     monkeypatch.setenv("OPENAI_API_KEY", "fixture-api-key")
-    monkeypatch.setattr(cli, "_run_jsonl", lambda *a, **k: stdout)
-    with pytest.raises(cli.TradingAgentsCLIError):
-        cli.run_report(binary, model="openai/fixture", prompt="example")
+    monkeypatch.setattr(adapter, "_run_jsonl", lambda *a, **k: stdout)
+    result, output = report(binary, OPENAI_API_KEY="fixture-api-key")
+    assert result.returncode == 2
+    assert not output.exists()
 
 
 def test_model_credentials_are_explicit_and_never_accepted_in_endpoint(pinned_fixture, monkeypatch):
     binary, _ = pinned_fixture
     monkeypatch.setattr(
-        cli, "_run_jsonl", lambda *a, **k: pytest.fail("must validate before launch")
+        adapter, "_run_jsonl", lambda *a, **k: pytest.fail("must validate before launch")
     )
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    with pytest.raises(cli.TradingAgentsCLIError, match="OPENAI_API_KEY"):
-        cli.run_report(binary, model="openai/fixture", prompt="example")
-    monkeypatch.setenv("TRADINGAGENTS_BASE_URL", "https://key@example.com/v1")
-    with pytest.raises(cli.TradingAgentsCLIError, match="TRADINGAGENTS_BASE_URL") as caught:
-        cli.run_report(binary, model="openai-compatible/fixture", prompt="example")
-    assert "https://key" not in str(caught.value)
+    result, output = report(binary)
+    assert result.returncode == 2 and b"OPENAI_API_KEY" in result.stderr
+    assert not output.exists()
+    result, output = report(
+        binary, model="openai-compatible/fixture", TRADINGAGENTS_BASE_URL="https://key@example.com/v1"
+    )
+    assert result.returncode == 2 and b"TRADINGAGENTS_BASE_URL" in result.stderr
+    assert b"https://key" not in result.stderr
+    assert not output.exists()
 
 
 def test_report_echoing_a_model_key_is_not_returned(pinned_fixture, monkeypatch):
     binary, _ = pinned_fixture
     key = "fixture-provider-key"
     monkeypatch.setenv("OPENAI_API_KEY", key)
-    monkeypatch.setattr(cli, "_run_jsonl", lambda *a, **k: _stream(_complete(answer=f"Key: {key}")))
-    with pytest.raises(cli.TradingAgentsCLIError, match="credential") as caught:
-        cli.run_report(binary, model="openai/fixture", prompt="example")
-    assert key not in str(caught.value)
+    monkeypatch.setattr(adapter, "_run_jsonl", lambda *a, **k: _stream(_complete(answer=f"Key: {key}")))
+    result, output = report(binary, OPENAI_API_KEY=key)
+    assert result.returncode == 2 and b"credential" in result.stderr
+    assert key.encode() not in result.stderr
+    assert not output.exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the upstream binary targets Linux and macOS")
@@ -161,8 +186,14 @@ def test_report_echoing_a_model_key_is_not_returned(pinned_fixture, monkeypatch)
 def test_subprocess_enforces_limits_and_does_not_expose_stderr(
     tmp_path, monkeypatch, script, error
 ):
-    monkeypatch.setattr(cli, "_PROCESS_TIMEOUT", 1)
-    monkeypatch.setattr(cli, "_OUTPUT_BYTES", 5000)
-    with pytest.raises(cli.TradingAgentsCLIError, match=error) as caught:
-        cli._run_jsonl([sys.executable, "-c", script], cwd=tmp_path, env={})
-    assert "fixture-secret" not in str(caught.value)
+    monkeypatch.setattr(adapter, "_PROCESS_TIMEOUT", 1)
+    monkeypatch.setattr(adapter, "_OUTPUT_BYTES", 5000)
+    binary = tmp_path / "upstream-fixture"
+    binary.write_text(f"#!{sys.executable}\n{script}\n", encoding="utf-8")
+    monkeypatch.setattr(adapter, "_platform_asset", lambda: "tradingagents-linux-x64")
+    monkeypatch.setitem(adapter.BINARY_SHA256, "tradingagents-linux-x64", hashlib.sha256(binary.read_bytes()).hexdigest())
+    result, output = report(binary, OPENAI_API_KEY="fixture-api-key")
+    assert result.returncode == 2
+    assert error.encode() in result.stderr
+    assert b"fixture-secret" not in result.stderr
+    assert not output.exists()

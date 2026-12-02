@@ -24,9 +24,6 @@ func Handler(provider Provider) *http.ServeMux {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
-	if provider == nil {
-		return mux
-	}
 	slots := make(chan struct{}, maxConcurrentQuotes)
 	handleQuote := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -42,6 +39,10 @@ func Handler(provider Provider) *http.ServeMux {
 			} else {
 				writeError(w, http.StatusBadRequest, "invalid_quote_request")
 			}
+			return
+		}
+		if provider == nil {
+			writeError(w, http.StatusServiceUnavailable, "quote_provider_disabled")
 			return
 		}
 		select {
@@ -70,8 +71,6 @@ func writeProviderResponse(w http.ResponseWriter, observation any, err error) {
 	switch {
 	case err == nil:
 		writeJSON(w, http.StatusOK, observation)
-	case errors.Is(err, quotes.ErrNoOrderBook):
-		writeError(w, http.StatusNotFound, "order_book_unavailable")
 	case errors.Is(err, quotes.ErrRateLimited):
 		writeError(w, http.StatusTooManyRequests, "quote_provider_rate_limited")
 	case errors.Is(err, context.DeadlineExceeded):

@@ -1,0 +1,169 @@
+name: tradingbot-dev
+
+x-go-args: &go-args
+  GO_IMAGE: ${TRADINGBOT_DEV_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
+
+x-postgres: &postgres
+  image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+  healthcheck:
+    test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+    interval: 2s
+    timeout: 3s
+    retries: 20
+
+services:
+  postgres:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: tradingbot
+      POSTGRES_USER: research_control
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - jobs-data:/var/lib/postgresql/data
+    networks: [jobs-store]
+
+  accounts-postgres:
+    <<: *postgres
+    environment:
+      POSTGRES_DB: accounts
+      POSTGRES_USER: accounts
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - accounts-data:/var/lib/postgresql/data
+    networks: [accounts-store]
+
+  trading-api:
+    image: tradingbot-dev/trading-api:local
+    build:
+      context: ../services/trading-api
+      args: *go-args
+    command: [--listen, '0.0.0.0:8080']
+    environment:
+      TRADINGBOT_ENV: dev
+      TRADINGBOT_DATABASE_URL: postgresql://research_control@postgres:5432/tradingbot?sslmode=disable
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_DEV_IDENTITY_REGISTRY_SHA256:-}
+      TRADINGBOT_ACCOUNTS_URL: http://accounts:8081
+      TRADINGBOT_PAPER_INTERNAL_TOKEN_FILE: /run/tradingbot/token
+    depends_on:
+      postgres:
+        condition: service_healthy
+      accounts:
+        condition: service_healthy
+      paper-token:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8080/readyz']
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    ports:
+      - '127.0.0.1:18080:8080'
+    volumes:
+      - paper-token:/run/tradingbot:ro
+    networks: [jobs-store, paper, worker, host-api]
+    read_only: true
+
+  accounts:
+    image: tradingbot-dev/trading-api:local
+    entrypoint: [/usr/local/bin/accounts]
+    command: [--listen, '0.0.0.0:8081']
+    environment:
+      TRADINGBOT_ENV: dev
+      TRADINGBOT_ACCOUNTS_DATABASE_URL: postgresql://accounts@accounts-postgres:5432/accounts?sslmode=disable
+      TRADINGBOT_PAPER_INTERNAL_TOKEN_FILE: /run/tradingbot/token
+    depends_on:
+      accounts-postgres:
+        condition: service_healthy
+      paper-token:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8081/readyz']
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - paper-token:/run/tradingbot:ro
+    networks: [accounts-store, paper]
+    read_only: true
+
+  paper-token:
+    image: busybox:latest@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616
+    network_mode: none
+    read_only: true
+    command:
+      - sh
+      - -ec
+      - |
+        if [ ! -s /token/token ]; then
+          token=$$(od -An -tx1 -N32 /dev/urandom | tr -d '[:space:]')
+          test "$${#token}" -eq 64
+          umask 077
+          printf '%s' "$$token" > /token/token.tmp
+          chmod 0444 /token/token.tmp
+          mv /token/token.tmp /token/token
+        fi
+    volumes:
+      - paper-token:/token
+
+  research-worker:
+    profiles: [research]
+    image: tradingbot-dev/research:local
+    build: ../services/research
+    command: [worker, --control-url, 'http://trading-api:8080']
+    environment:
+      TRADINGBOT_ENV: dev
+      TRADINGBOT_RESEARCH_ARCHIVE_ROOT: /archive
+      TRADINGBOT_RESEARCH_PROVIDER_CONFIG: /opt/provider-config.json
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF: ${TRADINGBOT_DEV_IDENTITY_REGISTRY_REF:-}
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_DEV_IDENTITY_REGISTRY_SHA256:-}
+    depends_on:
+      trading-api:
+        condition: service_healthy
+    networks: [worker]
+    volumes:
+      - type: bind
+        source: ${TRADINGBOT_DEV_ARCHIVE_DIR:-./research}
+        target: /archive
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TRADINGBOT_DEV_PROVIDER_CONFIG_FILE:-./research/provider-config.json}
+        target: /opt/provider-config.json
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs: [/tmp]
+    init: true
+
+  jupiter-adapter:
+    image: tradingbot-dev/jupiter-adapter:local
+    build:
+      context: ../services/venue-quotes
+      target: jupiter-adapter
+      args: *go-args
+    environment:
+      TRADINGBOT_ENV: dev
+      TRADINGBOT_JUPITER_LISTEN: '0.0.0.0:8084'
+    ports:
+      - '127.0.0.1:18084:8084'
+    networks: [host-api]
+    read_only: true
+    cap_drop: [ALL]
+
+volumes:
+  jobs-data:
+  accounts-data:
+  paper-token:
+
+networks:
+  jobs-store:
+    internal: true
+  accounts-store:
+    internal: true
+  paper:
+    internal: true
+  worker:
+    internal: true
+  host-api:

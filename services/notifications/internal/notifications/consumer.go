@@ -106,9 +106,6 @@ func paperMessage(event fill_event.PaperEvent) string {
 
 func tradeMessage(event fill_event.Event) string {
 	mode := strings.ToUpper(event.Mode)
-	if event.Source == fill_event.SourceExchangeFixture {
-		mode += " · ТЕСТ"
-	}
 	side := "Покупка"
 	if event.Side == "SELL" {
 		side = "Продажа"

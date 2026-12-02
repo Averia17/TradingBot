@@ -26,18 +26,6 @@ x-paper-service-endpoints: &paper-service-endpoints
   TRADINGBOT_ACCOUNTS_URL: http://trading-api-accounts:8081
   TRADINGBOT_PAPER_INTERNAL_TOKEN_FILE: /run/tradingbot/internal/token
 
-x-research-worker: &research-worker
-  image: ${TRADINGBOT_RESEARCH_IMAGE:-tradingbot-research:local}
-  build:
-    context: ../../services/research
-  depends_on:
-    trading-api:
-      condition: service_healthy
-  networks: [workers]
-  read_only: true
-  tmpfs:
-    - /tmp
-
 services:
   postgres: &local-postgres
     image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
@@ -142,6 +130,8 @@ services:
       <<: *paper-service-endpoints
       TRADINGBOT_DATABASE_URL: postgresql://research_control@postgres:5432/tradingbot?sslmode=disable
       TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256:-}
+      TRADINGBOT_TELEGRAM_RESEARCH_ACCOUNT_ID: ${TRADINGBOT_TELEGRAM_RESEARCH_ACCOUNT_ID:-}
+      TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST: ${TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -159,76 +149,33 @@ services:
     networks: [storage, workers, local-api, paper-api]
     read_only: true
 
-  research-worker-offline:
-    <<: *research-worker
-    profiles: [research-offline]
+  research-worker:
+    profiles: [research, paper]
+    image: ${TRADINGBOT_RESEARCH_IMAGE:-tradingbot-research:local}
+    build:
+      context: ../../services/research
     command: [worker, --control-url, 'http://trading-api:8080']
-
-  research-worker-archive:
-    <<: *research-worker
-    profiles: [paper-legacy]
-    command: [worker, --control-url, 'http://trading-api:8080', --archive-root, /archive]
-    volumes:
-      - type: bind
-        source: ${TRADINGBOT_PAPER_ARCHIVE_DIR:-./paper-archive}
-        target: /archive
-        read_only: true
-        bind:
-          create_host_path: false
-
-  research-worker-identity:
-    <<: *research-worker
-    profiles: [paper, research-identity]
-    command:
-      - worker
-      - --control-url
-      - http://trading-api:8080
-      - --archive-root
-      - /archive
-      - --identity-registry-ref
-      - '${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF:-}'
-      - --identity-registry-sha256
-      - '${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256:-}'
-    volumes:
-      - &research-identity-archive
-        type: bind
-        source: ${TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR:-${TRADINGBOT_PAPER_ARCHIVE_DIR:-./paper-archive}}
-        target: /archive
-        read_only: true
-        bind:
-          create_host_path: false
-
-  research-worker-provider:
-    <<: *research-worker
-    profiles: [research-provider]
-    command:
-      - worker
-      - --control-url
-      - http://trading-api:8080
-      - --archive-root
-      - /archive
-      - --identity-registry-ref
-      - '${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF:-}'
-      - --identity-registry-sha256
-      - '${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256:-}'
-      - --provider-config
-      - /opt/provider-config.json
     environment:
-      HOME: /opt/provider-home
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-    networks: [workers, provider-egress]
+      TRADINGBOT_RESEARCH_ARCHIVE_ROOT: /archive
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF: ${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF:-}
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256:-}
+    depends_on:
+      trading-api:
+        condition: service_healthy
+    networks: [workers]
+    read_only: true
+    tmpfs:
+      - /tmp
     volumes:
-      - *research-identity-archive
       - type: bind
-        source: ${TRADINGBOT_RESEARCH_PROVIDER_CONFIG_PATH:-./provider-config.json}
-        target: /opt/provider-config.json
+        source: ${TRADINGBOT_RESEARCH_ARCHIVE_DIR:-${TRADINGBOT_RESEARCH_IDENTITY_ARCHIVE_DIR:-${TRADINGBOT_PAPER_ARCHIVE_DIR:-./paper-archive}}}
+        target: /archive
         read_only: true
         bind:
           create_host_path: false
-      - provider-auth:/opt/provider-home/.tradingagents
 
   research-paper-entry: &paper-scheduler
-    profiles: [paper, paper-entry, paper-legacy]
+    profiles: [paper, paper-entry]
     image: ${TRADINGBOT_PAPER_ENTRY_IMAGE:-tradingbot-paper-entry:local}
     build:
       context: ../../services/research
@@ -294,14 +241,15 @@ services:
       - paper-review-journal:/journal
       - *paper-scheduler-archive
 
-  trading-api-paper-review:
-    profiles: [paper-legacy]
+  trading-api-paper-orders-identity:
+    profiles: [paper, paper-identity]
     image: ${TRADINGBOT_CONTROL_IMAGE:-tradingbot-trading-api:local}
     entrypoint: [/usr/local/bin/paper]
-    command: [schedule-review, --config, /paper-config/review.json, --archive-root, /archive, --poll-interval, 30s]
+    command: [orders, --account, '${TRADINGBOT_PAPER_ACCOUNT_ID:-}', --policy, /paper-config/policy.json, --archive-root, /archive, --select-quote-from-tape, --poll-interval, 5s]
     environment:
       <<: *paper-service-endpoints
       TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256:-}
+      TRADINGBOT_PAPER_QUOTE_TAPE_SHA256: ${TRADINGBOT_PAPER_QUOTE_TAPE_SHA256:-}
     depends_on:
       trading-api:
         condition: service_healthy
@@ -324,38 +272,8 @@ services:
         bind:
           create_host_path: false
 
-  trading-api-paper-orders: &orders
-    profiles: [paper-legacy]
-    image: ${TRADINGBOT_CONTROL_IMAGE:-tradingbot-trading-api:local}
-    entrypoint: [/usr/local/bin/paper]
-    command: [orders, --account, '${TRADINGBOT_PAPER_ACCOUNT_ID:-}', --policy, /paper-config/policy.json, --quote-root, /quotes, --poll-interval, 5s]
-    environment: &orders-environment
-      <<: *paper-service-endpoints
-    depends_on:
-      trading-api:
-        condition: service_healthy
-      trading-api-accounts:
-        condition: service_healthy
-    networks: [paper-api]
-    read_only: true
-    volumes:
-      - *paper-token-mount
-      - &orders-config
-        type: bind
-        source: ${TRADINGBOT_PAPER_CONFIG_DIR:-./paper-config}
-        target: /paper-config
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${TRADINGBOT_PAPER_QUOTES_DIR:-./paper-quotes}
-        target: /quotes
-        read_only: true
-        bind:
-          create_host_path: false
-
   trading-api-paper-quote-pin:
-    profiles: [paper-legacy, paper-quote]
+    profiles: [paper-quote]
     image: ${TRADINGBOT_CONTROL_IMAGE:-tradingbot-trading-api:local}
     entrypoint: [/usr/local/bin/paper-quote-pin]
     command:
@@ -388,24 +306,6 @@ services:
       - type: bind
         source: ${TRADINGBOT_PAPER_QUOTES_DIR:-./paper-quotes}
         target: /quotes
-        bind:
-          create_host_path: false
-
-  trading-api-paper-orders-identity:
-    <<: *orders
-    profiles: [paper, paper-identity]
-    command: [orders, --account, '${TRADINGBOT_PAPER_ACCOUNT_ID:-}', --policy, /paper-config/policy.json, --archive-root, /archive, --select-quote-from-tape, --poll-interval, 5s]
-    environment:
-      <<: *orders-environment
-      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256:-}
-      TRADINGBOT_PAPER_QUOTE_TAPE_SHA256: ${TRADINGBOT_PAPER_QUOTE_TAPE_SHA256:-}
-    volumes:
-      - *paper-token-mount
-      - *orders-config
-      - type: bind
-        source: ${TRADINGBOT_PAPER_ARCHIVE_DIR:-./paper-archive}
-        target: /archive
-        read_only: true
         bind:
           create_host_path: false
 
@@ -493,7 +393,6 @@ volumes:
   outbox-token:
   paper-entry-journal:
   paper-review-journal:
-  provider-auth:
   kafka-data:
 
 secrets:
@@ -516,7 +415,6 @@ networks:
   workers:
     internal: true
   local-api:
-  provider-egress:
   events:
     internal: true
   telegram-egress:

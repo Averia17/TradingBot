@@ -49,13 +49,17 @@ type SettlementLoadedAddresses struct {
 }
 
 func (expect SettlementExpectation) Valid() bool {
-	hash, err := hex.DecodeString(expect.SignedTransactionSHA256)
-	return err == nil && len(hash) == sha256.Size && hex.EncodeToString(hash) == expect.SignedTransactionSHA256 &&
+	return validSettlementHash(expect.SignedTransactionSHA256) &&
 		validSettlementAddress(expect.InputAccount) && validSettlementAddress(expect.OutputAccount) && expect.InputAccount != expect.OutputAccount &&
 		validSettlementAddress(expect.InputMint) && validSettlementAddress(expect.OutputMint) && expect.InputMint != expect.OutputMint &&
 		expect.InputMint != solana.WrappedSol.String() && expect.OutputMint != solana.WrappedSol.String() &&
 		positiveSettlementAmount(expect.InputAmount) && positiveSettlementAmount(expect.MinimumOutputAmount) && positiveSettlementAmount(expect.MaximumFeeLamports) &&
 		(expect.LoadedAddresses == nil || (expect.validNVDAxPair() && expect.LoadedAddresses.valid()))
+}
+
+func validSettlementHash(value string) bool {
+	hash, err := hex.DecodeString(value)
+	return err == nil && len(hash) == sha256.Size && hex.EncodeToString(hash) == value
 }
 
 func (expect SettlementExpectation) validNVDAxPair() bool {
@@ -149,41 +153,71 @@ type settlementToken struct {
 // ObserveSettlement verifies one finalized transaction against the approved
 // terms. Missing or contradictory RPC evidence produces no settlement.
 func (client *Client) ObserveSettlement(ctx context.Context, signature string, expected SettlementExpectation) (Settlement, error) {
-	if !validBase58(signature, 64, 88) {
-		return Settlement{}, ErrInvalidSignature
+	observed, err := client.observeFinalizedSettlement(ctx, signature, expected, 1)
+	if err != nil {
+		return Settlement{}, err
 	}
-	if !expected.Valid() {
-		return Settlement{}, ErrSettlementMismatch
+	if observed.failure != nil {
+		return Settlement{}, ErrSettlementFailed
+	}
+	inputAmount, outputAmount, err := observed.meta.amounts(observed.accountCount, observed.inputIndex, observed.outputIndex, client.owner, expected)
+	if err != nil {
+		return Settlement{}, err
+	}
+	return Settlement{
+		Signature: signature, SignedTransactionSHA256: expected.SignedTransactionSHA256,
+		TransactionSlot: observed.slot, ContextSlot: observed.contextSlot,
+		InputAmount: strconv.FormatUint(inputAmount, 10), OutputAmount: strconv.FormatUint(outputAmount, 10),
+		FeeLamports: strconv.FormatUint(*observed.meta.Fee, 10), ObservedAt: time.Now().UTC(),
+	}, nil
+}
+
+type finalizedSettlement struct {
+	slot, contextSlot                                       uint64
+	accountCount, inputIndex, outputIndex, instructionCount int
+	meta                                                    *settlementRPCMeta
+	failure                                                 json.RawMessage
+}
+
+func (client *Client) observeFinalizedSettlement(ctx context.Context, signature string, expected SettlementExpectation, minimumSlot uint64) (finalizedSettlement, error) {
+	if !validBase58(signature, 64, 88) {
+		return finalizedSettlement{}, ErrInvalidSignature
+	}
+	if minimumSlot == 0 || !expected.Valid() {
+		return finalizedSettlement{}, ErrSettlementMismatch
 	}
 	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
 	if err := client.checkGenesis(ctx); err != nil {
-		return Settlement{}, err
+		return finalizedSettlement{}, err
 	}
 	history := struct {
 		SearchTransactionHistory bool `json:"searchTransactionHistory"`
 	}{SearchTransactionHistory: true}
 	contextSlot, statuses, err := rpcValue[[]*rpcSignatureStatus](ctx, client, "getSignatureStatuses", []string{signature}, history)
 	if err != nil {
-		return Settlement{}, err
+		return finalizedSettlement{}, err
 	}
 	if len(statuses) != 1 {
-		return Settlement{}, ErrUnavailable
+		return finalizedSettlement{}, ErrUnavailable
 	}
 	status := statuses[0]
 	if status == nil {
-		return Settlement{}, ErrSettlementPending
+		return finalizedSettlement{}, ErrSettlementPending
 	}
 	statusError, valid := decodeTransactionError(status.Error)
 	if !valid || status.Slot == 0 || status.Slot > contextSlot {
-		return Settlement{}, ErrUnavailable
+		return finalizedSettlement{}, ErrUnavailable
 	}
 	switch status.ConfirmationStatus {
 	case "processed", "confirmed":
-		return Settlement{}, ErrSettlementPending
+		return finalizedSettlement{}, ErrSettlementPending
 	case "finalized":
 	default:
-		return Settlement{}, ErrUnavailable
+		return finalizedSettlement{}, ErrUnavailable
+	}
+	if status.Slot < minimumSlot {
+		return finalizedSettlement{}, ErrSettlementMismatch
 	}
 
 	options := struct {
@@ -193,39 +227,34 @@ func (client *Client) ObserveSettlement(ctx context.Context, signature string, e
 	}{Commitment: commitment, Encoding: "base64", MaxSupportedTransactionVersion: 0}
 	result, err := rpcCall[settlementRPCTransaction](ctx, client, "getTransaction", signature, options)
 	if err != nil {
-		return Settlement{}, err
+		return finalizedSettlement{}, err
 	}
 	if result.Slot != status.Slot || result.Version == nil || *result.Version != 0 || result.Meta == nil || result.Meta.Fee == nil {
-		return Settlement{}, ErrUnavailable
+		return finalizedSettlement{}, ErrUnavailable
 	}
 	txError, valid := decodeTransactionError(result.Meta.Error)
 	if !valid || !reflect.DeepEqual(statusError, txError) {
-		return Settlement{}, ErrUnavailable
+		return finalizedSettlement{}, ErrUnavailable
 	}
 	tx, err := decodeSettlementTransaction(result.Transaction, signature, client.owner, expected.SignedTransactionSHA256)
 	if err != nil {
-		return Settlement{}, err
+		return finalizedSettlement{}, err
 	}
 	inputIndex, outputIndex, valid := expected.writableAccounts(tx.Message, client.owner)
 	if !valid {
-		return Settlement{}, ErrSettlementMismatch
+		return finalizedSettlement{}, ErrSettlementMismatch
 	}
 	if err := client.verifySettlementLookups(ctx, tx.Message, result.Slot, result.Meta.LoadedAddresses, expected.LoadedAddresses); err != nil {
-		return Settlement{}, err
+		return finalizedSettlement{}, err
 	}
+	var failure json.RawMessage
 	if statusError != nil {
-		return Settlement{}, ErrSettlementFailed
+		failure = status.Error
 	}
-	accountCount := len(tx.Message.AccountKeys) + tx.Message.GetAddressTableLookups().NumLookups()
-	inputAmount, outputAmount, err := result.Meta.amounts(accountCount, inputIndex, outputIndex, client.owner, expected)
-	if err != nil {
-		return Settlement{}, err
-	}
-	return Settlement{
-		Signature: signature, SignedTransactionSHA256: expected.SignedTransactionSHA256,
-		TransactionSlot: result.Slot, ContextSlot: contextSlot,
-		InputAmount: strconv.FormatUint(inputAmount, 10), OutputAmount: strconv.FormatUint(outputAmount, 10),
-		FeeLamports: strconv.FormatUint(*result.Meta.Fee, 10), ObservedAt: time.Now().UTC(),
+	return finalizedSettlement{
+		slot: result.Slot, contextSlot: contextSlot, meta: result.Meta, failure: failure,
+		accountCount: len(tx.Message.AccountKeys) + tx.Message.GetAddressTableLookups().NumLookups(),
+		inputIndex:   inputIndex, outputIndex: outputIndex, instructionCount: len(tx.Message.Instructions),
 	}, nil
 }
 

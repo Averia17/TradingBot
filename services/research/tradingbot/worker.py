@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from tradingbot.llm_usage import LLMCall
+from tradingbot.prepared_analysis import MAX_PREPARED_COMPLETION_BYTES
 from tradingbot.snapshots import ArchiveReference
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ _JOBS_PATH = "/v1/research/jobs/"
 _MAX_PROVIDER_CONFIG_BYTES = 4096
 _MAX_REQUEST_BYTES = 256 * 1024
 _MAX_RESPONSE_BYTES = 512 * 1024
+_MAX_COMPLETION_RESPONSE_BYTES = MAX_PREPARED_COMPLETION_BYTES + 4096
 _RESULT_KEYS = {"result_schema_version", "batch", "reports", "metadata"}
 _PERMIT_KEYS = {"job_id", "call_id", "attempt", "remaining_llm_calls"}
 _USAGE_KEYS = {"job_id", "call_id", "attempt", "recorded_at"}
@@ -89,7 +91,9 @@ def _remaining(deadline: datetime) -> float:
 
 
 class ControlClient:
-    def __init__(self, origin: str, timeout: float):
+    def __init__(self, origin: str, timeout: float, *, worker_token: str | None = None):
+        if worker_token and not re.fullmatch(r"[0-9a-f]{64}", worker_token):
+            raise ValueError("research worker token must contain 64 lowercase hexadecimal characters")
         try:
             parsed = urlsplit(origin)
             port = parsed.port
@@ -111,11 +115,15 @@ class ControlClient:
         self._host = parsed.hostname
         self._port = port
         self._timeout = timeout
+        self._worker_token = worker_token
 
     def post(
         self, endpoint: str, body: bytes, expected: tuple[int, ...], timeout: float | None = None
     ) -> dict | None:
-        if len(body) > _MAX_REQUEST_BYTES:
+        limit = (
+            MAX_PREPARED_COMPLETION_BYTES if endpoint.endswith("/complete") else _MAX_REQUEST_BYTES
+        )
+        if len(body) > limit:
             raise ValueError("Trading API request exceeds body limit")
         return self._request("POST", _JOBS_PATH + endpoint, body, expected, timeout)
 
@@ -133,10 +141,16 @@ class ControlClient:
         budget = self._timeout if timeout is None else min(self._timeout, timeout)
         if budget <= 0:
             raise ControlError()
+        response_limit = (
+            _MAX_COMPLETION_RESPONSE_BYTES
+            if method == "POST" and path.endswith("/complete") else _MAX_RESPONSE_BYTES
+        )
         # The direct HTTP connection does not consult proxies or follow redirects.
         connection = self._connection(self._host, self._port, timeout=budget)
         try:
             headers = {"Content-Type": "application/json"} if body is not None else {}
+            if self._worker_token and path.startswith(_JOBS_PATH):
+                headers["Authorization"] = "Bearer " + self._worker_token
             connection.request(method, path, body, headers)
             with connection.getresponse() as response:
                 status = response.status
@@ -147,8 +161,8 @@ class ControlClient:
                     )
                 if status == 204:
                     return None
-                payload = response.read(_MAX_RESPONSE_BYTES + 1)
-            if len(payload) > _MAX_RESPONSE_BYTES:
+                payload = response.read(response_limit + 1)
+            if len(payload) > response_limit:
                 raise ControlError(retryable=True)
             decoded = json.loads(payload, object_pairs_hook=_object)
             if not isinstance(decoded, dict):
@@ -240,15 +254,14 @@ class _Worker:
     control: ControlClient
     worker_id: str
     stop: Event
-    analyze: Analyzer | None
     poll_interval: float
     heartbeat_interval: float
-    archive_root: Path | None
-    identity_registry: ArchiveReference | None = None
-    provider_config: "ProviderConfig | None" = None
+    archive_root: Path
+    identity_registry: ArchiveReference
+    provider_config: "ProviderConfig"
 
     def run(self) -> None:
-        if self.analyze is None and not self.wait_for_call_usage():
+        if not self.wait_for_call_usage():
             return
         claim_id = str(uuid4())
         while not self.stop.is_set():
@@ -261,20 +274,23 @@ class _Worker:
                     raise
                 else:
                     _LOG.warning("Research claim response unavailable: %s", exc)
-                claimed = None
-            if claimed is None:
+                # The acknowledgement may have been lost. Replay its claim ID.
                 self.stop.wait(self.poll_interval)
                 continue
-            if not self.run_attempt(*claimed):
-                return
+            if claimed is None:
+                self.stop.wait(self.poll_interval)
+            else:
+                if not self.run_attempt(*claimed):
+                    return
             claim_id = str(uuid4())
 
     def claim(self, claim_id: str) -> tuple[_Lease, dict] | None:
-        identity = {"worker_id": self.worker_id, "claim_id": claim_id}
-        if self.identity_registry is not None:
-            identity["identity_registry_sha256"] = self.identity_registry.sha256
-        if self.provider_config is not None:
-            identity["analysis_mode"] = "prepared_provider"
+        identity = {
+            "worker_id": self.worker_id,
+            "claim_id": claim_id,
+            "identity_registry_sha256": self.identity_registry.sha256,
+            "analysis_mode": "prepared_provider",
+        }
         claim = self.control.post("claim", _encode(identity), (200, 204))
         if claim is None:
             return None
@@ -284,7 +300,9 @@ class _Worker:
             claim.keys() != (_LEASE_KEYS | {"request"})
             or not isinstance(request, dict)
             or request.get("job_id") != lease.job_id
-            or not self.supports_request(request)
+            or request.get("job_schema_version") != "0.3"
+            or request.get("analysis_mode") != "prepared_provider"
+            or request.get("identity_registry") != self.identity_registry.model_dump(mode="json")
         ):
             raise ControlError(retryable=True)
         return lease, request
@@ -300,28 +318,9 @@ class _Worker:
                 lease.attempt,
                 type(exc).__name__,
             )
-            if self.analyze is None and isinstance(exc, ControlError) and exc.status == 404:
+            if isinstance(exc, ControlError) and exc.status == 404:
                 return self.wait_for_call_usage()
         return True
-
-    def supports_request(self, request: dict) -> bool:
-        version = request.get("job_schema_version")
-        if self.provider_config is not None:
-            return (
-                version == "0.3"
-                and request.get("analysis_mode") == "prepared_provider"
-                and self.identity_registry is not None
-                and request.get("identity_registry") == self.identity_registry.model_dump(mode="json")
-            )
-        if "analysis_mode" in request:
-            return False
-        if version == "0.1":
-            return self.identity_registry is None
-        return (
-            version == "0.2"
-            and self.identity_registry is not None
-            and request.get("identity_registry") == self.identity_registry.model_dump(mode="json")
-        )
 
     def wait_for_call_usage(self) -> bool:
         while not self.stop.is_set():
@@ -334,19 +333,13 @@ class _Worker:
                 self.stop.wait(self.poll_interval)
                 continue
             if capabilities is not None and capabilities.get("research_call_usage") is True:
-                if self.identity_registry is not None:
-                    jobs = capabilities.get("research_job_schema_versions")
-                    results = capabilities.get("research_result_schema_versions")
-                    job_version, result_version = (
-                        ("0.2", "0.3") if self.provider_config is None else ("0.3", "0.4")
-                    )
-                    if not (
-                        isinstance(jobs, list) and job_version in jobs
-                        and isinstance(results, list) and result_version in results
-                    ):
-                        if self.provider_config is not None:
-                            raise RuntimeError("Trading API does not advertise prepared-provider research")
-                        raise RuntimeError("Trading API does not advertise identity-bound research")
+                jobs = capabilities.get("research_job_schema_versions")
+                results = capabilities.get("research_result_schema_versions")
+                if not (
+                    isinstance(jobs, list) and "0.3" in jobs
+                    and isinstance(results, list) and "0.4" in results
+                ):
+                    raise RuntimeError("Trading API does not advertise prepared-provider research")
                 return True
             message = "Trading API does not advertise durable research call usage"
             _LOG.error(message)
@@ -400,33 +393,19 @@ class _Worker:
         active, result = completed
         if self.stop.is_set() or watchdog.cancelled.is_set() or _remaining(active.expires) <= 0:
             return
-        self.publish(
-            active,
-            result,
-            expected_version={"0.2": "0.3", "0.3": "0.4"}.get(request.get("job_schema_version"), "0.2"),
-        )
+        self.publish(active, result)
 
     def attempt_analyzer(self, lease: _Lease, watchdog: _LeaseWatchdog) -> Analyzer:
-        analyze = self.analyze
-        if analyze is None:
-            if self.provider_config is None:
-                from tradingbot.adapters.offline import analyze_offline
+        from tradingbot.adapters.prepared_provider import analyze_prepared_provider
 
-                analyze = analyze_offline
-            else:
-                from tradingbot.adapters.prepared_provider import analyze_prepared_provider
-
-                analyze = partial(analyze_prepared_provider, provider_config=self.provider_config)
-            analyze = partial(
-                analyze,
-                authorize_call=partial(self.authorize_call, lease, watchdog),
-                record_call=partial(self.record_call, lease, watchdog),
-            )
-        if self.archive_root is not None:
-            analyze = partial(analyze, archive_root=self.archive_root)
-        if self.identity_registry is not None:
-            analyze = partial(analyze, owner_identity_registry=self.identity_registry)
-        return analyze
+        return partial(
+            analyze_prepared_provider,
+            provider_config=self.provider_config,
+            archive_root=self.archive_root,
+            owner_identity_registry=self.identity_registry,
+            authorize_call=partial(self.authorize_call, lease, watchdog),
+            record_call=partial(self.record_call, lease, watchdog),
+        )
 
     def await_result(
         self, pending: Future[dict], lease: _Lease, watchdog: _LeaseWatchdog
@@ -467,7 +446,7 @@ class _Worker:
             "/record-call",
             call.run_id,
             {
-                "call_usage_schema_version": "0.2" if self.provider_config is not None else "0.1",
+                "call_usage_schema_version": "0.2",
                 "call": call.model_dump(mode="json"),
             },
             _valid_usage_receipt,
@@ -508,11 +487,11 @@ class _Worker:
                     raise ControlError()
                 return
 
-    def publish(self, lease: _Lease, result: dict, *, expected_version: str = "0.2") -> None:
+    def publish(self, lease: _Lease, result: dict) -> None:
         if (
             not isinstance(result, dict)
             or result.keys() != _RESULT_KEYS
-            or result["result_schema_version"] != expected_version
+            or result["result_schema_version"] != "0.4"
         ):
             raise ValueError("invalid research result envelope")
         expected = _encode(result)
@@ -581,27 +560,23 @@ def run_worker(
     worker_id: str | None = None,
     *,
     stop: Event | None = None,
-    analyze: Analyzer | None = None,
     poll_interval: float = 1,
     heartbeat_interval: float = 10,
     request_timeout: float = 5,
     archive_root: Path | None = None,
     identity_registry: ArchiveReference | dict | None = None,
     provider_config: dict | None = None,
+    worker_token: str | None = None,
 ) -> None:
-    """Poll Trading API with offline models by default, or opt in to prepared-provider jobs."""
-    provider = None
-    profile = "offline"
-    if provider_config is not None:
-        if archive_root is None or identity_registry is None:
-            raise ValueError("prepared-provider research requires an archive root and identity registry")
-        if analyze is not None:
-            raise ValueError("prepared-provider research uses the built-in analyzer")
-        from tradingbot.adapters.prepared_provider import ProviderConfig
+    """Poll Trading API for prepared-provider jobs bound to the owner registry."""
+    from tradingbot.adapters.prepared_provider import ProviderConfig
+    from tradingbot.adapters.tradingagents_worker import configured_runtime
+    from tradingbot.security_identity import load_identity_registry
 
-        provider = ProviderConfig.model_validate(provider_config)
-        profile = "provider"
-    worker_id = worker_id if worker_id is not None else f"research-{profile}-{uuid4()}"
+    if archive_root is None or identity_registry is None or provider_config is None:
+        raise ValueError("prepared-provider research requires model configuration, archive root and identity registry")
+    provider = ProviderConfig.model_validate(provider_config)
+    worker_id = worker_id if worker_id is not None else f"research-{uuid4()}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", worker_id):
         raise ValueError("invalid worker identity")
     if not all(
@@ -609,27 +584,17 @@ def run_worker(
         for interval in (poll_interval, heartbeat_interval, request_timeout)
     ):
         raise ValueError("worker intervals and request timeout must be finite and positive")
-    if archive_root is not None:
-        archive_root = archive_root.resolve(strict=True)
-        if not archive_root.is_dir():
-            raise ValueError("archive root must be a directory")
-    if identity_registry is not None:
-        if archive_root is None:
-            raise ValueError("an identity registry requires an archive root")
-        from tradingbot.security_identity import load_identity_registry
-
-        identity_registry = ArchiveReference.model_validate(identity_registry)
-        load_identity_registry(archive_root, identity_registry)
-    if analyze is None:
-        from tradingbot.adapters.tradingagents_worker import configured_runtime
-
-        configured_runtime()
-    control = ControlClient(control_url, request_timeout)
+    archive_root = archive_root.resolve(strict=True)
+    if not archive_root.is_dir():
+        raise ValueError("archive root must be a directory")
+    identity_registry = ArchiveReference.model_validate(identity_registry)
+    load_identity_registry(archive_root, identity_registry)
+    configured_runtime()
+    control = ControlClient(control_url, request_timeout, worker_token=worker_token)
     _Worker(
         control,
         worker_id,
         stop if stop is not None else Event(),
-        analyze,
         poll_interval,
         heartbeat_interval,
         archive_root,

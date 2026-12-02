@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"io"
-	"os"
 	"time"
 
 	"tradingbot/trading-api/internal/accounts"
@@ -30,9 +29,6 @@ func refusals(ctx context.Context, dsn string, args []string, output io.Writer) 
 	cutoff := flags.String("as-of", "", "observation cutoff in RFC3339, defaults to the PostgreSQL read cutoff")
 	if err := flags.Parse(args); err != nil {
 		return err
-	}
-	if dsn == "" {
-		dsn = os.Getenv("TRADINGBOT_ACCOUNTS_DATABASE_URL")
 	}
 	if flags.NArg() != 0 || dsn == "" || *accountID == "" || *jobID == "" {
 		return errors.New("TRADINGBOT_ACCOUNTS_DATABASE_URL, --account and --job are required")
