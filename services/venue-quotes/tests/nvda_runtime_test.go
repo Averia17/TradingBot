@@ -32,8 +32,10 @@ import (
 )
 
 const (
-	nvdaSignerChildEnv = "TRADINGBOT_TEST_JUPITER_SIGNER_CHILD"
-	nvdaSignerDenied   = 37
+	nvdaSignerChildEnv  = "TRADINGBOT_TEST_JUPITER_SIGNER_CHILD"
+	nvdaTestWalletEnv   = "TRADINGBOT_TEST_WALLET_SEED_B64"
+	nvdaTestApprovalEnv = "TRADINGBOT_TEST_APPROVAL_SEED_B64"
+	nvdaSignerDenied    = 37
 )
 
 func TestNVDAxSignerChild(t *testing.T) {
@@ -49,7 +51,18 @@ func TestNVDAxSignerChild(t *testing.T) {
 		}
 		return solana_balance.NewPinnedLoopback(rpcURL, owner, runtime.genesis)
 	}
-	err := jupiter_signer_runtime.Run(ctx, flag.Args(), os.Stdin, os.Stdout, os.Getenv, chainFactory)
+	testMessageKey := func(name string) testKey {
+		seed, err := base64.StdEncoding.Strict().DecodeString(os.Getenv(name))
+		defer clear(seed)
+		if err != nil || len(seed) != ed25519.SeedSize {
+			t.Fatal("missing test signer seed")
+		}
+		return testKey(ed25519.NewKeyFromSeed(seed))
+	}
+	wallet, approval := testMessageKey(nvdaTestWalletEnv), testMessageKey(nvdaTestApprovalEnv)
+	defer clear(wallet)
+	defer clear(approval)
+	err := jupiter_signer_runtime.Run(ctx, flag.Args(), os.Stdin, os.Stdout, os.Getenv, chainFactory, wallet, approval)
 	switch {
 	case err == nil:
 		os.Exit(0)
@@ -117,9 +130,8 @@ func TestLocalSolanaNVDAxHTTPRoundTrip(t *testing.T) {
 		"TRADINGBOT_JUPITER_OWNER_POLICY_PATH=" + policyPath,
 		"TRADINGBOT_JUPITER_OWNER_POLICY_SIGNATURE_B64=" + base64.StdEncoding.EncodeToString(policy.signature),
 		"TRADINGBOT_JUPITER_OWNER_POLICY_PUBLIC_KEY=" + base64.StdEncoding.EncodeToString(policy.public),
-		jupiter_signing.WalletSeedEnv + "=" + base64.StdEncoding.EncodeToString(ed25519.PrivateKey(wallet).Seed()),
-		jupiter_signing.ApprovalSeedEnv + "=" + base64.StdEncoding.EncodeToString(approver.Seed()),
-		jupiter_signing.ApprovalPublicKeyEnv + "=" + base64.StdEncoding.EncodeToString(public),
+		nvdaTestWalletEnv + "=" + base64.StdEncoding.EncodeToString(ed25519.PrivateKey(wallet).Seed()),
+		nvdaTestApprovalEnv + "=" + base64.StdEncoding.EncodeToString(approver.Seed()),
 	}
 	runSigner := func(mode string, input []byte) ([]byte, error) {
 		// Start only the test binary and limit credentials to this child.

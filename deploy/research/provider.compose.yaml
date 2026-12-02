@@ -1,10 +1,15 @@
 services:
+  trading-api:
+    environment:
+      TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN: ${TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN:?Set a dedicated research scheduler token}
+      TRADINGBOT_RESEARCH_WORKER_TOKEN: ${TRADINGBOT_RESEARCH_WORKER_TOKEN:?Set a dedicated research worker token}
   research-worker:
     environment:
       HOME: /opt/provider-home
       TRADINGBOT_RESEARCH_ARCHIVE_ROOT: /archive
       TRADINGBOT_RESEARCH_PROVIDER_CONFIG: /opt/provider-config.json
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      TRADINGBOT_RESEARCH_WORKER_TOKEN: ${TRADINGBOT_RESEARCH_WORKER_TOKEN:?Set a dedicated research worker token}
     networks: [workers, provider-egress]
     volumes:
       - type: bind

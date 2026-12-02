@@ -26,9 +26,16 @@ type researchAccess struct {
 	worker    [sha256.Size]byte
 }
 
-func researchAccessFrom(getenv func(string) string) (researchAccess, error) {
-	scheduler, worker := getenv(researchSchedulerTokenEnv), getenv(researchWorkerTokenEnv)
-	if scheduler == "" && worker == "" {
+func researchAccessFrom(getenv func(string) string, required bool) (researchAccess, error) {
+	scheduler, err := readCredential(getenv, researchSchedulerTokenEnv)
+	if err != nil {
+		return researchAccess{}, err
+	}
+	worker, err := readCredential(getenv, researchWorkerTokenEnv)
+	if err != nil {
+		return researchAccess{}, err
+	}
+	if !required && scheduler == "" && worker == "" {
 		return researchAccess{}, nil
 	}
 	if !researchTokenPattern.MatchString(scheduler) || !researchTokenPattern.MatchString(worker) || scheduler == worker {
@@ -55,12 +62,8 @@ func (access researchAccess) wrap(next http.Handler) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		credentials := r.Header.Values("Authorization")
-		provided := sha256.Sum256([]byte(r.Header.Get("Authorization")))
-		if len(credentials) != 1 || subtle.ConstantTimeCompare(provided[:], expected[:]) != 1 {
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "invalid research credentials", http.StatusUnauthorized)
+		if !authorized(r, *expected) {
+			rejectCredential(w, "invalid research credentials")
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == researchJobsEndpoint+"/access" {
@@ -71,6 +74,18 @@ func (access researchAccess) wrap(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func authorized(r *http.Request, expected [sha256.Size]byte) bool {
+	headers := r.Header.Values("Authorization")
+	provided := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+	return len(headers) == 1 && subtle.ConstantTimeCompare(provided[:], expected[:]) == 1
+}
+
+func rejectCredential(w http.ResponseWriter, message string) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	http.Error(w, message, http.StatusUnauthorized)
 }
 
 func (access researchAccess) roleCredential(method, suffix string) *[sha256.Size]byte {

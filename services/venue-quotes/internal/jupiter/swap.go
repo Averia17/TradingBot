@@ -16,6 +16,9 @@ import (
 const nativeUSDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 const maxV0TransactionBytes = 1232
 
+// LiveSlippageLimitBPS caps slippage for new live swaps in either direction.
+const LiveSlippageLimitBPS = 10
+
 var (
 	ErrInvalidRequest = errors.New("invalid Jupiter adapter request")
 	ErrMinimumOutput  = errors.New("Jupiter minimum output is below the requested minimum")

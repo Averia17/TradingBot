@@ -40,7 +40,7 @@ func inspectBuildRoute(ctx context.Context, getenv func(string) string, side, am
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	prepared, err := market.PrepareSwap(ctx, owner, jupiter.SwapRequest{
-		Side: side, AssetMint: solana_balance.XStockNVDAMint, InAmount: amount, MinOutAmount: "1", SlippageBPS: 50,
+		Side: side, AssetMint: solana_balance.XStockNVDAMint, InAmount: amount, MinOutAmount: "1", SlippageBPS: jupiter.LiveSlippageLimitBPS,
 	})
 	if err != nil {
 		return err

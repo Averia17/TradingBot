@@ -7,6 +7,10 @@ on:
         description: Build the production images without starting services
         type: boolean
         default: true
+      enable_live:
+        description: Enable real Jupiter trading using the signed policy
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,9 +35,14 @@ jobs:
         shell: bash
         env:
           BUILD_ONLY: ${{ inputs.build_only }}
+          ENABLE_LIVE: ${{ inputs.enable_live }}
+          TRADINGBOT_PROD_CONFIG_LOCK: ${{ vars.PROD_CONFIG_LOCK_PATH }}
+          TRADINGBOT_PROD_EXPECTED_CONFIG_LOCK_SHA256: ${{ vars.PROD_CONFIG_LOCK_SHA256 }}
         run: |
-          if [ "$BUILD_ONLY" = false ]; then
-            sh ./deploy/deploy_prod.sh
-          else
+          if [ "$BUILD_ONLY" = true ]; then
             sh ./deploy/deploy_prod.sh --build-only
+          elif [ "$ENABLE_LIVE" = true ]; then
+            sh ./deploy/deploy_prod.sh --enable-live
+          else
+            sh ./deploy/deploy_prod.sh
           fi

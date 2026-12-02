@@ -122,6 +122,9 @@ func (e *Execution) Prepare(ctx context.Context, trade Trade) (jupiter_execution
 		return jupiter_execution.Request{}, errors.New("automatic trade reservation outcome needs reconciliation")
 	}
 	signed, err := e.signer.Sign(ctx, request)
+	if errors.Is(err, jupiter_signing.ErrAutomationBudgetExhausted) {
+		return jupiter_execution.Request{}, fmt.Errorf("%w: %w", ErrTradeRejected, err)
+	}
 	if err != nil {
 		return jupiter_execution.Request{}, errors.New("automatic signer did not release a verified approval")
 	}
@@ -158,6 +161,7 @@ func (e *Execution) prepareReservation(ctx context.Context, trade Trade) (
 	if err != nil {
 		return rejected("signed policy refused the requested trade")
 	}
+	route.MaximumSlippageBPS = min(route.MaximumSlippageBPS, jupiter.LiveSlippageLimitBPS)
 	ctx, cancel := context.WithDeadline(ctx, route.ExpiresAt)
 	defer cancel()
 	prepared, err := e.market.PrepareSwap(ctx, trade.Owner, jupiter.SwapRequest{

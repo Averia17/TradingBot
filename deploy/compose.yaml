@@ -44,6 +44,7 @@ services:
       TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_DEV_IDENTITY_REGISTRY_SHA256:-}
       TRADINGBOT_ACCOUNTS_URL: http://accounts:8081
       TRADINGBOT_PAPER_INTERNAL_TOKEN_FILE: /run/tradingbot/token
+      TRADINGBOT_PAPER_API_TOKEN: ${TRADINGBOT_PAPER_API_TOKEN:-}
     depends_on:
       postgres:
         condition: service_healthy

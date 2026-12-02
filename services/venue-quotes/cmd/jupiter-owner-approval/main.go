@@ -7,7 +7,6 @@ import (
 	"crypto/ed25519"
 	_ "embed"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -25,8 +24,6 @@ import (
 	solana "github.com/solana-foundation/solana-go/v2"
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
-	"tradingbot/venue-quotes/internal/quotes"
-	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 const policyLimit = 16 << 10
@@ -71,6 +68,7 @@ type review struct {
 	Wallet        string
 	ExpiresAt     string
 	Routes        []routeReview
+	Budget        *jupiter_signing.AutomationBudget
 	Message       string
 	MessageBase64 string
 }
@@ -94,23 +92,8 @@ func readPolicy(path string, now time.Time) ([]byte, jupiter_signing.OwnerPolicy
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return nil, document, errors.New("owner policy is not canonical JSON")
 	}
-	if document.SchemaVersion != "2" || !document.AllowAutomation || !solana_balance.ValidAddress(document.Owner) ||
-		!now.Before(document.ExpiresAt) || len(document.Routes) == 0 || len(document.Routes) > 32 {
-		return nil, document, errors.New("expected an active automation owner policy v2 draft")
-	}
-	seen := make(map[string]bool, len(document.Routes))
-	for _, route := range document.Routes {
-		hash, err := hex.DecodeString(route.ProfileSHA256)
-		if err != nil || len(hash) != 32 || hex.EncodeToString(hash) != route.ProfileSHA256 ||
-			seen[route.ProfileSHA256] || route.MaximumSlippageBPS > 10_000 {
-			return nil, document, errors.New("invalid or duplicate owner-policy route")
-		}
-		seen[route.ProfileSHA256] = true
-		for _, amount := range [...]string{route.MaximumInputAmount, route.MinimumOutputNumerator, route.MinimumOutputDenominator, route.MaximumFeeLamports} {
-			if _, ok := quotes.PositiveAmount(amount); !ok {
-				return nil, document, errors.New("invalid raw amount in an owner-policy route")
-			}
-		}
+	if document.SchemaVersion != "3" || jupiter_signing.ValidateOwnerPolicyDocument(document, now) != nil {
+		return nil, document, errors.New("expected an active automation owner policy v3 draft with a lifetime budget")
 	}
 	return raw, document, nil
 }
@@ -136,7 +119,7 @@ func run(ctx context.Context, policyPath, authority, output, buy, sell string) e
 		return errors.New("policy authority must be distinct from the trading wallet")
 	}
 	message := jupiter_signing.OwnerPolicyMessage(canonical)
-	data := review{Authority: authority, Wallet: policy.Owner, ExpiresAt: policy.ExpiresAt.UTC().Format(time.RFC3339Nano),
+	data := review{Authority: authority, Wallet: policy.Owner, ExpiresAt: policy.ExpiresAt.UTC().Format(time.RFC3339Nano), Budget: policy.AutomationBudget,
 		Message: string(message), MessageBase64: base64.StdEncoding.EncodeToString(message)}
 	if (buy == "") != (sell == "") || (buy != "" && buy == sell) {
 		return errors.New("BUY and SELL labels require two distinct profile hashes")

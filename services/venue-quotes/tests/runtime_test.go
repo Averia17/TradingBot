@@ -193,7 +193,7 @@ func prepareAndApprove(
 	t.Helper()
 	owner := wallet.PublicKey()
 	quote := adapterCall[quotes.Observation](t, ctx, server, http.MethodPost, "/v1/quotes", leg.quoteRequest(), false, http.StatusOK)
-	if quote.Firmness != "indicative" || quote.InAmount != rawAmount(leg.input) || quote.OutAmount != rawAmount(leg.input) ||
+	if quote.Firmness != "indicative" || quote.InAmount != rawAmount(leg.input) || quote.OutAmount != rawAmount(leg.quotedOutput()) ||
 		quote.MinOutAmount != leg.minimumOutput() || quote.InputMint != leg.inputMint || quote.OutputMint != leg.outputMint {
 		t.Fatalf("unexpected substituted Jupiter quote: %+v", quote)
 	}

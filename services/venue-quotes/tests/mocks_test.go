@@ -9,9 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"tradingbot/venue-quotes/internal/jupiter_signing"
 )
 
 const (
@@ -22,6 +25,24 @@ const (
 	tokenProgram     = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 	token2022        = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 )
+
+type reservationBridgeSource struct {
+	reservation jupiter_signing.Reservation
+}
+
+func (source reservationBridgeSource) ActiveSwap(_ context.Context, intent, reservation string) (jupiter_signing.Reservation, error) {
+	if source.reservation.IntentID != intent || source.reservation.ReservationID != reservation {
+		return jupiter_signing.Reservation{}, jupiter_signing.ErrReservation
+	}
+	return source.reservation, nil
+}
+
+func (source reservationBridgeSource) FenceSignedSwap(_ context.Context, reservation jupiter_signing.Reservation, _ jupiter_signing.SignedBinding) error {
+	if !reflect.DeepEqual(reservation, source.reservation) {
+		return jupiter_signing.ErrReservation
+	}
+	return nil
+}
 
 type fixtureTransport struct {
 	origin    string

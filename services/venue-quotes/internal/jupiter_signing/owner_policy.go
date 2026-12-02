@@ -23,11 +23,12 @@ const ownerPolicyDomain = "TradingBot Jupiter Owner Policy v1\n"
 const routeProfileDomain = "TradingBot Jupiter Route Profile v1\n"
 
 type OwnerPolicyDocument struct {
-	SchemaVersion   string        `json:"schema_version"`
-	Owner           string        `json:"owner"`
-	ExpiresAt       time.Time     `json:"expires_at"`
-	Routes          []RouteLimits `json:"routes"`
-	AllowAutomation bool          `json:"allow_automation,omitempty"`
+	SchemaVersion    string            `json:"schema_version"`
+	Owner            string            `json:"owner"`
+	ExpiresAt        time.Time         `json:"expires_at"`
+	Routes           []RouteLimits     `json:"routes"`
+	AllowAutomation  bool              `json:"allow_automation,omitempty"`
+	AutomationBudget *AutomationBudget `json:"automation_budget,omitempty"`
 }
 
 // RouteLimits caps an exact account profile and constrains raw output/input.
@@ -49,6 +50,7 @@ type OwnerPolicy struct {
 	hash      string
 	routes    map[string]RouteLimits
 	automatic bool
+	budget    AutomationBudget
 }
 
 func OwnerPolicyMessage(canonical []byte) []byte {
@@ -59,7 +61,6 @@ func OwnerPolicyMessage(canonical []byte) []byte {
 // accept any reservation claiming the resulting policy hash.
 func VerifyOwnerPolicy(canonical, signature []byte, authority ed25519.PublicKey, now time.Time) (OwnerPolicy, error) {
 	const maxPolicyBytes = 16 << 10
-	const maxRoutes = 32
 	if len(canonical) == 0 || len(canonical) > maxPolicyBytes || now.IsZero() {
 		return OwnerPolicy{}, errors.New("invalid Jupiter owner policy size or clock")
 	}
@@ -69,11 +70,11 @@ func VerifyOwnerPolicy(canonical, signature []byte, authority ed25519.PublicKey,
 		return OwnerPolicy{}, errors.New("Jupiter owner policy signature is invalid")
 	}
 	var document OwnerPolicyDocument
-	if json.Unmarshal(canonical, &document) != nil ||
-		!((document.SchemaVersion == "1" && !document.AllowAutomation) || (document.SchemaVersion == "2" && document.AllowAutomation)) ||
-		!solana_balance.ValidAddress(document.Owner) || !now.Before(document.ExpiresAt) ||
-		len(document.Routes) == 0 || len(document.Routes) > maxRoutes {
+	if json.Unmarshal(canonical, &document) != nil {
 		return OwnerPolicy{}, errors.New("invalid Jupiter owner policy document")
+	}
+	if err := ValidateOwnerPolicyDocument(document, now); err != nil {
+		return OwnerPolicy{}, err
 	}
 	reencoded, err := json.Marshal(document)
 	if err != nil || !bytes.Equal(reencoded, canonical) {
@@ -81,23 +82,45 @@ func VerifyOwnerPolicy(canonical, signature []byte, authority ed25519.PublicKey,
 	}
 	routes := make(map[string]RouteLimits, len(document.Routes))
 	for _, route := range document.Routes {
+		routes[route.ProfileSHA256] = route
+	}
+	var budget AutomationBudget
+	if document.AutomationBudget != nil {
+		budget = *document.AutomationBudget
+	}
+	hash := sha256.Sum256(wire)
+	return OwnerPolicy{
+		owner: document.Owner, authority: slices.Clone(key), expiresAt: document.ExpiresAt, budget: budget,
+		hash: hex.EncodeToString(hash[:]), routes: routes, automatic: document.AllowAutomation,
+	}, nil
+}
+
+// ValidateOwnerPolicyDocument checks the terms before an owner signs or a
+// verifier accepts the canonical serialization.
+func ValidateOwnerPolicyDocument(document OwnerPolicyDocument, now time.Time) error {
+	const maxRoutes = 32
+	validVersion := (document.SchemaVersion == "1" && !document.AllowAutomation && document.AutomationBudget == nil) ||
+		(document.SchemaVersion == "2" && document.AllowAutomation && document.AutomationBudget == nil) ||
+		(document.SchemaVersion == "3" && document.AllowAutomation && document.AutomationBudget != nil && document.AutomationBudget.valid())
+	if !validVersion || !solana_balance.ValidAddress(document.Owner) || now.IsZero() || !now.Before(document.ExpiresAt) ||
+		len(document.Routes) == 0 || len(document.Routes) > maxRoutes {
+		return errors.New("invalid Jupiter owner policy document")
+	}
+	seen := make(map[string]struct{}, len(document.Routes))
+	for _, route := range document.Routes {
 		profile, err := hex.DecodeString(route.ProfileSHA256)
 		_, input := quotes.PositiveAmount(route.MaximumInputAmount)
 		_, numerator := quotes.PositiveAmount(route.MinimumOutputNumerator)
 		_, denominator := quotes.PositiveAmount(route.MinimumOutputDenominator)
 		_, fee := quotes.PositiveAmount(route.MaximumFeeLamports)
-		_, exists := routes[route.ProfileSHA256]
+		_, exists := seen[route.ProfileSHA256]
 		if err != nil || len(profile) != sha256.Size || hex.EncodeToString(profile) != route.ProfileSHA256 ||
 			exists || !input || !numerator || !denominator || !fee || route.MaximumSlippageBPS > 10_000 {
-			return OwnerPolicy{}, errors.New("invalid limits or duplicate route in Jupiter owner policy")
+			return errors.New("invalid limits or duplicate route in Jupiter owner policy")
 		}
-		routes[route.ProfileSHA256] = route
+		seen[route.ProfileSHA256] = struct{}{}
 	}
-	hash := sha256.Sum256(wire)
-	return OwnerPolicy{
-		owner: document.Owner, authority: slices.Clone(key), expiresAt: document.ExpiresAt,
-		hash: hex.EncodeToString(hash[:]), routes: routes, automatic: document.AllowAutomation,
-	}, nil
+	return nil
 }
 
 func (policy OwnerPolicy) SHA256() string { return policy.hash }
@@ -105,9 +128,9 @@ func (policy OwnerPolicy) SHA256() string { return policy.hash }
 // Owner is the wallet approved by the verified policy.
 func (policy OwnerPolicy) Owner() string { return policy.owner }
 
-// AllowsAutomation requires explicit opt-in in an authenticated, unexpired policy.
+// AllowsAutomation requires an authenticated, unexpired policy with a lifetime budget.
 func (policy OwnerPolicy) AllowsAutomation() bool {
-	return policy.automatic && time.Now().Before(policy.expiresAt)
+	return policy.automatic && policy.budget.MaximumTrades > 0 && time.Now().Before(policy.expiresAt)
 }
 
 // MinimumOutputFor derives the smallest permitted raw output for an exact-in

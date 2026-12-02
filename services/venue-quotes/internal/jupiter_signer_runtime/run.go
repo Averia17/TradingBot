@@ -33,7 +33,9 @@ type chainFactory func(rpcURL, owner string) (*solana_balance.Client, error)
 
 // Run validates a finalized balance read in check mode, or signs exactly one
 // reserved request in sign mode. It never submits the produced transaction.
-func Run(ctx context.Context, args []string, input io.Reader, output io.Writer, getenv func(string) string, openChain chainFactory) error {
+func Run(ctx context.Context, args []string, input io.Reader, output io.Writer, getenv func(string) string, openChain chainFactory,
+	wallet, approval jupiter_signing.MessageKey,
+) error {
 	if len(args) != 1 || (args[0] != "--check" && args[0] != "--sign") {
 		return errors.New("usage: jupiter-signer --check | --sign")
 	}
@@ -51,7 +53,7 @@ func Run(ctx context.Context, args []string, input io.Reader, output io.Writer, 
 		return errors.New("invalid signer Solana RPC configuration")
 	}
 	defer chain.CloseIdleConnections()
-	signer, err := jupiter_signing.NewFromEnv(chain, reservations, policy)
+	signer, err := jupiter_signing.New(chain, reservations, wallet, approval, policy)
 	if err != nil {
 		return err
 	}

@@ -13,6 +13,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  secret-guard:
+    name: Secret Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out Git history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the secret guard
+        run: python tests/integration/secret_guard_test.py
+      - name: Scan tracked files and Git history
+        run: python .github/scripts/check_secrets.py
+
   quality:
     name: Quality (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -41,6 +56,10 @@ jobs:
           version: "0.11.32"
           python-version: "3.12"
           enable-cache: false
+
+      - name: Check production configuration locking
+        working-directory: .
+        run: uv run --no-project python tests/integration/prod_config_lock_test.py
 
       - name: Set up the worker's Node.js runtime
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -89,7 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      GO_MODULES: services/trading-api services/trade-events services/notifications services/portfolio-analytics services/venue-quotes
+      GO_MODULES: services/trading-api services/trade-events services/notifications services/portfolio-analytics services/venue-quotes services/short-execution
     services:
       postgres:
         image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
@@ -143,6 +162,7 @@ jobs:
             services/notifications/go.sum
             services/portfolio-analytics/go.sum
             services/venue-quotes/go.sum
+            services/short-execution/go.sum
 
       - name: Check Go formatting
         shell: bash

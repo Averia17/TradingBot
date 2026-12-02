@@ -16,6 +16,7 @@ import (
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/jupiter_reservation_http"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
+	"tradingbot/venue-quotes/internal/secret_file"
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
@@ -51,11 +52,19 @@ func readConfig(getenv func(string) string) (config, error) {
 	if mode == "dev" {
 		return config{}, errors.New("live Jupiter reservations are disabled in development")
 	}
+	databaseURL, err := secret_file.DatabaseURL(getenv, "TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL")
+	if err != nil {
+		return config{}, err
+	}
+	token, err := secret_file.Value(getenv, "TRADINGBOT_JUPITER_RESERVATION_TOKEN")
+	if err != nil {
+		return config{}, err
+	}
 	cfg := config{
 		listen:      getenv("TRADINGBOT_JUPITER_RESERVATION_LISTEN"),
 		wallet:      getenv("TRADINGBOT_JUPITER_WALLET"),
-		databaseURL: getenv("TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL"),
-		token:       getenv("TRADINGBOT_JUPITER_RESERVATION_TOKEN"),
+		databaseURL: databaseURL,
+		token:       token,
 	}
 	if cfg.listen == "" {
 		cfg.listen = "127.0.0.1:18087"

@@ -4,6 +4,7 @@ import hashlib
 import json
 import subprocess
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -11,15 +12,32 @@ from pydantic import AwareDatetime, Field
 
 from tradingbot.adapters.tradingagents import create_runtime
 from tradingbot.budget import CallBudget, capture_usage
-from tradingbot.contracts import Contract
+from tradingbot.contracts import DECIMAL_PATTERN, Contract
 from tradingbot.prepared_analysis import build_prepared_reports
 from tradingbot.research import DecisionError
 from tradingbot.security_identity import SecurityBinding, load_identity_snapshot
-from tradingbot.snapshots import decode_pinned_json
+from tradingbot.snapshots import Identifier, decode_pinned_json
 
 MAX_STUDY_BYTES = 256 * 1024
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Hours = Annotated[int, Field(strict=True, ge=1, le=720)]
+ForecastReturn = Annotated[int, Field(strict=True, ge=-10000, le=30000)]
+Uncertainty = Annotated[int, Field(strict=True, ge=0, le=10000)]
+ThesisText = Annotated[str, Field(min_length=1, max_length=3000)]
+Invalidation = Annotated[
+    tuple[Annotated[str, Field(min_length=1, max_length=500)], ...], Field(min_length=1, max_length=5)
+]
+RouteAction = Literal[
+    "NO_TRADE", "SPOT_BUY", "SPOT_REDUCE", "SPOT_CLOSE", "PERP_LONG", "PERP_SHORT", "STOCK_SHORT",
+]
+Notional = Annotated[str, Field(pattern=DECIMAL_PATTERN)]
+Leverage = Annotated[int, Field(strict=True, ge=1, le=100)]
+PositiveBPS = Annotated[int, Field(strict=True, gt=0)]
+BorrowRate = Annotated[str, Field(pattern=DECIMAL_PATTERN.replace("^", "^-?", 1))]
+WholeShares = Annotated[int, Field(strict=True, ge=1, le=1_000_000)]
+LiquidationAmount = Annotated[
+    str, Field(pattern=r"^(?:0|[1-9][0-9]{0,12})(?:\.[0-9]{1,8})?$")
+]
 
 
 class StudyInfo(Contract):
@@ -32,28 +50,216 @@ class StudyInfo(Contract):
 
 
 class Forecast(Contract):
-    expected_price_return_bps: Annotated[int, Field(strict=True, ge=-10000, le=30000)]
-    uncertainty_bps: Annotated[int, Field(strict=True, ge=0, le=10000)]
+    expected_price_return_bps: ForecastReturn
+    uncertainty_bps: Uncertainty
     review_in_hours: Hours
-    thesis: Annotated[str, Field(min_length=1, max_length=3000)]
-    invalidation_conditions: Annotated[
-        tuple[Annotated[str, Field(min_length=1, max_length=500)], ...], Field(min_length=1, max_length=5)
-    ]
+    thesis: ThesisText
+    invalidation_conditions: Invalidation
     evidence_keys: Annotated[
         tuple[Literal["market_report", "fundamentals_report", "news_report"], ...],
         Field(min_length=1, max_length=3),
     ]
 
 
-def inspect_study(binary: Path, study: Path) -> StudyInfo:
+class PublishedThesis(SecurityBinding):
+    expected_price_return_bps: ForecastReturn
+    uncertainty_bps: Uncertainty
+    review_in_hours: Hours
+    thesis: ThesisText
+    invalidation_conditions: Invalidation
+    evidence_sha256: Annotated[tuple[Digest, ...], Field(min_length=1, max_length=12)]
+
+
+class ShortLiquidation(Contract):
+    model: Literal["phoenix_isolated_usdc_v1"]
+    entry_price_usd: LiquidationAmount
+    mark_price_usd: LiquidationAmount
+    estimated_liquidation_mark_usd: LiquidationAmount
+    posted_collateral_usdc: LiquidationAmount
+    stress_cost_usdc: LiquidationAmount
+    distance_from_mark_bps: Annotated[int, Field(strict=True, ge=0)]
+
+
+class PhoenixInputs(Contract):
+    market_observation_sha256: Digest
+    account_source: Literal["owner_supplied_phoenix_account"]
+    account_snapshot_sha256: Digest
+    account_observed_at: AwareDatetime
+
+
+class StockShort(Contract):
+    broker: Literal["ibkr"]
+    account_sha256: Digest
+    conid: Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
+    quantity: WholeShares
+    limit_price_usd: Notional
+    shortable_shares: Annotated[int, Field(strict=True, ge=0)]
+    annual_borrow_rate_pct: BorrowRate
+    entry_session_until: AwareDatetime
+    initial_margin_increase_usd: Notional
+    post_trade_excess_liquidity_usd: Notional
+    estimated_borrow_cost_bps: Annotated[int, Field(strict=True, ge=0)]
+    stress_borrow_cost_bps: Annotated[int, Field(strict=True, ge=0)]
+
+
+class RouteCandidate(SecurityBinding):
+    action: RouteAction | Literal["HOLD_SPOT"]
+    status: Identifier
+    market_id: Identifier | None = None
+    observation_sha256: Digest | None = None
+    notional_usd: Notional
+    leverage: Leverage | None = None
+    conservative_net_return_bps: Annotated[int, Field(strict=True)] | None = None
+    conservative_net_usd: str | None = None
+    stress_loss_usd: str | None = None
+    risk_adjusted_value_usd: str | None = None
+    required_capital_usd: str | None = None
+    stress_margin_headroom_usd: str | None = None
+    funding_cost_used_bps: int | None = None
+    execution_cost_bps: int | None = None
+    basis_cost_bps: int | None = None
+    uncertainty_used_bps: int | None = None
+    incremental_net_usd_vs_unlevered: str | None = None
+    incremental_value_usd_vs_unlevered: str | None = None
+    liquidation: ShortLiquidation | None = None
+    stock_short: StockShort | None = None
+
+
+class RouteDecision(Contract):
+    schema_version: Literal["0.1"]
+    execution_mode: Literal["research"]
+    source_mode: Literal["observed_market"]
+    alpha_measured: Literal[False]
+    study_sha256: Digest
+    theses_sha256: Digest
+    account_snapshot_id: Identifier
+    policy_version: Identifier
+    as_of: AwareDatetime
+    horizon_hours: Hours
+    action: RouteAction
+    reason: Identifier
+    selected: RouteCandidate | None
+    selected_thesis: PublishedThesis | None
+    best_unlevered_candidate: RouteCandidate | None
+    candidates: tuple[RouteCandidate, ...]
+    phoenix_inputs: PhoenixInputs | None = None
+
+
+class ShortRecommendation(PublishedThesis):
+    schema_version: Literal["0.1"] = "0.1"
+    execution_mode: Literal["research"] = "research"
+    source_mode: Literal["observed_market"] = "observed_market"
+    action: Literal["OPEN_SHORT"] = "OPEN_SHORT"
+    expected_price_return_bps: Annotated[int, Field(strict=True, ge=-10000, lt=0)]
+    as_of: AwareDatetime
+    horizon_hours: Hours
+    market_id: Identifier
+    notional_usd: Notional
+    conservative_net_return_bps: PositiveBPS
+    study_sha256: Digest
+    theses_sha256: Digest
+    archive_snapshot_sha256: Digest
+    observation_sha256: Digest
+    account_snapshot_id: Identifier
+    policy_version: Identifier
+
+
+class ShortSignal(ShortRecommendation):
+    leverage: Leverage
+    liquidation: ShortLiquidation | None = Field(default=None, exclude_if=lambda value: value is None)
+    phoenix_inputs: PhoenixInputs | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class StockShortSignal(ShortRecommendation):
+    route: Literal["STOCK_SHORT"] = "STOCK_SHORT"
+    stock_short: StockShort
+
+
+def _run_route(binary: Path, *arguments: str) -> dict:
     try:
         result = subprocess.run(
-            [str(binary.resolve(strict=True)), "--study", str(study.resolve(strict=True))],
+            [str(binary.resolve(strict=True)), *arguments],
             capture_output=True, timeout=10, check=True,
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        raise DecisionError("Go rejected the equity route study") from exc
-    return StudyInfo.model_validate(decode_pinned_json(result.stdout))
+        raise DecisionError("Go equity route evaluation failed") from exc
+    return decode_pinned_json(result.stdout)
+
+
+def inspect_study(binary: Path, study: Path) -> StudyInfo:
+    return StudyInfo.model_validate(_run_route(binary, "--study", str(study.resolve(strict=True))))
+
+
+def _recommend_route(
+    args, study: StudyInfo, theses: list[dict], archive_digest: str, theses_digest: str,
+) -> dict:
+    route = RouteDecision.model_validate(_run_route(
+        args.route_binary, "--study", str(args.study.resolve(strict=True)),
+        "--theses", str(args.output.resolve(strict=True)),
+    ))
+    if (
+        route.study_sha256 != study.study_sha256
+        or route.theses_sha256 != theses_digest
+        or route.as_of != study.as_of
+        or route.horizon_hours != study.horizon_hours
+    ):
+        raise DecisionError("route decision does not match the saved research inputs")
+    summary = {"route_action": route.action, "route_reason": route.reason, "short_signal": None}
+    if route.action == "NO_TRADE":
+        if route.selected is not None or route.selected_thesis is not None:
+            raise DecisionError("abstaining route has an unexpected selection")
+        return summary
+    candidate, thesis = route.selected, route.selected_thesis
+    if (
+        candidate is None or thesis is None
+        or candidate.action != route.action
+        or candidate.status != "eligible"
+        or candidate.symbol != thesis.symbol
+        or candidate.security_id != thesis.security_id
+        or candidate.market_id is None
+        or candidate.observation_sha256 is None
+        or candidate.conservative_net_return_bps is None
+        or candidate.conservative_net_return_bps <= 0
+        or Decimal(candidate.notional_usd) <= 0
+        or thesis.model_dump(mode="json") not in theses
+    ):
+        raise DecisionError("selected route does not match a saved forecast")
+    if route.action not in {"PERP_SHORT", "STOCK_SHORT"}:
+        return summary
+    context = dict(
+        as_of=route.as_of,
+        horizon_hours=route.horizon_hours,
+        market_id=candidate.market_id,
+        notional_usd=candidate.notional_usd,
+        conservative_net_return_bps=candidate.conservative_net_return_bps,
+        study_sha256=route.study_sha256,
+        theses_sha256=route.theses_sha256,
+        archive_snapshot_sha256=archive_digest,
+        observation_sha256=candidate.observation_sha256,
+        account_snapshot_id=route.account_snapshot_id,
+        policy_version=route.policy_version,
+    )
+    if route.action == "STOCK_SHORT":
+        if (
+            candidate.stock_short is None or candidate.leverage is not None
+            or candidate.liquidation is not None or route.phoenix_inputs is not None
+        ):
+            raise DecisionError("stock short does not match the broker route")
+        signal = StockShortSignal(**thesis.model_dump(), **context, stock_short=candidate.stock_short)
+    else:
+        if candidate.leverage is None or candidate.stock_short is not None:
+            raise DecisionError("perpetual short does not match the derivatives route")
+        if route.phoenix_inputs is not None and (
+            candidate.liquidation is None
+            or route.phoenix_inputs.market_observation_sha256 != candidate.observation_sha256
+            or route.phoenix_inputs.account_observed_at > route.as_of
+        ):
+            raise DecisionError("Phoenix research inputs do not match the selected route")
+        signal = ShortSignal(
+            **thesis.model_dump(), **context, leverage=candidate.leverage, liquidation=candidate.liquidation,
+            phoenix_inputs=route.phoenix_inputs,
+        )
+    return summary | {"short_signal": signal.model_dump(mode="json")}
 
 
 def forecast_equity(model, study: StudyInfo, binding: SecurityBinding, reports: dict[str, str]) -> dict:
@@ -148,7 +354,12 @@ def run_equity_theses(args) -> dict:
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(batch, output, ensure_ascii=True, indent=2)
         output.write("\n")
-    return {
+    summary = {
         "study_sha256": study.study_sha256, "archive_snapshot_sha256": snapshot.sha256,
         "theses": len(theses), **budget.summary(),
     }
+    if args.recommend_route:
+        with args.output.open("rb") as output:
+            theses_digest = hashlib.file_digest(output, "sha256").hexdigest()
+        return summary | _recommend_route(args, study, theses, snapshot.sha256, theses_digest)
+    return summary

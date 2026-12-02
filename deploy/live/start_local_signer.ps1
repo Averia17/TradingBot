@@ -182,13 +182,14 @@ if ($policyName -cmatch '^owner-policy-([a-f0-9]{64})\.json$' -and
 $metadata = Get-Content -LiteralPath $metadataFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
 $policy = Get-Content -LiteralPath $policyFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
 $expiry = [DateTimeOffset]::MinValue
-if ($policy.schema_version -isnot [string] -or $policy.schema_version -cne '2' -or $policy.owner -cne $ExpectedWalletAddress -or
+if ($policy.schema_version -isnot [string] -or $policy.schema_version -cne '3' -or $policy.owner -cne $ExpectedWalletAddress -or
+        -not $policy.PSObject.Properties['automation_budget'] -or $null -eq $policy.automation_budget -or
         $policy.allow_automation -isnot [bool] -or -not $policy.allow_automation -or
         -not [DateTimeOffset]::TryParse([string]$policy.expires_at, [ref]$expiry) -or $expiry -le [DateTimeOffset]::UtcNow -or
         -not (Test-CanonicalBase64 $ExpectedOwnerAuthorityBase64 32) -or
         $settings.TRADINGBOT_JUPITER_OWNER_POLICY_PUBLIC_KEY -cne $ExpectedOwnerAuthorityBase64 -or
         -not (Test-CanonicalBase64 $settings.TRADINGBOT_JUPITER_OWNER_POLICY_SIGNATURE_B64 64)) {
-    throw 'The signer requires an unexpired automation policy, a detached signature and the expected owner authority.'
+    throw 'The signer requires an unexpired v3 automation policy with a lifetime budget, a detached signature and the expected owner authority.'
 }
 
 if ($metadata.schema_version -isnot [string] -or $metadata.schema_version -cne '1' -or

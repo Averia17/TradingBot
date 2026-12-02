@@ -17,14 +17,17 @@ import (
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_signer_runtime"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
+	"tradingbot/venue-quotes/internal/secret_file"
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 const (
-	enableEnv      = "TRADINGBOT_JUPITER_AUTOTRADE_ENABLED"
-	configEnv      = "TRADINGBOT_JUPITER_AUTOTRADE_CONFIG"
-	accountDBEnv   = "TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL"
-	executionDBEnv = "TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL"
+	enableEnv        = "TRADINGBOT_JUPITER_AUTOTRADE_ENABLED"
+	configEnv        = "TRADINGBOT_JUPITER_AUTOTRADE_CONFIG"
+	accountDBEnv     = "TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL"
+	executionDBEnv   = "TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL"
+	rpcEnv           = "TRADINGBOT_SOLANA_RPC_URL"
+	researchTokenEnv = "TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN"
 )
 
 func main() {
@@ -71,7 +74,14 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 	if command == "--serve" && getenv(enableEnv) != "true" {
 		return errors.New("scheduled Jupiter trading requires TRADINGBOT_JUPITER_AUTOTRADE_ENABLED=true")
 	}
-	accountDSN, executionDSN := getenv(accountDBEnv), getenv(executionDBEnv)
+	accountDSN, err := secret_file.DatabaseURL(getenv, accountDBEnv)
+	if err != nil {
+		return err
+	}
+	executionDSN, err := secret_file.DatabaseURL(getenv, executionDBEnv)
+	if err != nil {
+		return err
+	}
 	if !separateDatabases(accountDSN, executionDSN) {
 		return errors.New("separate live reservation and submission databases are required")
 	}
@@ -110,11 +120,18 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
-	apiKey := getenv(jupiter.APIKeyEnv)
+	apiKey, err := secret_file.Value(getenv, jupiter.APIKeyEnv)
+	if err != nil {
+		return err
+	}
 	if apiKey == "" {
 		return errors.New("Jupiter API key is required")
 	}
-	chain, err := solana_balance.New(getenv("TRADINGBOT_SOLANA_RPC_URL"), policy.Owner(), 0)
+	rpcURL, err := secret_file.Value(getenv, rpcEnv)
+	if err != nil {
+		return err
+	}
+	chain, err := solana_balance.New(rpcURL, policy.Owner(), 0)
 	if err != nil {
 		return errors.New("mainnet Solana RPC is not configured")
 	}
@@ -125,7 +142,10 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
-	researchToken := getenv("TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN")
+	researchToken, err := secret_file.Value(getenv, researchTokenEnv)
+	if err != nil {
+		return err
+	}
 	if len(researchToken) != 64 {
 		return errors.New("dedicated Trading API scheduler token is required")
 	}
@@ -224,7 +244,11 @@ func reconcile(ctx context.Context, getenv func(string) string, accountDSN, exec
 		slog.Warn("autotrade pending without a confirmed signature", "intent_id", attempt.IntentID)
 		return nil
 	}
-	chain, err := solana_balance.New(getenv("TRADINGBOT_SOLANA_RPC_URL"), config.Owner, 0)
+	rpcURL, err := secret_file.Value(getenv, rpcEnv)
+	if err != nil {
+		return err
+	}
+	chain, err := solana_balance.New(rpcURL, config.Owner, 0)
 	if err != nil {
 		return errors.New("mainnet Solana RPC is not configured")
 	}

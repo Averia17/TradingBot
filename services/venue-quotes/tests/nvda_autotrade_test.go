@@ -74,7 +74,8 @@ func TestLocalSolanaScheduledNVDAxBuildRPCRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(reservations.CloseIdleConnections)
-	signer, err := jupiter_signing.New(chain, reservations, testKey(wallet), testKey(approver), policy)
+	var budget recordedBudget
+	signer, err := jupiter_signing.NewAutomatic(chain, reservations, testKey(wallet), testKey(approver), policy, &budget)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,6 +186,11 @@ func TestLocalSolanaScheduledNVDAxBuildRPCRoundTrip(t *testing.T) {
 	}
 	buy := trade(first)
 	sell := trade(first.Add(time.Minute))
+	if len(budget) != 2 || budget[0].InputMint != usdcMint || budget[0].InputAmount != buy.InputAmount ||
+		budget[1].InputMint != nvdaMint || budget[1].InputAmount != sell.InputAmount ||
+		budget[0].FeeLamports != buy.FeeLamports || budget[1].FeeLamports != sell.FeeLamports {
+		t.Fatal("signer charged the wrong live amounts or fees to its independent budget")
+	}
 	if buy.InputAmount != "1000000" || sell.InputAmount != buy.OutputAmount || evaluations != 2 ||
 		build.calls.Load() != 3 || costChecks != 3 {
 		t.Fatal("scheduled SELL did not use only finalized BUY output or a duplicate was evaluated")
@@ -197,13 +203,24 @@ func TestLocalSolanaScheduledNVDAxBuildRPCRoundTrip(t *testing.T) {
 		proofAmount(t, buy.FeeLamports)+proofAmount(t, sell.FeeLamports))
 }
 
+type recordedBudget []jupiter_signing.BudgetCharge
+
+func (budget *recordedBudget) Charge(_ context.Context, _ jupiter_signing.AutomationBudget, charge jupiter_signing.BudgetCharge) error {
+	*budget = append(*budget, charge)
+	return nil
+}
+
 func allowFixtureAutomation(t *testing.T, manual nvdaOwnerPolicy) jupiter_signing.OwnerPolicy {
 	t.Helper()
 	var document jupiter_signing.OwnerPolicyDocument
 	if err := json.Unmarshal(manual.raw, &document); err != nil {
 		t.Fatal(err)
 	}
-	document.SchemaVersion, document.AllowAutomation = "2", true
+	document.SchemaVersion, document.AllowAutomation = "3", true
+	document.AutomationBudget = &jupiter_signing.AutomationBudget{
+		MaximumTrades: 2, MaximumInputAmountByMint: map[string]string{usdcMint: "1000000", nvdaMint: "18446744073709551615"},
+		MaximumTotalFeeLamports: "20000",
+	}
 	canonical, err := json.Marshal(document)
 	if err != nil {
 		t.Fatal(err)

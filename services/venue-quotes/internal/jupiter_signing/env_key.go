@@ -17,26 +17,6 @@ const (
 	ApprovalPublicKeyEnv = "TRADINGBOT_JUPITER_APPROVAL_PUBLIC_KEY"
 )
 
-// NewFromEnv is for the dedicated signer process. It pins the wallet to the
-// signed policy and the approval key to the executor's configured identity.
-func NewFromEnv(checker jupiter_verify.SigningPreflight, reservations ReservationSource, policy OwnerPolicy) (*Signer, error) {
-	wallet, err := readEnvironmentKey(WalletSeedEnv)
-	if err != nil {
-		return nil, err
-	}
-	approval, err := approvalKeyFromEnv()
-	if err != nil {
-		clear(wallet)
-		return nil, err
-	}
-	signer, err := New(checker, reservations, wallet, approval, policy)
-	if err != nil {
-		clear(wallet)
-		clear(approval)
-	}
-	return signer, err
-}
-
 // NewExternalFromEnv loads the application's approval key while the user's
 // wallet retains the transaction signing key.
 func NewExternalFromEnv(checker jupiter_verify.SigningPreflight, reservations ReservationSource, policy OwnerPolicy) (*Signer, error) {
@@ -56,7 +36,7 @@ func approvalKeyFromEnv() (environmentKey, error) {
 	if err != nil {
 		return nil, errors.New(ApprovalPublicKeyEnv + " must pin the executor's Ed25519 approval key")
 	}
-	approval, err := readEnvironmentKey(ApprovalSeedEnv)
+	approval, err := readApprovalSeed()
 	if err != nil {
 		return nil, err
 	}
@@ -69,15 +49,15 @@ func approvalKeyFromEnv() (environmentKey, error) {
 
 type environmentKey ed25519.PrivateKey
 
-func readEnvironmentKey(name string) (environmentKey, error) {
-	value := os.Getenv(name)
+func readApprovalSeed() (environmentKey, error) {
+	value := os.Getenv(ApprovalSeedEnv)
 	if len(value) != base64.StdEncoding.EncodedLen(ed25519.SeedSize) {
-		return nil, errors.New(name + " must contain a Base64-encoded 32-byte Ed25519 seed")
+		return nil, errors.New(ApprovalSeedEnv + " must contain a Base64-encoded 32-byte Ed25519 seed")
 	}
 	seed, err := base64.StdEncoding.Strict().DecodeString(value)
 	defer clear(seed)
 	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, errors.New(name + " must contain a Base64-encoded 32-byte Ed25519 seed")
+		return nil, errors.New(ApprovalSeedEnv + " must contain a Base64-encoded 32-byte Ed25519 seed")
 	}
 	return environmentKey(ed25519.NewKeyFromSeed(seed)), nil
 }

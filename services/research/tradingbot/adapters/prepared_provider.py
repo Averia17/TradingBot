@@ -102,6 +102,24 @@ class _LeasedBudget(CallBudget):
             raise RuntimeError("prepared-provider research requires a completed usage receipt")
 
 
+def _openai_api_key() -> str:
+    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    path = os.environ.get("OPENAI_API_KEY_FILE")
+    if not path:
+        return key
+    if key:
+        raise ValueError("Configure one source for the OpenAI API key")
+    try:
+        with Path(path).open("rb") as source:
+            raw = source.read(1025)
+        key = raw.strip().decode("ascii")
+    except (OSError, UnicodeError):
+        raise ValueError("Invalid OpenAI API key file") from None
+    if len(raw) > 1024 or not key or any(not 33 <= ord(char) <= 126 for char in key):
+        raise ValueError("Invalid OpenAI API key file")
+    return key
+
+
 def _chatgpt_auth_file() -> Path:
     filename = "chatgpt-auth.json"
     if home := os.environ.get("TRADINGAGENTS_HOME"):
@@ -169,10 +187,10 @@ class _PreparedProviderModel:
         env = {}
         if provider == "chatgpt":
             request["chatgpt_auth_path"] = str(_chatgpt_auth_file())
-        elif key := os.environ.get("OPENAI_API_KEY", "").strip():
+        elif key := _openai_api_key():
             env["OPENAI_API_KEY"] = key
         else:
-            raise ValueError("Set OPENAI_API_KEY for the selected provider")
+            raise ValueError("Set OPENAI_API_KEY_FILE or OPENAI_API_KEY for the selected provider")
 
         run_id = uuid4()
         admitted = False

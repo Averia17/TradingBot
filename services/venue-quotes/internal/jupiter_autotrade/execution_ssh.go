@@ -167,7 +167,15 @@ func (signer *SSHSigner) Sign(ctx context.Context, request jupiter_signing.Reque
 		return signed, errors.New("autonomous signer SSH command could not start")
 	}
 	response, err := io.ReadAll(io.LimitReader(stdout, autoSignWireLimit+1))
-	if err != nil || len(response) > autoSignWireLimit || session.Wait() != nil {
+	if err != nil || len(response) > autoSignWireLimit {
+		return signed, errors.New("autonomous signer SSH command did not return an approval")
+	}
+	if err := session.Wait(); err != nil {
+		var exit *ssh.ExitError
+		if len(response) == 0 && signer.command == local_signer_transport.Command &&
+			errors.As(err, &exit) && exit.ExitStatus() == local_signer_transport.BudgetExhaustedExitStatus {
+			return signed, jupiter_signing.ErrAutomationBudgetExhausted
+		}
 		return signed, errors.New("autonomous signer SSH command did not return an approval")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(response))

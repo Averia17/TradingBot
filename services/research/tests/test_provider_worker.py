@@ -178,11 +178,17 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
 
 
 @pytest.mark.parametrize(
-    ("provider", "rejected", "compose_default"),
-    [("chatgpt", False, True), ("chatgpt", False, False), ("openai", False, False), ("chatgpt", True, False)],
+    ("provider", "rejected", "compose_default", "key_file"),
+    [
+        ("chatgpt", False, True, False),
+        ("chatgpt", False, False, False),
+        ("openai", False, False, False),
+        ("openai", False, False, True),
+        ("chatgpt", True, False, False),
+    ],
 )
 def test_native_tradingagents_provider_dispatches_at_most_once(
-    tmp_path, monkeypatch, provider, rejected, compose_default,
+    tmp_path, monkeypatch, provider, rejected, compose_default, key_file,
 ):
     request, registry = prepared_job(tmp_path, "local_archive")
     if compose_default:
@@ -208,7 +214,14 @@ def test_native_tradingagents_provider_dispatches_at_most_once(
     )
     auth_file.chmod(0o600)
     monkeypatch.setenv("TRADINGAGENTS_HOME", str(tmp_path))
-    monkeypatch.setenv("OPENAI_API_KEY", credential)
+    if key_file:
+        path = tmp_path / "openai-key"
+        path.write_text(credential + "\n", encoding="ascii")
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.setenv("OPENAI_API_KEY_FILE", str(path))
+    else:
+        monkeypatch.delenv("OPENAI_API_KEY_FILE", raising=False)
+        monkeypatch.setenv("OPENAI_API_KEY", credential)
     monkeypatch.setenv("TRADINGAGENTS_OPENAI_REASONING_EFFORT", "medium")
     sent = tmp_path / "provider-dispatched"
     sse = "".join(f"data: {json.dumps(event)}\n\n" for event in [

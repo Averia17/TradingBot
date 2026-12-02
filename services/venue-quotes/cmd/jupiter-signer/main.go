@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -21,7 +22,7 @@ func main() {
 	var err error
 	switch {
 	case len(os.Args) == 2 && os.Args[1] == "--sign-kms-auto":
-		err = jupiter_signer_runtime.RunKMSAutoSign(ctx, os.Stdin, os.Stdout, os.Getenv, openChain)
+		err = errors.New("KMS automation requires a signer-owned durable budget and is disabled")
 	case len(os.Args) == 2 && os.Args[1] == "--sign-local-auto":
 		err = jupiter_signer_runtime.RunLocalAutoSign(ctx, os.Stdin, os.Stdout, os.Getenv, openChain)
 	case len(os.Args) == 2 && os.Args[1] == "--serve-local-auto":
@@ -33,8 +34,12 @@ func main() {
 		}
 	case len(os.Args) == 5 && os.Args[1] == "--init-local-vault":
 		err = jupiter_signer_runtime.InitLocalVault(os.Args[2], os.Args[3], os.Args[4])
+	case len(os.Args) == 5 && os.Args[1] == "--init-local-budget":
+		err = jupiter_signer_runtime.InitLocalBudget(os.Args[2], os.Args[3], os.Args[4])
+	case len(os.Args) == 2 && (os.Args[1] == "--sign" || os.Args[1] == "--check"):
+		err = errors.New("environment-based wallet signing is disabled")
 	default:
-		err = jupiter_signer_runtime.Run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Getenv, openChain)
+		err = errors.New("usage: jupiter-signer --check-local-keys | --serve-local-auto | --init-local-vault | --init-local-budget")
 	}
 	cancel()
 	stop()

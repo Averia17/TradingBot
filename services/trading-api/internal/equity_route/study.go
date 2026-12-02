@@ -27,17 +27,19 @@ func (a *amount) UnmarshalJSON(raw []byte) error {
 }
 
 type account struct {
-	SnapshotID            string `json:"snapshot_id"`
-	SpotCash              amount `json:"spot_cash_usd"`
-	PerpCollateral        amount `json:"perp_collateral_usd"`
-	RemainingStressBudget amount `json:"remaining_stress_budget_usd"`
-	HasOpenPerps          bool   `json:"has_open_perps"`
-	HasPendingOrders      bool   `json:"has_pending_orders"`
+	SnapshotID            string             `json:"snapshot_id"`
+	SpotCash              amount             `json:"spot_cash_usd"`
+	PerpCollateral        amount             `json:"perp_collateral_usd"`
+	RemainingStressBudget amount             `json:"remaining_stress_budget_usd"`
+	HasOpenPerps          bool               `json:"has_open_perps"`
+	HasPendingOrders      bool               `json:"has_pending_orders"`
+	StockShort            *stockShortAccount `json:"stock_short,omitempty"`
 }
 
 type policy struct {
 	Version           string `json:"version"`
 	AllowLeverage     bool   `json:"allow_leverage"`
+	AllowStockShort   bool   `json:"allow_stock_short,omitempty"`
 	MaxLeverage       int    `json:"max_leverage,omitempty"`
 	MaxNotional       amount `json:"max_notional_usd"`
 	MaxPerpCapital    amount `json:"max_perp_capital_at_risk_usd"`
@@ -82,9 +84,10 @@ type security struct {
 }
 
 type size struct {
-	Notional amount     `json:"notional_usd"`
-	Spot     *spotQuote `json:"spot"`
-	Perp     *perpQuote `json:"perp"`
+	Notional   amount           `json:"notional_usd"`
+	Spot       *spotQuote       `json:"spot"`
+	Perp       *perpQuote       `json:"perp"`
+	StockShort *stockShortQuote `json:"stock_short,omitempty"`
 }
 
 type observation struct {
@@ -117,26 +120,35 @@ type perpCosts struct {
 }
 
 type perpQuote struct {
-	Observation          observation `json:"observation"`
-	ExternalSessionUntil *time.Time  `json:"external_session_until"`
-	MarkBasis            int         `json:"mark_basis_bps"`
-	MarginMode           string      `json:"margin_mode"`
-	MaxLeverage          int         `json:"venue_max_leverage"`
-	Maintenance          int         `json:"maintenance_margin_bps"`
-	Long                 *perpCosts  `json:"long"`
-	Short                *perpCosts  `json:"short"`
+	Observation          observation              `json:"observation"`
+	ExternalSessionUntil *time.Time               `json:"external_session_until"`
+	MarkBasis            int                      `json:"mark_basis_bps"`
+	MarginMode           string                   `json:"margin_mode"`
+	MaxLeverage          int                      `json:"venue_max_leverage"`
+	Maintenance          int                      `json:"maintenance_margin_bps"`
+	Long                 *perpCosts               `json:"long"`
+	Short                *perpCosts               `json:"short"`
+	PhoenixLiquidation   *phoenixLiquidationInput `json:"phoenix_liquidation,omitempty"`
+}
+
+type PhoenixInputs struct {
+	MarketObservationSHA256 string    `json:"market_observation_sha256"`
+	AccountSource           string    `json:"account_source"`
+	AccountSnapshotSHA256   string    `json:"account_snapshot_sha256"`
+	AccountObservedAt       time.Time `json:"account_observed_at"`
 }
 
 type Study struct {
-	Version     string     `json:"schema_version"`
-	Source      string     `json:"source_mode"`
-	InputSHA256 string     `json:"normalization_input_sha256,omitempty"`
-	AsOf        time.Time  `json:"as_of"`
-	Horizon     int        `json:"horizon_hours"`
-	Account     account    `json:"account"`
-	Policy      policy     `json:"policy"`
-	Securities  []security `json:"securities"`
-	digest      string
+	Version       string         `json:"schema_version"`
+	Source        string         `json:"source_mode"`
+	InputSHA256   string         `json:"normalization_input_sha256,omitempty"`
+	AsOf          time.Time      `json:"as_of"`
+	Horizon       int            `json:"horizon_hours"`
+	Account       account        `json:"account"`
+	Policy        policy         `json:"policy"`
+	Securities    []security     `json:"securities"`
+	PhoenixInputs *PhoenixInputs `json:"phoenix_inputs,omitempty"`
+	digest        string
 }
 
 type StudyInfo struct {
@@ -169,20 +181,43 @@ func LoadStudy(raw []byte) (Study, error) {
 	}
 	ids, symbols := map[string]bool{}, map[string]bool{}
 	marketOwners := map[string]string{}
+	brokerOwners := map[int32]string{}
 	for _, sec := range s.Securities {
 		if ids[sec.ID] || symbols[sec.Symbol] {
 			return Study{}, fmt.Errorf("duplicate security or symbol")
 		}
 		ids[sec.ID], symbols[sec.Symbol] = true, true
-		if err := validateSecurity(sec, marketOwners); err != nil {
+		if err := validateSecurity(sec, marketOwners, brokerOwners); err != nil {
 			return Study{}, fmt.Errorf("security %s: %w", sec.ID, err)
+		}
+	}
+	if s.PhoenixInputs != nil {
+		if err := s.validatePhoenixInputs(); err != nil {
+			return Study{}, err
 		}
 	}
 	s.digest = digest(raw)
 	return s, nil
 }
 
-func validateSecurity(sec security, marketOwners map[string]string) error {
+func (s Study) validatePhoenixInputs() error {
+	p := s.PhoenixInputs
+	if s.Source != "observed_market" || s.InputSHA256 == "" || len(s.Securities) != 1 ||
+		p.AccountObservedAt.IsZero() || p.AccountObservedAt.After(s.AsOf) {
+		return fmt.Errorf("invalid Phoenix input provenance")
+	}
+	for _, entry := range s.Securities[0].Sizes {
+		if entry.Spot != nil || entry.StockShort != nil ||
+			entry.Perp == nil || entry.Perp.PhoenixLiquidation == nil ||
+			!strings.HasPrefix(entry.Perp.Observation.MarketID, "phoenix-") ||
+			entry.Perp.Observation.SHA256 != p.MarketObservationSHA256 {
+			return fmt.Errorf("Phoenix observations do not match source provenance")
+		}
+	}
+	return nil
+}
+
+func validateSecurity(sec security, marketOwners map[string]string, brokerOwners map[int32]string) error {
 	sizes := map[string]bool{}
 	if sec.HeldSpot != nil {
 		if sec.HeldSpot.Notional.Sign() <= 0 {
@@ -192,12 +227,24 @@ func validateSecurity(sec security, marketOwners map[string]string) error {
 			return err
 		}
 	}
+	var stockConID int32
 	for _, size := range sec.Sizes {
 		key := size.Notional.RatString()
-		if size.Notional.Sign() <= 0 || sizes[key] || (size.Spot == nil && size.Perp == nil) {
+		if size.Notional.Sign() <= 0 || sizes[key] || (size.Spot == nil && size.Perp == nil && size.StockShort == nil) {
 			return fmt.Errorf("size requires unique positive exposure and a route")
 		}
 		sizes[key] = true
+		if q := size.StockShort; q != nil {
+			owner := brokerOwners[q.ConID]
+			if !q.valid(size.Notional.Rat) || (owner != "" && owner != sec.ID) ||
+				(stockConID != 0 && stockConID != q.ConID) {
+				return fmt.Errorf("invalid stock short quote")
+			}
+			stockConID, brokerOwners[q.ConID] = q.ConID, sec.ID
+			if err := bindMarket(marketOwners, q.Observation.MarketID, sec.ID+":spot"); err != nil {
+				return err
+			}
+		}
 		if quote := size.Spot; quote != nil {
 			if !quote.Observation.valid() || quote.Costs.Stress < quote.Costs.Base || quote.Exit > quote.Costs.Base {
 				return fmt.Errorf("invalid spot observation or incomplete cost bands")
@@ -209,6 +256,9 @@ func validateSecurity(sec security, marketOwners map[string]string) error {
 		if quote := size.Perp; quote != nil {
 			if !quote.Observation.valid() || (quote.Long == nil && quote.Short == nil) {
 				return fmt.Errorf("invalid perpetual observation or missing sides")
+			}
+			if quote.PhoenixLiquidation != nil && !quote.validPhoenixLiquidation() {
+				return fmt.Errorf("invalid Phoenix liquidation inputs")
 			}
 			if err := bindMarket(marketOwners, quote.Observation.MarketID, sec.ID+":perp"); err != nil {
 				return err

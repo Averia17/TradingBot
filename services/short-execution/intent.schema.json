@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Live short intent v1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "execution_mode", "id", "venue", "action", "symbol",
+    "market_id", "quantity", "limit_price_usd", "collateral_usdc",
+    "leverage", "expires_at"
+  ],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "execution_mode": {"const": "live"},
+    "id": {"$ref": "#/$defs/Identifier"},
+    "venue": {"$ref": "#/$defs/Identifier"},
+    "action": {"enum": ["OPEN_SHORT", "CLOSE_SHORT"]},
+    "symbol": {"type": "string", "pattern": "^[A-Z][A-Z0-9.\\-]{0,15}$"},
+    "market_id": {"$ref": "#/$defs/Identifier"},
+    "quantity": {"$ref": "#/$defs/PositiveAmount"},
+    "limit_price_usd": {"$ref": "#/$defs/PositiveAmount"},
+    "collateral_usdc": {"$ref": "#/$defs/Amount"},
+    "leverage": {"type": "integer", "minimum": 0, "maximum": 100},
+    "research_sha256": {"type": "string"},
+    "expires_at": {"type": "string", "format": "date-time"}
+  },
+  "if": {"properties": {"action": {"const": "OPEN_SHORT"}}},
+  "then": {
+    "required": ["research_sha256"],
+    "properties": {
+      "collateral_usdc": {"$ref": "#/$defs/PositiveAmount"},
+      "leverage": {"minimum": 1},
+      "research_sha256": {"pattern": "^[0-9a-f]{64}$"}
+    }
+  },
+  "else": {
+    "properties": {
+      "collateral_usdc": {"pattern": "^0(?:\\.0{1,8})?$"},
+      "leverage": {"const": 0},
+      "research_sha256": {"const": ""}
+    }
+  },
+  "$defs": {
+    "Identifier": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"},
+    "Amount": {"type": "string", "pattern": "^(?:0|[1-9][0-9]{0,11})(?:\\.[0-9]{1,8})?$"},
+    "PositiveAmount": {
+      "$ref": "#/$defs/Amount",
+      "not": {"pattern": "^0(?:\\.0{1,8})?$"}
+    }
+  }
+}

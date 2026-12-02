@@ -21,6 +21,9 @@ type SigningPreflight interface {
 // VerifyForSigning checks the candidate and queries the chain before releasing
 // the verified message to the signer. The route policy must already be trusted.
 func VerifyForSigning(ctx context.Context, checker SigningPreflight, prepared jupiter.PreparedSwap, policy RoutePolicy) (VerifiedSwap, error) {
+	if prepared.SlippageBPS > jupiter.LiveSlippageLimitBPS {
+		return VerifiedSwap{}, errors.New("Jupiter swap exceeds the live slippage limit")
+	}
 	if checker == nil {
 		return VerifiedSwap{}, errors.New("Jupiter signing preflight is required")
 	}

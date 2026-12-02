@@ -86,10 +86,15 @@ func openLocalKeys(_ context.Context, getenv func(string) string, owner string) 
 }
 
 func RunLocalAutoSign(ctx context.Context, input io.Reader, output io.Writer, getenv func(string) string, openChain chainFactory) error {
-	if _, err := localVault(getenv); err != nil {
+	vault, err := localVault(getenv)
+	if err != nil {
 		return err
 	}
-	return runAutoSign(ctx, input, output, getenv, openChain, openLocalKeys)
+	budget, err := jupiter_signing.OpenLocalBudget(ctx, vault)
+	if err != nil {
+		return err
+	}
+	return runAutoSign(ctx, input, output, getenv, openChain, budget)
 }
 
 // CheckLocalKeys proves custody without reading policy, making an RPC request
@@ -121,6 +126,14 @@ func ServeLocalAutoSign(ctx context.Context, getenv func(string) string, openCha
 	if err != nil || !policy.AllowsAutomation() || policy.Owner() != getenv(localWalletEnv) {
 		return errors.New("local signer requires the active owner-signed automation policy for its wallet")
 	}
+	vault, err := localVault(getenv)
+	if err != nil {
+		return err
+	}
+	budget, err := jupiter_signing.OpenLocalBudget(ctx, vault)
+	if err != nil {
+		return err
+	}
 	if err := CheckLocalKeys(ctx, getenv); err != nil {
 		return err
 	}
@@ -130,7 +143,7 @@ func ServeLocalAutoSign(ctx context.Context, getenv func(string) string, openCha
 	}
 	return local_signer_transport.Serve(ctx, getenv(localListenEnv), host, executor,
 		func(ctx context.Context, input io.Reader, output io.Writer) error {
-			return RunLocalAutoSign(ctx, input, output, getenv, openChain)
+			return runAutoSign(ctx, input, output, getenv, openChain, budget)
 		})
 }
 

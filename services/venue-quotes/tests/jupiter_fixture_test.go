@@ -22,7 +22,7 @@ import (
 
 const (
 	maxFixtureInput = 10_000_000
-	slippageBPS     = 500
+	slippageBPS     = 10
 	baseFeeLamports = "5000"
 )
 
@@ -41,8 +41,13 @@ func sellLeg(amount uint64) swapLeg {
 	return swapLeg{"SELL", "localnet-usdt-sell", usdtMint, usdcMint, usdtVault, usdcVault, amount}
 }
 
+func (leg swapLeg) quotedOutput() uint64 {
+	// Use a conservative quote for the fixture's pool spread and fees.
+	return leg.input * 95 / 100
+}
+
 func (leg swapLeg) minimumOutput() string {
-	return rawAmount(leg.input * (10_000 - slippageBPS) / 10_000)
+	return rawAmount(leg.quotedOutput() * (10_000 - slippageBPS) / 10_000)
 }
 
 func (leg swapLeg) swapRequest() jupiter.SwapRequest {
@@ -100,7 +105,7 @@ func (leg swapLeg) candidate(owner solana.PublicKey, blockhash solana.Hash) (str
 	}
 	data := []byte{229, 23, 203, 151, 122, 227, 173, 42, 1, 0, 0, 0, 46, 100, 0, 1}
 	data = binary.LittleEndian.AppendUint64(data, leg.input)
-	data = binary.LittleEndian.AppendUint64(data, leg.input)
+	data = binary.LittleEndian.AppendUint64(data, leg.quotedOutput())
 	data = binary.LittleEndian.AppendUint16(data, slippageBPS)
 	data = append(data, 0)
 	tx := &solana.Transaction{
@@ -174,7 +179,7 @@ func (fixture *jupiterFixture) order(w http.ResponseWriter, r *http.Request) {
 	}
 	result := map[string]any{
 		"inputMint": leg.inputMint, "outputMint": leg.outputMint, "inAmount": rawAmount(amount),
-		"outAmount": rawAmount(amount), "otherAmountThreshold": leg.minimumOutput(),
+		"outAmount": rawAmount(leg.quotedOutput()), "otherAmountThreshold": leg.minimumOutput(),
 		"swapMode": "ExactIn", "router": "metis", "requestId": leg.requestID, "transaction": nil, "taker": nil,
 		"routePlan": []map[string]any{{"swapInfo": map[string]string{"label": "Raydium CPMM"}}},
 	}

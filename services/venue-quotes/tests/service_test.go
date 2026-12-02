@@ -22,6 +22,8 @@ import (
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_http"
+	"tradingbot/venue-quotes/internal/jupiter_reservation_http"
+	"tradingbot/venue-quotes/internal/jupiter_signing"
 	"tradingbot/venue-quotes/internal/quote_http"
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
@@ -44,6 +46,20 @@ func startHTTP(t *testing.T, handler http.Handler) *httptest.Server {
 	server.Client().Timeout = 12 * time.Second
 	t.Cleanup(server.Close)
 	return server
+}
+
+func setupReservationBridge(t *testing.T, reservation jupiter_signing.Reservation) *jupiter_reservation_http.Client {
+	t.Helper()
+	handler, err := jupiter_reservation_http.NewHandler(reservationBridgeSource{reservation}, executorToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := jupiter_reservation_http.NewClient(startHTTP(t, handler).URL, executorToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
 }
 
 func setupQuotes(t *testing.T, upstream http.Handler) *httptest.Server {

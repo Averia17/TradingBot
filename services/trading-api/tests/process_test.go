@@ -41,7 +41,13 @@ func commandEnv(values ...string) []string {
 
 func startTradingAPI(t *testing.T, env ...string) endpoint {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), buildCommand(t, "trading-api"), "-listen", "127.0.0.1:0")
+	return startTradingAPIWithArgs(t, nil, env...)
+}
+
+func startTradingAPIWithArgs(t *testing.T, args []string, env ...string) endpoint {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), buildCommand(t, "trading-api"),
+		append([]string{"-listen", "127.0.0.1:0"}, args...)...)
 	cmd.Env = commandEnv(env...)
 	output, err := cmd.StderrPipe()
 	if err != nil {

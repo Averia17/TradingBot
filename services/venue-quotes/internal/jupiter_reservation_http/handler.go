@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"time"
 
+	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
 )
@@ -105,6 +106,11 @@ func (handler *bridge) active(ctx context.Context, w http.ResponseWriter, raw []
 	}
 	if !validReservation(reservation, request.IntentID, request.ReservationID) {
 		writeSourceError(w, jupiter_signing.ErrReservationStoreUnavailable)
+		return
+	}
+	// An installed signer may still enforce the route's signed upper bound alone.
+	if reservation.Route.MaximumSlippageBPS > jupiter.LiveSlippageLimitBPS {
+		writeSourceError(w, jupiter_signing.ErrReservation)
 		return
 	}
 	reservation.Route.ExpiresAt = reservation.Route.ExpiresAt.UTC()

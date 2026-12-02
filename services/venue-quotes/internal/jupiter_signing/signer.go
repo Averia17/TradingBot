@@ -11,6 +11,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strconv"
 	"time"
 
 	solana "github.com/solana-foundation/solana-go/v2"
@@ -87,9 +88,29 @@ type Signer struct {
 	approvalKey  ed25519.PublicKey
 	owner        string
 	policy       OwnerPolicy
+	budget       BudgetStore
 }
 
 func New(checker jupiter_verify.SigningPreflight, reservations ReservationSource, wallet, approver MessageKey, policy OwnerPolicy) (*Signer, error) {
+	if policy.automatic {
+		return nil, ErrAutomationBudget
+	}
+	return newWalletSigner(checker, reservations, wallet, approver, policy)
+}
+
+func NewAutomatic(checker jupiter_verify.SigningPreflight, reservations ReservationSource, wallet, approver MessageKey, policy OwnerPolicy, budget BudgetStore) (*Signer, error) {
+	if !policy.AllowsAutomation() || budget == nil {
+		return nil, ErrAutomationBudget
+	}
+	signer, err := newWalletSigner(checker, reservations, wallet, approver, policy)
+	if err != nil {
+		return nil, err
+	}
+	signer.budget = budget
+	return signer, nil
+}
+
+func newWalletSigner(checker jupiter_verify.SigningPreflight, reservations ReservationSource, wallet, approver MessageKey, policy OwnerPolicy) (*Signer, error) {
 	if wallet == nil {
 		return nil, errors.New("Jupiter signer requires a wallet signing key")
 	}
@@ -174,6 +195,19 @@ func (s *Signer) Sign(ctx context.Context, request Request) (jupiter_execution.R
 	message, err := tx.Message.MarshalBinary()
 	if err != nil {
 		return jupiter_execution.Request{}, err
+	}
+	if s.budget != nil {
+		base, _ := quotes.PositiveAmount(request.Prepared.SignatureFeeLamports)
+		priority, _ := strconv.ParseUint(request.Prepared.PriorityFeeLamports, 10, 64)
+		route := verified.reservation.Route
+		charge := BudgetCharge{
+			PolicySHA256: s.policy.hash, IntentID: request.IntentID, ReservationID: request.ReservationID,
+			CandidateSHA256: verified.reservation.CandidateSHA256, InputMint: route.InputMint, InputAmount: route.InputAmount,
+			FeeLamports: strconv.FormatUint(base+priority, 10),
+		}
+		if err := s.budget.Charge(ctx, s.policy.budget, charge); err != nil {
+			return jupiter_execution.Request{}, err
+		}
 	}
 	signature, err := signExact(ctx, s.wallet, s.walletPublic, message)
 	if err != nil {

@@ -7,15 +7,17 @@ x-postgres: &postgres
   image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
   restart: unless-stopped
   healthcheck:
-    test: [CMD-SHELL, 'PGPASSWORD="$$POSTGRES_PASSWORD" psql --no-password -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc "SELECT 1"']
+    test: [CMD-SHELL, 'PGPASSWORD="$$(cat "$$POSTGRES_PASSWORD_FILE")" psql --no-password -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc "SELECT 1"']
     interval: 2s
     timeout: 3s
     retries: 20
 
 x-jupiter-databases: &jupiter-databases
   TRADINGBOT_ENV: prod
-  TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL: postgresql://reservation:${TRADINGBOT_PROD_RESERVATION_DB_PASSWORD:?}@jupiter-reservation-db:5432/live_reservation?sslmode=disable
-  TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL: postgresql://submission:${TRADINGBOT_PROD_SUBMISSION_DB_PASSWORD:?}@jupiter-submission-db:5432/live_submission?sslmode=disable
+  TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL: postgresql://reservation@jupiter-reservation-db:5432/live_reservation?sslmode=disable
+  TRADINGBOT_JUPITER_RESERVATION_DATABASE_PASSWORD_FILE: /run/secrets/reservation_db_password
+  TRADINGBOT_JUPITER_SUBMISSION_DATABASE_PASSWORD_FILE: /run/secrets/submission_db_password
+  TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL: postgresql://submission@jupiter-submission-db:5432/live_submission?sslmode=disable
 
 x-autotrade-image: &autotrade-image
   image: tradingbot-prod/jupiter-autotrade:local
@@ -42,7 +44,8 @@ services:
       POSTGRES_DB: tradingbot
       POSTGRES_USER: research_control
       POSTGRES_HOST_AUTH_METHOD: scram-sha-256
-      POSTGRES_PASSWORD: ${TRADINGBOT_PROD_RESEARCH_DB_PASSWORD:?}
+      POSTGRES_PASSWORD_FILE: /run/secrets/research_db_password
+    secrets: [research_db_password]
     volumes:
       - jobs-data:/var/lib/postgresql/data
     networks: [jobs-store]
@@ -55,10 +58,12 @@ services:
     command: [--listen, '0.0.0.0:8080']
     environment:
       TRADINGBOT_ENV: prod
-      TRADINGBOT_DATABASE_URL: postgresql://research_control:${TRADINGBOT_PROD_RESEARCH_DB_PASSWORD:?}@postgres:5432/tradingbot?sslmode=disable
+      TRADINGBOT_DATABASE_URL: postgresql://research_control@postgres:5432/tradingbot?sslmode=disable
+      TRADINGBOT_DATABASE_PASSWORD_FILE: /run/secrets/research_db_password
       TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_SHA256:?}
-      TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN: ${TRADINGBOT_PROD_SCHEDULER_TOKEN:?}
-      TRADINGBOT_RESEARCH_WORKER_TOKEN: ${TRADINGBOT_PROD_WORKER_TOKEN:?}
+      TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN_FILE: /run/secrets/scheduler_token
+      TRADINGBOT_RESEARCH_WORKER_TOKEN_FILE: /run/secrets/worker_token
+    secrets: [research_db_password, scheduler_token, worker_token]
     depends_on:
       postgres:
         condition: service_healthy
@@ -80,12 +85,13 @@ services:
     environment:
       TRADINGBOT_ENV: prod
       HOME: /opt/provider-home
-      OPENAI_API_KEY: ${TRADINGBOT_PROD_OPENAI_API_KEY:-}
+      OPENAI_API_KEY_FILE: ${TRADINGBOT_PROD_OPENAI_API_KEY_FILE:+/run/secrets/openai_api_key}
       TRADINGBOT_RESEARCH_ARCHIVE_ROOT: /archive
       TRADINGBOT_RESEARCH_PROVIDER_CONFIG: /opt/provider-config.json
       TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_REF:?}
       TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_SHA256:?}
-      TRADINGBOT_RESEARCH_WORKER_TOKEN: ${TRADINGBOT_PROD_WORKER_TOKEN:?}
+      TRADINGBOT_RESEARCH_WORKER_TOKEN_FILE: /run/secrets/worker_token
+    secrets: [worker_token, openai_api_key]
     depends_on:
       trading-api:
         condition: service_healthy
@@ -110,7 +116,8 @@ services:
       POSTGRES_DB: live_reservation
       POSTGRES_USER: reservation
       POSTGRES_HOST_AUTH_METHOD: scram-sha-256
-      POSTGRES_PASSWORD: ${TRADINGBOT_PROD_RESERVATION_DB_PASSWORD:?}
+      POSTGRES_PASSWORD_FILE: /run/secrets/reservation_db_password
+    secrets: [reservation_db_password]
     volumes:
       - reservation-data:/var/lib/postgresql/data
     networks: [reservation-store]
@@ -121,7 +128,8 @@ services:
       POSTGRES_DB: live_submission
       POSTGRES_USER: submission
       POSTGRES_HOST_AUTH_METHOD: scram-sha-256
-      POSTGRES_PASSWORD: ${TRADINGBOT_PROD_SUBMISSION_DB_PASSWORD:?}
+      POSTGRES_PASSWORD_FILE: /run/secrets/submission_db_password
+    secrets: [submission_db_password]
     volumes:
       - submission-data:/var/lib/postgresql/data
     networks: [submission-store]
@@ -132,9 +140,7 @@ services:
     healthcheck:
       disable: true
     entrypoint: [sh, /migrate.sh]
-    environment:
-      RESERVATION_DB_PASSWORD: ${TRADINGBOT_PROD_RESERVATION_DB_PASSWORD:?}
-      SUBMISSION_DB_PASSWORD: ${TRADINGBOT_PROD_SUBMISSION_DB_PASSWORD:?}
+    secrets: [reservation_db_password, submission_db_password]
     depends_on:
       jupiter-reservation-db:
         condition: service_healthy
@@ -150,6 +156,7 @@ services:
     <<: *autotrade-image
     command: [--migrate]
     environment: *jupiter-databases
+    secrets: [reservation_db_password, submission_db_password]
     depends_on:
       jupiter-db-migrate:
         condition: service_completed_successfully
@@ -163,10 +170,12 @@ services:
       args: *go-args
     environment:
       TRADINGBOT_ENV: prod
-      TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL: postgresql://reservation:${TRADINGBOT_PROD_RESERVATION_DB_PASSWORD:?}@jupiter-reservation-db:5432/live_reservation?sslmode=disable
+      TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL: postgresql://reservation@jupiter-reservation-db:5432/live_reservation?sslmode=disable
+      TRADINGBOT_JUPITER_RESERVATION_DATABASE_PASSWORD_FILE: /run/secrets/reservation_db_password
       TRADINGBOT_JUPITER_RESERVATION_LISTEN: '0.0.0.0:18087'
-      TRADINGBOT_JUPITER_RESERVATION_TOKEN: ${TRADINGBOT_PROD_RESERVATION_TOKEN:?}
+      TRADINGBOT_JUPITER_RESERVATION_TOKEN_FILE: /run/secrets/reservation_token
       TRADINGBOT_JUPITER_WALLET: ${TRADINGBOT_PROD_WALLET:?}
+    secrets: [reservation_db_password, reservation_token]
     depends_on:
       jupiter-journal-migrate:
         condition: service_completed_successfully
@@ -185,6 +194,7 @@ services:
 
   jupiter-autotrade:
     <<: *autotrade-image
+    profiles: [live]
     labels:
       tradingbot.deployment: ${TRADINGBOT_PROD_DEPLOYMENT_ID:-manual}
     command: [--serve]
@@ -192,14 +202,15 @@ services:
       <<: *jupiter-databases
       TRADINGBOT_JUPITER_AUTOTRADE_ENABLED: 'true'
       TRADINGBOT_JUPITER_AUTOTRADE_CONFIG: /run/tradingbot/settings.json
-      TRADINGBOT_JUPITER_API_KEY: ${TRADINGBOT_PROD_JUPITER_API_KEY:?}
-      TRADINGBOT_SOLANA_RPC_URL: ${TRADINGBOT_PROD_SOLANA_RPC_URL:?}
+      TRADINGBOT_JUPITER_API_KEY_FILE: /run/secrets/jupiter_api_key
+      TRADINGBOT_SOLANA_RPC_URL_FILE: /run/secrets/solana_rpc_url
       TRADINGBOT_JUPITER_WALLET: ${TRADINGBOT_PROD_WALLET:?}
       TRADINGBOT_JUPITER_APPROVAL_PUBLIC_KEY: ${TRADINGBOT_PROD_APPROVAL_PUBLIC_KEY:?}
       TRADINGBOT_JUPITER_OWNER_POLICY_PATH: /run/tradingbot/owner-policy.json
       TRADINGBOT_JUPITER_OWNER_POLICY_PUBLIC_KEY: ${TRADINGBOT_PROD_OWNER_POLICY_PUBLIC_KEY:?}
       TRADINGBOT_JUPITER_OWNER_POLICY_SIGNATURE_B64: ${TRADINGBOT_PROD_OWNER_POLICY_SIGNATURE_B64:?}
-      TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN: ${TRADINGBOT_PROD_SCHEDULER_TOKEN:?}
+      TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN_FILE: /run/secrets/scheduler_token
+    secrets: [reservation_db_password, submission_db_password, jupiter_api_key, solana_rpc_url, scheduler_token]
     depends_on:
       trading-api:
         condition: service_healthy
@@ -238,6 +249,26 @@ services:
     tmpfs: [/tmp]
     stop_grace_period: 13m
     restart: unless-stopped
+
+secrets:
+  research_db_password:
+    file: ${TRADINGBOT_PROD_RESEARCH_DB_PASSWORD_FILE:?}
+  reservation_db_password:
+    file: ${TRADINGBOT_PROD_RESERVATION_DB_PASSWORD_FILE:?}
+  submission_db_password:
+    file: ${TRADINGBOT_PROD_SUBMISSION_DB_PASSWORD_FILE:?}
+  worker_token:
+    file: ${TRADINGBOT_PROD_WORKER_TOKEN_FILE:?}
+  scheduler_token:
+    file: ${TRADINGBOT_PROD_SCHEDULER_TOKEN_FILE:?}
+  reservation_token:
+    file: ${TRADINGBOT_PROD_RESERVATION_TOKEN_FILE:?}
+  openai_api_key:
+    file: ${TRADINGBOT_PROD_OPENAI_API_KEY_FILE:-./research/provider-config.json}
+  jupiter_api_key:
+    file: ${TRADINGBOT_PROD_JUPITER_API_KEY_FILE:?}
+  solana_rpc_url:
+    file: ${TRADINGBOT_PROD_SOLANA_RPC_URL_FILE:?}
 
 volumes:
   jobs-data:

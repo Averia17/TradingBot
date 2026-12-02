@@ -1,0 +1,57 @@
+{
+  "/v1/view/exchange/status": {
+    "active": true,
+    "runningState": "active",
+    "gated": true,
+    "withdrawalsAvailable": true
+  },
+  "/v1/view/exchange/market/NVDA": {
+    "symbol": "NVDA",
+    "marketPubkey": "AzySnZQCNjkQMtm5ZDd2FjKYTjBoNb5Bv5Dsm3WyRkbj",
+    "marketStatus": "active",
+    "baseLotsDecimals": 3,
+    "tickSize": 10,
+    "takerFee": 0.00035,
+    "makerFee": "0.00005",
+    "leverageTiers": [
+      {"maxLeverage": 20.0, "maxSizeBaseLots": 31975443},
+      {"maxLeverage": 1.0, "maxSizeBaseLots": "31975444"}
+    ],
+    "riskFactors": {"maintenance": 50.0, "maintenanceBps": 5000},
+    "fundingIntervalSeconds": 3600,
+    "maxFundingRatePerIntervalPercentage": 0.2150467350807242,
+    "isolatedOnly": false,
+    "commodityMetadata": {
+      "isCommodity": true,
+      "isReopen": false,
+      "isAfterHours": false,
+      "status": "active"
+    },
+    "metadata": {
+      "assetClass": "equities",
+      "calendar": {"id": "us_equities_extended"}
+    }
+  },
+  "/v1/view/orderbook/NVDA": {
+    "slot": 9007199254740993,
+    "symbol": "NVDA",
+    "bids": [[152.92, 6.558], [152.90, 52.464]],
+    "asks": [[152.96, 6.558], [152.98, 52.464]],
+    "mid": 152.94
+  },
+  "/v1/market/NVDA/stats/latest": {
+    "symbol": "NVDA",
+    "timestamp_ms": "FIXTURE_MARK_MS",
+    "mark_price": 152.92,
+    "oracle_price": "152.83",
+    "current_funding_rate": 7.73098497399e-4
+  },
+  "/v1/market/NVDA/next-market-calendar-transition": {
+    "market": "NVDA",
+    "marketCalendarId": "us_equities_extended",
+    "loadedAt": "FIXTURE_LOADED_AT",
+    "currentState": "open",
+    "nextMarketState": "afterHours",
+    "utcNextTransition": "FIXTURE_NEXT_AT"
+  }
+}

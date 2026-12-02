@@ -192,6 +192,7 @@ func prepareCandidate(ctx context.Context, market Market, chain BalanceReader, p
 	if err != nil {
 		return jupiter.PreparedSwap{}, err
 	}
+	route.MaximumSlippageBPS = min(route.MaximumSlippageBPS, jupiter.LiveSlippageLimitBPS)
 	if checkFunds {
 		snapshot, err := chain.Balances(ctx, true)
 		if err != nil {
@@ -272,7 +273,8 @@ func walletCoversSwap(snapshot solana_balance.Snapshot, route jupiter_verify.Rou
 }
 
 func (runner *Runner) reserve(ctx context.Context, run Run, route jupiter_verify.RoutePolicy) (jupiter_signing.Request, error) {
-	if run.Prepared == nil || run.Prepared.ExecutionTransport != route.ExecutionTransport {
+	if run.Prepared == nil || run.Prepared.ExecutionTransport != route.ExecutionTransport ||
+		run.Prepared.SlippageBPS > jupiter.LiveSlippageLimitBPS {
 		return jupiter_signing.Request{}, ErrStage
 	}
 	request := signingRequest(run)

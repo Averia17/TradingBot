@@ -59,12 +59,13 @@ def cli(home, *args, entrypoint=None, **env):
     )
 
 
-def request(port, path, body=None):
+def request(port, path, body=None, *, token=None):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
         if body is None:
-            conn.request("GET", path)
+            conn.request("GET", path, headers=headers)
         else:
-            conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+            conn.request("POST", path, json.dumps(body), headers | {"Content-Type": "application/json"})
         with conn.getresponse() as response:
             data = response.read()
             payload = json.loads(data) if response.headers.get_content_type() == "application/json" else data.decode(errors="replace")
@@ -86,14 +87,14 @@ def process(command, env=None):
                 child.wait(timeout=5)
 
 
-def wait_for_resource(port, path, *children, timeout=45):
+def wait_for_resource(port, path, *children, timeout=45, token=None):
     deadline = time.monotonic() + timeout
     status = None
     while time.monotonic() < deadline:
         for child in children:
             assert child.poll() is None, f"service exited with {child.returncode}"
         try:
-            status, body = request(port, path)
+            status, body = request(port, path, token=token)
         except OSError:
             status = None
         if status == 200:

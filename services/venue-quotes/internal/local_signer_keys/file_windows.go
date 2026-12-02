@@ -1,16 +1,63 @@
 package local_signer_keys
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+func CreatePrivateJournal(path string, header []byte) error {
+	path, name, err := keyFilePath(path)
+	if err != nil {
+		return err
+	}
+	return writeNewKeyFile(path, name, header)
+}
+
+func WithPrivateJournal(ctx context.Context, path string, maxSize int64, run func(*os.File) error) error {
+	_, name, err := keyFilePath(path)
+	if err != nil {
+		return err
+	}
+	// An exclusive handle serializes readers and commits across signer
+	// processes. Windows releases the handle if a process crashes.
+	var handle windows.Handle
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		handle, err = windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
+			windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			return ErrUnavailable
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	file := os.NewFile(uintptr(handle), "local signer journal")
+	defer file.Close()
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil ||
+		info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+		info.NumberOfLinks != 1 || info.FileSizeHigh != 0 || int64(info.FileSizeLow) > maxSize || !hasPrivatePermissions(handle) {
+		return ErrInvalid
+	}
+	return run(file)
+}
 
 func keyFilePath(path string) (string, *uint16, error) {
 	volume := filepath.VolumeName(path)

@@ -2,7 +2,8 @@
 set -efu
 
 usage() {
-    printf '%s\n' 'Usage: sh deploy/deploy_prod.sh [--build-only | --validate-only] [--env-file PATH]'
+    printf '%s\n' 'Usage: sh deploy/deploy_prod.sh [--build-only | --validate-only] [--env-file PATH] [--enable-live]' \
+        '       [--config-lock PATH --expected-config-lock-sha256 HEX]'
 }
 
 fail() {
@@ -12,15 +13,32 @@ fail() {
 
 mode=deploy
 env_file=
+config_lock=
+expected_config_lock=
+enable_live=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --build-only|--validate-only)
             [ "$mode" = deploy ] || fail 'Select only one mode.'
             mode=$1
             ;;
+        --enable-live)
+            [ "$enable_live" = false ] || fail 'Pass --enable-live only once.'
+            enable_live=true
+            ;;
         --env-file)
             [ "$#" -gt 1 ] && [ -n "$2" ] && [ -z "$env_file" ] || fail 'Pass one path to --env-file.'
             env_file=$2
+            shift
+            ;;
+        --config-lock)
+            [ "$#" -gt 1 ] && [ -n "$2" ] && [ -z "$config_lock" ] || fail 'Pass one path to --config-lock.'
+            config_lock=$2
+            shift
+            ;;
+        --expected-config-lock-sha256)
+            [ "$#" -gt 1 ] && [ -n "$2" ] && [ -z "$expected_config_lock" ] || fail 'Pass one hash to --expected-config-lock-sha256.'
+            expected_config_lock=$2
             shift
             ;;
         -h|--help)
@@ -31,6 +49,8 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+[ "$enable_live" = false ] || [ "$mode" != --build-only ] || fail '--enable-live requires deployment or validation.'
 
 script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
 build_env_dir=
@@ -61,6 +81,30 @@ else
     env_file=${env_file:-${TRADINGBOT_PROD_ENV_FILE:-}}
 fi
 
+if [ "$mode" = deploy ]; then
+    config_lock=${config_lock:-${TRADINGBOT_PROD_CONFIG_LOCK:-}}
+    expected_config_lock=${expected_config_lock:-${TRADINGBOT_PROD_EXPECTED_CONFIG_LOCK_SHA256:-}}
+fi
+verify_lock=false
+if [ "$mode" = deploy ] || [ -n "$config_lock" ] || [ -n "$expected_config_lock" ]; then
+    [ -n "$config_lock" ] && [ -n "$expected_config_lock" ] || fail 'Production deployment requires a configuration lock and its independently approved SHA-256.'
+    verify_lock=true
+    if command -v python >/dev/null 2>&1; then
+        lock_python=python
+    elif command -v python3 >/dev/null 2>&1; then
+        lock_python=python3
+    else
+        fail 'Python 3 is required to verify the production configuration lock.'
+    fi
+fi
+
+[ -n "$env_file" ] || fail 'Set TRADINGBOT_PROD_ENV_FILE or pass --env-file PATH.'
+if command -v cygpath >/dev/null 2>&1; then
+    env_file=$(cygpath -u -- "$env_file")
+    if [ "$verify_lock" = true ]; then
+        config_lock=$(cygpath -u -- "$config_lock")
+    fi
+fi
 [ -f "$env_file" ] || fail 'Set TRADINGBOT_PROD_ENV_FILE or pass --env-file PATH.'
 env_dir=$(CDPATH= cd -P "$(dirname "$env_file")" && pwd)
 env_file=$env_dir/$(basename "$env_file")
@@ -71,7 +115,7 @@ inherited=$(env | cut -d= -f1)
 for name in $inherited; do
     case "$name" in
         *[!A-Za-z0-9_]*) continue ;;
-        TRADINGBOT_*|COMPOSE_*) unset "$name" ;;
+        [Tt][Rr][Aa][Dd][Ii][Nn][Gg][Bb][Oo][Tt]_*|[Cc][Oo][Mm][Pp][Oo][Ss][Ee]_*) unset "$name" ;;
     esac
 done
 
@@ -80,21 +124,45 @@ if [ -n "$build_image" ]; then
 fi
 
 compose() {
-    docker compose --project-name tradingbot-prod --env-file "$env_file" \
+    COMPOSE_PROFILES= docker compose --project-name tradingbot-prod --env-file "$env_file" \
         --file "$script_dir/compose.prod.yaml" "$@"
 }
 
-compose config --quiet
+active_compose() {
+    if [ "$enable_live" = true ]; then
+        compose --profile live "$@"
+    else
+        compose "$@"
+    fi
+}
+
+check_config_lock() {
+    "$lock_python" "$script_dir/prod_config_lock.py" verify --env-file "$env_file" \
+        --lock "$config_lock" --expected-sha256 "$expected_config_lock"
+}
+
+if [ "$verify_lock" = true ]; then
+    check_config_lock
+else
+    active_compose config --quiet >/dev/null 2>&1 || fail 'Invalid Compose production configuration.'
+fi
 [ "$mode" != --validate-only ] || exit 0
 
 lock_path=${TMPDIR:-/tmp}/tradingbot-prod.deploy.lock.d
 mkdir "$lock_path" || fail "Could not acquire the production deployment lock: $lock_path"
 deploy_lock=$lock_path
-compose pull --ignore-buildable --policy missing
-compose build
-[ "$mode" != --build-only ] || exit 0
+active_compose pull --ignore-buildable --policy missing
+if [ "$mode" = --build-only ]; then
+    compose --profile live build
+    exit 0
+fi
+active_compose build
+check_config_lock
+if [ "$enable_live" = false ]; then
+    compose --profile live stop jupiter-autotrade
+fi
 
 TRADINGBOT_PROD_DEPLOYMENT_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 export TRADINGBOT_PROD_DEPLOYMENT_ID
-compose up --detach --no-build --pull never --remove-orphans --wait --wait-timeout 240
-compose ps
+active_compose up --detach --no-build --pull never --remove-orphans --wait --wait-timeout 240
+active_compose ps

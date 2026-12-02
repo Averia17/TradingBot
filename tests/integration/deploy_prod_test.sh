@@ -6,8 +6,8 @@ pipeline="$repo/deploy/deploy_prod.sh"
 test_dir=$(mktemp -d)
 
 cleanup() {
-    rm -f -- "$test_dir/bin/docker" "$test_dir/commands" "$test_dir/deployment-ids" \
-        "$test_dir/prod env" "$test_dir/lock-error"
+    rm -f -- "$test_dir/bin/docker" "$test_dir/bin/python" "$test_dir/commands" "$test_dir/deployment-ids" \
+        "$test_dir/prod env" "$test_dir/prod lock" "$test_dir/lock-error"
     rmdir "$test_dir/tradingbot-prod.deploy.lock.d" 2>/dev/null || :
     rmdir -- "$test_dir/bin" "$test_dir" 2>/dev/null || :
 }
@@ -22,13 +22,17 @@ mkdir "$test_dir/bin"
 export PIPELINE_TEST_COMMANDS="$test_dir/commands"
 export PIPELINE_TEST_IDS="$test_dir/deployment-ids"
 export PIPELINE_TEST_EXPLICIT_ENV="$test_dir/prod env"
-printf '%s\n' 'TRADINGBOT_PROD_WALLET=pipeline-test-placeholder' > "$PIPELINE_TEST_EXPLICIT_ENV"
+export PIPELINE_TEST_CONFIG_LOCK="$test_dir/prod lock"
+export PIPELINE_TEST_EXPECTED_LOCK=1111111111111111111111111111111111111111111111111111111111111111
+printf '%s\n' 'TRADINGBOT_PROD_WALLET=pipeline-test-placeholder' 'COMPOSE_PROFILES=live' > "$PIPELINE_TEST_EXPLICIT_ENV"
+: > "$PIPELINE_TEST_CONFIG_LOCK"
 cat > "$test_dir/bin/docker" <<'DOCKER'
 #!/bin/sh
 set -eu
 
 [ -z "${COMPOSE_PROJECT_NAME+x}" ] || exit 71
 [ -z "${COMPOSE_FILE+x}" ] || exit 72
+[ "${COMPOSE_PROFILES-unset}" = "" ] || exit 97
 [ -z "${TRADINGBOT_PROD_ENV_FILE+x}" ] || exit 73
 [ -z "${TRADINGBOT_PROD_WALLET+x}" ] || exit 74
 [ "${TRADINGBOT_PROD_DEPLOYMENT_ID-}" != inherited ] || exit 75
@@ -42,13 +46,29 @@ case "$PIPELINE_TEST_ENV_MODE" in
     *) exit 81 ;;
 esac
 
-subcommand=$8
-shift 8
+shift 7
+profile=none
+if [ "$1" = --profile ]; then
+    [ "$2" = live ] || exit 92
+    profile=$2
+    shift 2
+fi
+subcommand=$1
+shift
+case "$subcommand" in
+    up|ps|config|pull)
+        [ "$profile" = "${PIPELINE_TEST_EXPECTED_PROFILE:-none}" ] || exit 93 ;;
+    build)
+        [ "$profile" = "${PIPELINE_TEST_EXPECTED_BUILD_PROFILE:-${PIPELINE_TEST_EXPECTED_PROFILE:-none}}" ] || exit 94 ;;
+    stop)
+        [ "$profile" = live ] || exit 95 ;;
+esac
 printf '%s\n' "$subcommand" >> "$PIPELINE_TEST_COMMANDS"
 case "$subcommand" in
     config) [ "$*" = --quiet ] || exit 82 ;;
     pull) [ "$*" = '--ignore-buildable --policy missing' ] || exit 83 ;;
     build) [ "$#" -eq 0 ] || exit 84 ;;
+    stop) [ "$*" = jupiter-autotrade ] || exit 96 ;;
     up)
         case " $* " in
             *' --wait '*) ;;
@@ -63,11 +83,32 @@ esac
 [ "$subcommand" != "${PIPELINE_TEST_FAIL_AT-}" ] || exit 90
 DOCKER
 chmod +x "$test_dir/bin/docker"
+cat > "$test_dir/bin/python" <<'PYTHON'
+#!/bin/sh
+set -eu
+[ -z "${TRADINGBOT_PROD_CONFIG_LOCK+x}" ] || exit 98
+[ -z "${TRADINGBOT_PROD_EXPECTED_CONFIG_LOCK_SHA256+x}" ] || exit 99
+[ -z "${TRADINGBOT_PROD_WALLET+x}" ] || exit 100
+[ -z "${COMPOSE_PROFILES+x}" ] || exit 101
+[ "$#" -eq 8 ] || exit 102
+[ "${1##*/} $2 $3 $5 $7" = 'prod_config_lock.py verify --env-file --lock --expected-sha256' ] || exit 103
+cmp -s "$4" "$PIPELINE_TEST_EXPLICIT_ENV" || exit 104
+[ "$6" = "$PIPELINE_TEST_CONFIG_LOCK" ] || exit 105
+[ "$8" = "$PIPELINE_TEST_EXPECTED_LOCK" ] || exit 106
+printf '%s\n' lock >> "$PIPELINE_TEST_COMMANDS"
+[ "${PIPELINE_TEST_FAIL_AT-}" != lock ] || exit 107
+if [ "${PIPELINE_TEST_FAIL_AT-}" = lock-after-build ] && grep -qx build "$PIPELINE_TEST_COMMANDS"; then
+    exit 108
+fi
+PYTHON
+chmod +x "$test_dir/bin/python"
 
 export PATH="$test_dir/bin:$PATH"
 export TMPDIR="$test_dir"
-export COMPOSE_PROJECT_NAME=tradingbot-dev COMPOSE_FILE=compose.yaml
+export COMPOSE_PROJECT_NAME=tradingbot-dev COMPOSE_FILE=compose.yaml COMPOSE_PROFILES=live
 export TRADINGBOT_PROD_ENV_FILE="$PIPELINE_TEST_EXPLICIT_ENV"
+export TRADINGBOT_PROD_CONFIG_LOCK="$PIPELINE_TEST_CONFIG_LOCK"
+export TRADINGBOT_PROD_EXPECTED_CONFIG_LOCK_SHA256="$PIPELINE_TEST_EXPECTED_LOCK"
 export TRADINGBOT_PROD_WALLET=inherited TRADINGBOT_PROD_DEPLOYMENT_ID=inherited
 export TRADINGBOT_PROD_GO_BUILD_IMAGE=local/go-build-cache:example
 export PIPELINE_TEST_ENV_MODE=explicit
@@ -88,15 +129,18 @@ expect_sequence() {
 
 cd "$test_dir"
 expect_sequence config --validate-only
-expect_sequence config,pull,build,up,ps
-expect_sequence config,pull,build,up,ps --env-file "$PIPELINE_TEST_EXPLICIT_ENV"
-[ "$(sort -u "$PIPELINE_TEST_IDS" | wc -l)" -eq 2 ] || fail 'Full deployments must get distinct IDs.'
-expect_sequence config,pull,build --build-only --env-file "$PIPELINE_TEST_EXPLICIT_ENV"
+expect_sequence lock --validate-only --config-lock "$PIPELINE_TEST_CONFIG_LOCK" --expected-config-lock-sha256 "$PIPELINE_TEST_EXPECTED_LOCK"
+expect_sequence lock,pull,build,lock,stop,up,ps
+expect_sequence lock,pull,build,lock,stop,up,ps --env-file "$PIPELINE_TEST_EXPLICIT_ENV" \
+    --config-lock "$PIPELINE_TEST_CONFIG_LOCK" --expected-config-lock-sha256 "$PIPELINE_TEST_EXPECTED_LOCK"
+PIPELINE_TEST_EXPECTED_PROFILE=live expect_sequence lock,pull,build,lock,up,ps --enable-live
+[ "$(sort -u "$PIPELINE_TEST_IDS" | wc -l)" -eq 3 ] || fail 'Full deployments must get distinct IDs.'
+PIPELINE_TEST_EXPECTED_BUILD_PROFILE=live expect_sequence config,pull,build --build-only --env-file "$PIPELINE_TEST_EXPLICIT_ENV"
 PIPELINE_TEST_ENV_MODE=generated
 PIPELINE_TEST_EXPECTED_BUILD_IMAGE=$TRADINGBOT_PROD_GO_BUILD_IMAGE \
-    expect_sequence config,pull,build --build-only
+    PIPELINE_TEST_EXPECTED_BUILD_PROFILE=live expect_sequence config,pull,build --build-only
 unset TRADINGBOT_PROD_GO_BUILD_IMAGE
-expect_sequence config,pull,build --build-only
+PIPELINE_TEST_EXPECTED_BUILD_PROFILE=live expect_sequence config,pull,build --build-only
 
 mkdir "$TMPDIR/tradingbot-prod.deploy.lock.d"
 : > "$PIPELINE_TEST_COMMANDS"
@@ -108,16 +152,24 @@ rm -f "$test_dir/lock-error"
 rmdir "$TMPDIR/tradingbot-prod.deploy.lock.d"
 PIPELINE_TEST_ENV_MODE=explicit
 
-for step in config pull build up; do
+: > "$PIPELINE_TEST_COMMANDS"
+if TRADINGBOT_PROD_EXPECTED_CONFIG_LOCK_SHA256= sh "$pipeline" 2>"$test_dir/lock-error"; then
+    fail 'Deployment proceeded without an external lock digest.'
+fi
+assert_commands ''
+
+for step in lock pull build lock-after-build stop up; do
     : > "$PIPELINE_TEST_COMMANDS"
     if PIPELINE_TEST_FAIL_AT=$step sh "$pipeline"; then
         fail "Deployment unexpectedly continued after $step failed."
     fi
     case "$step" in
-        config) assert_commands config ;;
-        pull) assert_commands config,pull ;;
-        build) assert_commands config,pull,build ;;
-        up) assert_commands config,pull,build,up ;;
+        lock) assert_commands lock ;;
+        pull) assert_commands lock,pull ;;
+        build) assert_commands lock,pull,build ;;
+        lock-after-build) assert_commands lock,pull,build,lock ;;
+        stop) assert_commands lock,pull,build,lock,stop ;;
+        up) assert_commands lock,pull,build,lock,stop,up ;;
     esac
 done
 

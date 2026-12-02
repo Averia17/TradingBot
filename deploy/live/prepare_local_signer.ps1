@@ -19,7 +19,10 @@ param(
     [string] $ExpectedBinarySha256,
 
     [Parameter(ParameterSetName = 'Prepare')]
-    [switch] $CreateSignerAccount
+    [switch] $CreateSignerAccount,
+
+    [Parameter(ParameterSetName = 'Prepare')]
+    [switch] $InitializeBudget
 )
 
 Set-StrictMode -Version Latest
@@ -148,10 +151,6 @@ function Read-PublicMetadata([string] $SignerSid) {
     }
 }
 
-function New-InitializationArguments([string] $VaultPath, [string] $SignerSid, [string] $ExecutorSidValue) {
-    return '--init-local-vault "{0}" "{1}" "{2}"' -f $VaultPath, $SignerSid, $ExecutorSidValue
-}
-
 function Wait-ForInitialization([Diagnostics.Process] $Process, [int] $TimeoutMilliseconds = 90000) {
     $diagnostic = $Process.StandardError.ReadToEndAsync()
     if (-not $Process.WaitForExit($TimeoutMilliseconds)) {
@@ -218,13 +217,19 @@ try {
     if ((Get-FileHash -LiteralPath $installedFile.FullName -Algorithm SHA256).Hash -ine $ExpectedBinarySha256) {
         throw 'The installed signer executable differs from the reviewed build.'
     }
+    $initializationCommand = '--init-local-vault'
     if (Test-Path -LiteralPath $publicPath) {
-        Read-PublicMetadata $signer.SID.Value
-        return
-    }
-    $keyNames = @($keyPaths | ForEach-Object { Split-Path -Leaf $_ })
-    if (@(Get-ChildItem -LiteralPath $vault -Force | Where-Object { $_.Name -in $keyNames }).Count -gt 0) {
-        throw 'Existing signer keys are missing their public metadata. Inspect the vault before retrying.'
+        $metadata = Read-PublicMetadata $signer.SID.Value
+        if (-not $InitializeBudget) {
+            $metadata
+            return
+        }
+        $initializationCommand = '--init-local-budget'
+    } else {
+        $keyNames = @($keyPaths | ForEach-Object { Split-Path -Leaf $_ })
+        if (@(Get-ChildItem -LiteralPath $vault -Force | Where-Object { $_.Name -in $keyNames }).Count -gt 0) {
+            throw 'Existing signer keys are missing their public metadata. Inspect the vault before retrying.'
+        }
     }
     if ($null -eq $credential) {
         $credential = Get-SignerCredential $qualified
@@ -235,7 +240,7 @@ try {
     # handle instead of inferring completion from Task Scheduler timestamps.
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $installed
-    $start.Arguments = New-InitializationArguments $vault $signer.SID.Value $ExecutorSid
+    $start.Arguments = '{0} "{1}" "{2}" "{3}"' -f $initializationCommand, $vault, $signer.SID.Value, $ExecutorSid
     $start.WorkingDirectory = $root
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true

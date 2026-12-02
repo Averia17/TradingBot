@@ -7,6 +7,7 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from secrets import token_hex
 from threading import Event
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -165,8 +166,13 @@ def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp
             pytest.fail("provider notification integration requires a dedicated loopback provider_paper schema")
     account_id = str(uuid4())
     port, env, trading_api, paper, pin = services
-    api = [trading_api, "-listen", f"127.0.0.1:{port}"]
-    with process(api, env) as startup:
+    scheduler_token, worker_token = token_hex(32), token_hex(32)
+    research_credentials = {
+        "TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN": scheduler_token,
+        "TRADINGBOT_RESEARCH_WORKER_TOKEN": worker_token,
+    }
+    api = [trading_api, "-listen", f"127.0.0.1:{port}", "--allow-unauthenticated-loopback"]
+    with process(api, env | research_credentials) as startup:
         wait_for_resource(port, "/readyz", startup)
         status, account = request(
             port, "/v1/paper/accounts", {"account_id": account_id, "initial_cash_usd": "1000"},
@@ -193,7 +199,8 @@ def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp
 
     def settle(job_id, side, gross, running):
         route = f"/v1/research/jobs/{job_id}"
-        receipt = wait_for_resource(port, route + "/result", running, timeout=30)
+        assert request(port, route)[0] == 401
+        receipt = wait_for_resource(port, route + "/result", running, timeout=30, token=scheduler_token)
         assert receipt["result"]["batch"]["intents"][0]["action"] == side
         end = time.monotonic() + 12
         while time.monotonic() < end:
@@ -223,7 +230,7 @@ def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp
         "--identity-quote-tape-sha256", tape["sha256"],
     )
     monkeypatch.setattr(prepared_provider, "_create_model", model)
-    with process(api, env) as running:
+    with process(api, env | research_credentials) as running:
         wait_for_resource(port, "/readyz", running)
         time.sleep(max(0, (scheduled - datetime.now(UTC)).total_seconds()))
         journal = tmp_path / "entry-journal"
@@ -235,7 +242,7 @@ def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp
             running_worker = executor.submit(
                 worker.run_worker, f"http://127.0.0.1:{port}", "paper-provider-fixture", stop=stop,
                 archive_root=tmp_path, identity_registry=registry, provider_config=CONFIG,
-                poll_interval=0.05, heartbeat_interval=1,
+                poll_interval=0.05, heartbeat_interval=1, worker_token=worker_token,
             )
             try:
                 purchase = settle(entry["job_id"], "BUY", "100", running)

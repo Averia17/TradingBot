@@ -12,6 +12,7 @@ import (
 	solana "github.com/solana-foundation/solana-go/v2"
 	"golang.org/x/crypto/ssh"
 
+	"tradingbot/venue-quotes/internal/jupiter_signing"
 	"tradingbot/venue-quotes/internal/local_signer_keys"
 )
 
@@ -37,6 +38,9 @@ func InitLocalVault(directory, signerSID, executorSID string) error {
 			return errors.New("local signer could not initialize its protected key files")
 		}
 	}
+	if err := jupiter_signing.InitLocalBudget(directory); err != nil {
+		return errors.New("local signer could not initialize its automation budget journal")
+	}
 	hostKey, err := ssh.NewPublicKey(public[2])
 	if err != nil {
 		return errors.New("local signer could not encode its public SSH host key")
@@ -56,6 +60,22 @@ func InitLocalVault(directory, signerSID, executorSID string) error {
 	defer file.Close()
 	if json.NewEncoder(file).Encode(metadata) != nil || file.Sync() != nil {
 		return errors.New("local signer could not publish its public metadata")
+	}
+	return nil
+}
+
+// InitLocalBudget provisions a journal for a vault created by an earlier release.
+// The journal is created once and a subsequent initialization is rejected.
+func InitLocalBudget(directory, signerSID, executorSID string) error {
+	if err := verifyLocalIdentity(signerSID, executorSID, local_signer_keys.CurrentIdentity); err != nil {
+		return err
+	}
+	info, err := os.Lstat(directory)
+	if err != nil || !filepath.IsAbs(directory) || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("local signer initialization requires a protected physical vault directory")
+	}
+	if err := jupiter_signing.InitLocalBudget(directory); err != nil {
+		return errors.New("local signer could not initialize its automation budget journal")
 	}
 	return nil
 }

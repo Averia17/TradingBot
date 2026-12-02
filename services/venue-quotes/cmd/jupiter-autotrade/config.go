@@ -45,7 +45,7 @@ func configuredSigner(config settings, allowDockerHost bool) (*jupiter_autotrade
 	s := config.Signer
 	switch s.Backend {
 	case "", "aws_kms":
-		return jupiter_autotrade.NewSSHSigner(s.Address, s.User, s.HostKey, s.IdentityFile)
+		return nil, errors.New("KMS automation requires a signer-owned durable budget and is disabled")
 	case "windows_dpapi":
 		return jupiter_autotrade.NewLocalSSHSigner(s.Address, s.User, s.HostKey, s.IdentityFile, allowDockerHost)
 	default:

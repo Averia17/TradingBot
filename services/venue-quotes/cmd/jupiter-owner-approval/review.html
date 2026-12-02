@@ -18,6 +18,16 @@
         <dt>Действует до</dt><dd><time id="expires-at" datetime="{{ .ExpiresAt }}">{{ .ExpiresAt }} (UTC)</time></dd>
       </dl>
     </header>
+    <section>
+      <h2>Бюджет на весь срок политики</h2>
+      <dl>
+        <dt>Максимальное число сделок</dt><dd>{{ .Budget.MaximumTrades }}</dd>
+        <dt>Суммарные комиссии</dt><dd>{{ .Budget.MaximumTotalFeeLamports }} лампортов</dd>
+        {{ range $mint, $amount := .Budget.MaximumInputAmountByMint }}
+        <dt>Суммарный вход <code>{{ $mint }}</code></dt><dd>{{ $amount }} в минимальных единицах токена</dd>
+        {{ end }}
+      </dl>
+    </section>
     {{ range .Routes }}
     <section>
       <h2>{{ if .Label }}{{ .Label }}{{ else }}Профиль маршрута{{ end }}</h2>

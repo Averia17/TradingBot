@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 func main() {
 	address := flag.String("listen", "127.0.0.1:8080", "HTTP address for the local trading API")
 	maxResearchAge := flag.Duration("max-research-age", time.Hour, "maximum age of a research snapshot for validation, creation, or lease")
+	allowLocal := flag.Bool("allow-unauthenticated-loopback", false, "allow the paper API without a token for local development on a numeric loopback listener")
 	flag.Parse()
 	if *maxResearchAge <= 0 {
 		slog.Error("-max-research-age must be positive")
@@ -30,15 +32,17 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *address, *maxResearchAge, os.Getenv("TRADINGBOT_DATABASE_URL"),
+	if err := run(ctx, *address, *maxResearchAge, *allowLocal, os.Getenv("TRADINGBOT_DATABASE_URL"),
 		os.Getenv("TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256")); err != nil {
 		slog.Error("trading API stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn, identityRegistrySHA256 string) error {
-	researchRoles, err := researchAccessFrom(os.Getenv)
+func run(ctx context.Context, address string, maxResearchAge time.Duration, allowLocal bool, dsn, identityRegistrySHA256 string) error {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("TRADINGBOT_ENV")))
+	production := mode == "prod" || mode == "production"
+	researchRoles, err := researchAccessFrom(os.Getenv, production)
 	if err != nil {
 		return err
 	}
@@ -46,6 +50,14 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 	var paper trading_api.PaperAccountStore
 	accountsURL := os.Getenv("TRADINGBOT_ACCOUNTS_URL")
 	token, err := accounts_http.InternalToken()
+	if err != nil {
+		return err
+	}
+	paperCaller, err := paperAccessFrom(address, token, production, allowLocal, researchRoles)
+	if err != nil {
+		return err
+	}
+	dsn, err = databaseURL(dsn, os.Getenv("TRADINGBOT_DATABASE_PASSWORD_FILE"))
 	if err != nil {
 		return err
 	}
@@ -67,11 +79,15 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 		defer store.Close()
 	}
 	var handler http.Handler
+	var paperRoutes trading_api.PaperAccountStore
+	if paperCaller.local || paperCaller.hasToken {
+		paperRoutes = paper
+	}
 	if store == nil {
 		// A nil *jobs.Store would still be a non-nil interface in the handler.
-		handler, err = trading_api.NewHandlerWithResearchIdentity(maxResearchAge, time.Now, nil, paper, identityRegistrySHA256)
+		handler, err = trading_api.NewHandlerWithResearchIdentity(maxResearchAge, time.Now, nil, paperRoutes, identityRegistrySHA256)
 	} else {
-		handler, err = trading_api.NewHandlerWithResearchIdentity(maxResearchAge, time.Now, store, paper, identityRegistrySHA256)
+		handler, err = trading_api.NewHandlerWithResearchIdentity(maxResearchAge, time.Now, store, paperRoutes, identityRegistrySHA256)
 	}
 	if err != nil {
 		return err
@@ -81,6 +97,9 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, dsn,
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", researchRoles.wrap(handler))
+	if paperRoutes != nil {
+		mux.Handle(paperAPIPath, paperCaller.wrap(handler))
+	}
 	if store != nil && token != "" {
 		internal, err := jobs_http.NewHandler(store, jobs_http.Config{
 			Token: token, RegistrySHA256: identityRegistrySHA256, MaxResearchAge: maxResearchAge,

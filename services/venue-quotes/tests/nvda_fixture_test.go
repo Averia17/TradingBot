@@ -31,7 +31,7 @@ const (
 	nvdaUSDCVault        = "4JEtq7NraU9U5URcCKSv6sWRRgDSuSnUjYDqpSJSWohY"
 	nvdaTokenVault       = "DyKsypuzQvhi37K8UvjCMBC43h4HtW4r6jhWoqHyrSSe"
 	nvdaALT              = "GQqGAHmgcyP6UE5LPJZi1C3vfPKr8izRsH5YUPMSfWi7"
-	nvdaSlippageBPS      = 50
+	nvdaSlippageBPS      = 10
 	nvdaComputeUnitLimit = 100_000
 	nvdaInitialUSDC      = 10_000_000
 	nvdaInitialSOL       = 1_000_000_000

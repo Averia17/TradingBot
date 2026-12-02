@@ -13,15 +13,18 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"tradingbot/venue-quotes/internal/jupiter_signing"
 )
 
 const (
-	Command          = "jupiter-signer --sign-local-auto"
-	ExecutorUser     = "tradingbot-signer"
-	maxWireBytes     = 16 << 10
-	maxConnections   = 4
-	handshakeTimeout = 5 * time.Second
-	sessionTimeout   = 24 * time.Second
+	Command                   = "jupiter-signer --sign-local-auto"
+	ExecutorUser              = "tradingbot-signer"
+	BudgetExhaustedExitStatus = 17
+	maxWireBytes              = 16 << 10
+	maxConnections            = 4
+	handshakeTimeout          = 5 * time.Second
+	sessionTimeout            = 24 * time.Second
 )
 
 // Serve lets a separately launched signer expose one fixed request over SSH.
@@ -172,8 +175,12 @@ func serveSession(ctx context.Context, channel ssh.Channel, requests <-chan *ssh
 			}
 			go ssh.DiscardRequests(requests)
 			status := uint32(1)
-			if signRequest(ctx, channel, sign) == nil {
+			err := signRequest(ctx, channel, sign)
+			switch {
+			case err == nil:
 				status = 0
+			case errors.Is(err, jupiter_signing.ErrAutomationBudgetExhausted):
+				status = BudgetExhaustedExitStatus
 			}
 			_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 			return
@@ -189,7 +196,11 @@ func signRequest(ctx context.Context, channel ssh.Channel, sign func(context.Con
 	}
 	var output boundedOutput
 	defer func() { clear(output.buffer.Bytes()) }()
-	if err = sign(ctx, bytes.NewReader(input), &output); err != nil || output.rejected || output.buffer.Len() == 0 || ctx.Err() != nil {
+	err = sign(ctx, bytes.NewReader(input), &output)
+	if errors.Is(err, jupiter_signing.ErrAutomationBudgetExhausted) && !output.rejected && output.buffer.Len() == 0 && ctx.Err() == nil {
+		return err
+	}
+	if err != nil || output.rejected || output.buffer.Len() == 0 || ctx.Err() != nil {
 		return errors.New("local signer approval unavailable")
 	}
 	wrote, err := channel.Write(output.buffer.Bytes())

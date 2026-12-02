@@ -34,8 +34,11 @@ func TestJupiterOwnerApproval(t *testing.T) {
 		return jupiter_signing.RouteLimits{ProfileSHA256: hash, MaximumInputAmount: "18446744073709551615",
 			MinimumOutputNumerator: "90", MinimumOutputDenominator: "100", MaximumFeeLamports: "5000", MaximumSlippageBPS: 50}
 	}
-	policy := jupiter_signing.OwnerPolicyDocument{SchemaVersion: "2", Owner: tradingAddress,
-		ExpiresAt: time.Now().UTC().Add(time.Hour), Routes: []jupiter_signing.RouteLimits{limit(buy), limit(sell)}, AllowAutomation: true}
+	policy := jupiter_signing.OwnerPolicyDocument{SchemaVersion: "3", Owner: tradingAddress,
+		ExpiresAt: time.Now().UTC().Add(time.Hour), Routes: []jupiter_signing.RouteLimits{limit(buy), limit(sell)}, AllowAutomation: true,
+		AutomationBudget: &jupiter_signing.AutomationBudget{
+			MaximumTrades: 2, MaximumInputAmountByMint: map[string]string{usdcMint: "1000000", nvdaMint: "10000"}, MaximumTotalFeeLamports: "11000",
+		}}
 	canonical, err := json.Marshal(policy)
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +112,8 @@ func TestJupiterOwnerApproval(t *testing.T) {
 	wire := jupiter_signing.OwnerPolicyMessage(canonical)
 	status, page := request(http.MethodGet, "", "", "", "")
 	if status != http.StatusOK || !strings.Contains(page, tradingAddress) || !strings.Contains(page, "В пределах доступного баланса кошелька") ||
-		!strings.Contains(page, "BUY") || !strings.Contains(page, "SELL") || !strings.Contains(page, base64.StdEncoding.EncodeToString(wire)) {
+		!strings.Contains(page, "BUY") || !strings.Contains(page, "SELL") || !strings.Contains(page, base64.StdEncoding.EncodeToString(wire)) ||
+		!strings.Contains(page, "11000 лампортов") || !strings.Contains(page, "1000000 в минимальных единицах токена") {
 		t.Fatalf("policy review did not display the required values, HTTP %d", status)
 	}
 	encoded := base64.StdEncoding.EncodeToString(ed25519.Sign(private, wire))

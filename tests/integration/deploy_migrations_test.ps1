@@ -4,6 +4,8 @@ $id = [guid]::NewGuid().ToString('N').Substring(0, 12)
 $project = "tradingbot-migration-test-$id"
 $directory = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) $project))
 $envFile = Join-Path $directory.FullName 'prod.env'
+$fixtureSecret = Join-Path $directory.FullName 'db-password'
+[IO.File]::WriteAllText($fixtureSecret, 'migration-synthetic-password')
 $deployDirectory = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../deploy'))
 $compose = @('compose', '--project-name', $project, '--env-file', $envFile,
     '--file', (Join-Path $deployDirectory 'compose.prod.yaml'))
@@ -23,7 +25,12 @@ try {
     $values = Get-Content -LiteralPath (Join-Path $deployDirectory '.env.prod.example') |
         ForEach-Object {
             if ($_ -match '^(TRADINGBOT_PROD_[A-Z0-9_]+)=$') {
-                "$($Matches[1])=migration-test-only"
+                $name = $Matches[1]
+                if ($name -match '_DB_PASSWORD_FILE$') {
+                    "$name='$($fixtureSecret.Replace([char]92, [char]47))'"
+                } else {
+                    "$name=migration-test-only"
+                }
             }
         }
     [IO.File]::WriteAllLines($envFile, [string[]]$values)
@@ -48,6 +55,20 @@ try {
         throw 'Development and production must use separate application images.'
     }
 
+    $services = @(Invoke-TestCompose config --services)
+    $liveServices = @(Invoke-TestCompose --profile live config --services)
+    if ($services -contains 'jupiter-autotrade' -or $liveServices -notcontains 'jupiter-autotrade') {
+        throw 'Autotrading must require explicit live profile activation.'
+    }
+    $rendered = (Invoke-TestCompose --profile live config --format json) | Out-String | ConvertFrom-Json
+    if (-not $rendered.services.'jupiter-autotrade'.read_only -or
+        $rendered.services.'jupiter-autotrade'.environment.PSObject.Properties['TRADINGBOT_JUPITER_API_KEY'] -or
+        $rendered.services.'trading-api'.environment.PSObject.Properties['TRADINGBOT_RESEARCH_WORKER_TOKEN'] -or
+        $rendered.services.'jupiter-reservation-db'.environment.PSObject.Properties['POSTGRES_PASSWORD'] -or
+        -not $rendered.secrets.reservation_db_password.file) {
+        throw 'Production services must receive sensitive values only through mounted files.'
+    }
+
     Invoke-TestCompose up --detach --no-build --wait --wait-timeout 60 jupiter-reservation-db jupiter-submission-db
     Invoke-TestCompose run --rm --no-deps jupiter-db-migrate
     Invoke-TestCompose run --rm --no-deps jupiter-db-migrate
@@ -70,6 +91,7 @@ try {
             [Environment]::SetEnvironmentVariable($variable.Name, $variable.Value, 'Process')
         }
         [IO.File]::Delete($envFile)
+        [IO.File]::Delete($fixtureSecret)
         $directory.Delete()
     }
 }

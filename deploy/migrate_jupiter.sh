@@ -24,9 +24,9 @@ build_batch() {
 
 apply_migrations() {
     build_batch "$1" > "$sql_batch"
-    PGHOST="$2" PGUSER="$3" PGDATABASE="$4" PGPASSWORD="$5" \
+    PGHOST="$2" PGUSER="$3" PGDATABASE="$4" PGPASSWORD="$(cat "$5")" \
         psql -X --no-password --set=ON_ERROR_STOP=1 --single-transaction --file="$sql_batch"
 }
 
-apply_migrations /migrations/reservation jupiter-reservation-db reservation live_reservation "$RESERVATION_DB_PASSWORD"
-apply_migrations /migrations/submission jupiter-submission-db submission live_submission "$SUBMISSION_DB_PASSWORD"
+apply_migrations /migrations/reservation jupiter-reservation-db reservation live_reservation /run/secrets/reservation_db_password
+apply_migrations /migrations/submission jupiter-submission-db submission live_submission /run/secrets/submission_db_password

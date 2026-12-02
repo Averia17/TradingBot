@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from smoke import (
     JOBS,
+    PAPER_API_TOKEN,
     ROOT,
     TRADING_TESTDATA,
     check_paper_order,
@@ -126,6 +127,8 @@ def trading_api(binary, dsn):
         "TRADINGBOT_ACCOUNTS_URL": "http://" + account_address,
         "TRADINGBOT_PAPER_INTERNAL_TOKEN": uuid4().hex,
         "TRADINGBOT_PAPER_INTERNAL_TOKEN_FILE": "",
+        "TRADINGBOT_PAPER_API_TOKEN": PAPER_API_TOKEN,
+        "TRADINGBOT_PAPER_API_TOKEN_FILE": "",
         "TRADINGBOT_ACCOUNTS_OUTBOX_TOKEN": uuid4().hex,
         "TRADINGBOT_ACCOUNTS_OUTBOX_TOKEN_FILE": "",
     }
@@ -472,6 +475,7 @@ def scheduler_project(project, archive_root, service, **settings):
         os.environ
         | {
             "TRADINGBOT_CONTROL_PORT": port,
+            "TRADINGBOT_PAPER_API_TOKEN": PAPER_API_TOKEN,
             "TRADINGBOT_PAPER_ARCHIVE_DIR": str(archive_root),
         }
         | settings

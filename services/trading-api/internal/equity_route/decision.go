@@ -9,45 +9,48 @@ import (
 
 type Candidate struct {
 	SecurityKey
-	Action               string  `json:"action"`
-	MarketID             string  `json:"market_id,omitempty"`
-	ObservationSHA256    string  `json:"observation_sha256,omitempty"`
-	Leverage             int     `json:"leverage"`
-	NotionalUSD          string  `json:"notional_usd"`
-	Status               string  `json:"status"`
-	NetReturnBPS         *int    `json:"conservative_net_return_bps,omitempty"`
-	NetUSD               *string `json:"conservative_net_usd,omitempty"`
-	StressLossUSD        *string `json:"stress_loss_usd,omitempty"`
-	RiskAdjustedUSD      *string `json:"risk_adjusted_value_usd,omitempty"`
-	RequiredCapitalUSD   *string `json:"required_capital_usd,omitempty"`
-	MarginHeadroomUSD    *string `json:"stress_margin_headroom_usd,omitempty"`
-	CappedFundingCostBPS *int    `json:"funding_cost_used_bps,omitempty"`
-	ExecutionCostBPS     *int    `json:"execution_cost_bps,omitempty"`
-	BasisCostBPS         *int    `json:"basis_cost_bps,omitempty"`
-	UncertaintyUsedBPS   *int    `json:"uncertainty_used_bps,omitempty"`
-	ExtraNetUSD          *string `json:"incremental_net_usd_vs_unlevered,omitempty"`
-	ExtraValueUSD        *string `json:"incremental_value_usd_vs_unlevered,omitempty"`
+	Action               string               `json:"action"`
+	MarketID             string               `json:"market_id,omitempty"`
+	ObservationSHA256    string               `json:"observation_sha256,omitempty"`
+	Leverage             int                  `json:"leverage,omitempty"`
+	NotionalUSD          string               `json:"notional_usd"`
+	Status               string               `json:"status"`
+	NetReturnBPS         *int                 `json:"conservative_net_return_bps,omitempty"`
+	NetUSD               *string              `json:"conservative_net_usd,omitempty"`
+	StressLossUSD        *string              `json:"stress_loss_usd,omitempty"`
+	RiskAdjustedUSD      *string              `json:"risk_adjusted_value_usd,omitempty"`
+	RequiredCapitalUSD   *string              `json:"required_capital_usd,omitempty"`
+	MarginHeadroomUSD    *string              `json:"stress_margin_headroom_usd,omitempty"`
+	CappedFundingCostBPS *int                 `json:"funding_cost_used_bps,omitempty"`
+	ExecutionCostBPS     *int                 `json:"execution_cost_bps,omitempty"`
+	BasisCostBPS         *int                 `json:"basis_cost_bps,omitempty"`
+	UncertaintyUsedBPS   *int                 `json:"uncertainty_used_bps,omitempty"`
+	ExtraNetUSD          *string              `json:"incremental_net_usd_vs_unlevered,omitempty"`
+	ExtraValueUSD        *string              `json:"incremental_value_usd_vs_unlevered,omitempty"`
+	Liquidation          *LiquidationEstimate `json:"liquidation,omitempty"`
+	StockShort           *StockShortEstimate  `json:"stock_short,omitempty"`
 
 	notional, net, value *big.Rat
 }
 
 type Decision struct {
-	Version           string      `json:"schema_version"`
-	Mode              string      `json:"execution_mode"`
-	Source            string      `json:"source_mode"`
-	StudyHash         string      `json:"study_sha256"`
-	ThesesHash        string      `json:"theses_sha256"`
-	AccountSnapshotID string      `json:"account_snapshot_id"`
-	PolicyVersion     string      `json:"policy_version"`
-	AsOf              time.Time   `json:"as_of"`
-	Horizon           int         `json:"horizon_hours"`
-	AlphaMeasured     bool        `json:"alpha_measured"`
-	Action            string      `json:"action"`
-	Reason            string      `json:"reason"`
-	Selected          *Candidate  `json:"selected"`
-	SelectedThesis    *Thesis     `json:"selected_thesis"`
-	UnleveredBaseline *Candidate  `json:"best_unlevered_candidate"`
-	Candidates        []Candidate `json:"candidates"`
+	Version           string         `json:"schema_version"`
+	Mode              string         `json:"execution_mode"`
+	Source            string         `json:"source_mode"`
+	StudyHash         string         `json:"study_sha256"`
+	ThesesHash        string         `json:"theses_sha256"`
+	AccountSnapshotID string         `json:"account_snapshot_id"`
+	PolicyVersion     string         `json:"policy_version"`
+	AsOf              time.Time      `json:"as_of"`
+	Horizon           int            `json:"horizon_hours"`
+	AlphaMeasured     bool           `json:"alpha_measured"`
+	Action            string         `json:"action"`
+	Reason            string         `json:"reason"`
+	Selected          *Candidate     `json:"selected"`
+	SelectedThesis    *Thesis        `json:"selected_thesis"`
+	UnleveredBaseline *Candidate     `json:"best_unlevered_candidate"`
+	Candidates        []Candidate    `json:"candidates"`
+	PhoenixInputs     *PhoenixInputs `json:"phoenix_inputs,omitempty"`
 }
 
 func (s Study) Decide(rawTheses []byte) (Decision, error) {
@@ -60,6 +63,7 @@ func (s Study) Decide(rawTheses []byte) (Decision, error) {
 		StudyHash: s.digest, ThesesHash: digest(rawTheses), AccountSnapshotID: s.Account.SnapshotID,
 		PolicyVersion: s.Policy.Version, AsOf: s.AsOf, Horizon: s.Horizon,
 		Action: "NO_TRADE", Reason: "no_eligible_candidate", Candidates: []Candidate{},
+		PhoenixInputs: s.PhoenixInputs,
 	}
 	if s.Account.HasPendingOrders || s.Account.HasOpenPerps {
 		result.Reason = "account_requires_lifecycle_reconciliation"
@@ -72,10 +76,10 @@ func (s Study) Decide(rawTheses []byte) (Decision, error) {
 		}
 	}
 	slices.SortFunc(result.Candidates, compareCandidates)
-	bestUnlevered := bestCandidate(result.Candidates, 1)
+	bestUnlevered := bestCandidate(result.Candidates, 1, false)
 	result.UnleveredBaseline = bestUnlevered
 	s.compareLeverage(result.Candidates, bestUnlevered)
-	best := bestCandidate(result.Candidates, s.Policy.leverageLimit())
+	best := bestCandidate(result.Candidates, s.Policy.leverageLimit(), true)
 	if best != nil {
 		thesis := theses[best.ID]
 		result.Action, result.Reason = best.Action, "selected_after_risk_and_costs"
@@ -105,6 +109,8 @@ func (s Study) evaluateSize(sec security, size size, thesis Thesis) []Candidate 
 	if side == "PERP_LONG" {
 		spot = s.buySpot(sec, size, thesis, stress)
 		candidates = append(candidates, spot)
+	} else if size.StockShort != nil {
+		candidates = append(candidates, s.openStockShort(sec, size, thesis, stress))
 	}
 	one := s.openPerp(sec, size, thesis, side, stress, 1)
 	candidates = append(candidates, s.comparePerpWithSpot(one, spot))
@@ -228,6 +234,10 @@ func (s Study) openPerp(sec security, size size, thesis Thesis, side string, str
 	required := new(big.Rat).Add(marginUpper, expense)
 	c.RequiredCapitalUSD = usd(required, true)
 	c.MarginHeadroomUSD = usd(headroom, false)
+	liquidationRejection := ""
+	if side == "PERP_SHORT" && quote.PhoenixLiquidation != nil {
+		c.Liquidation, liquidationRejection = quote.estimateShortLiquidation(c.notional, leverage, stressCost, stress)
+	}
 	switch {
 	case c.notional.Cmp(s.Policy.MaxNotional.Rat) > 0 || loss.Cmp(s.Account.RemainingStressBudget.Rat) > 0:
 		return c.rejected("position_risk_limit")
@@ -235,6 +245,8 @@ func (s Study) openPerp(sec security, size size, thesis Thesis, side string, str
 		return c.rejected("insufficient_stress_margin_headroom")
 	case c.Status != "eligible":
 		return c
+	case liquidationRejection != "":
+		return c.rejected(liquidationRejection)
 	case required.Cmp(s.Account.PerpCollateral.Rat) > 0:
 		return c.rejected("insufficient_perp_collateral")
 	case required.Cmp(s.Policy.MaxPerpCapital.Rat) > 0:
@@ -330,11 +342,12 @@ func compareCandidates(a, b Candidate) int {
 	return a.Leverage - b.Leverage
 }
 
-func bestCandidate(candidates []Candidate, maxLeverage int) *Candidate {
+func bestCandidate(candidates []Candidate, maxLeverage int, includeStockShort bool) *Candidate {
 	var best *Candidate
 	for i := range candidates {
 		c := &candidates[i]
-		if c.Status != "eligible" || c.Leverage > maxLeverage {
+		if c.Status != "eligible" || c.Leverage > maxLeverage ||
+			(!includeStockShort && c.Action == stockShortAction) {
 			continue
 		}
 		if best == nil || c.value.Cmp(best.value) > 0 ||
@@ -346,6 +359,9 @@ func bestCandidate(candidates []Candidate, maxLeverage int) *Candidate {
 }
 
 func preferredOnTie(a, b *Candidate) bool {
+	if aStock, bStock := a.Action == stockShortAction, b.Action == stockShortAction; aStock != bStock {
+		return !aStock
+	}
 	if a.Leverage != b.Leverage {
 		return a.Leverage < b.Leverage
 	}

@@ -10,6 +10,7 @@ import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from secrets import token_hex
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TRADING_TESTDATA = ROOT / "services/trading-api/tests/testdata"
 HTTP = build_opener(ProxyHandler({}))
 JOBS = "/v1/research/jobs"
+PAPER_API_TOKEN = token_hex(32)
 
 
 def checked(condition, message):
@@ -27,7 +29,10 @@ def checked(condition, message):
 
 def request(origin, path, expected, body=None, *, timeout=3):
     payload = json.dumps(body).encode() if body is not None else None
-    req = Request(origin + path, payload, {"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if path.startswith("/v1/paper/"):
+        headers["Authorization"] = "Bearer " + PAPER_API_TOKEN
+    req = Request(origin + path, payload, headers)
     try:
         with HTTP.open(req, timeout=timeout) as response:
             status, raw = response.status, response.read()
@@ -246,6 +251,9 @@ def main():
         "COMPOSE_PROFILES": "",
         "OPENAI_API_KEY": "",
         "TRADINGBOT_CONTROL_PORT": str(free_port()),
+        "TRADINGBOT_PAPER_API_TOKEN": PAPER_API_TOKEN,
+        "TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN": token_hex(32),
+        "TRADINGBOT_RESEARCH_WORKER_TOKEN": token_hex(32),
         "TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256": hashlib.sha256(registry.read_bytes()).hexdigest(),
     }
     images = {
@@ -316,6 +324,17 @@ def main():
                 ("OPENAI_API_KEY" in worker["environment"]) == provider,
                 "unexpected provider key on the research worker",
             )
+            checked(
+                ("TRADINGBOT_RESEARCH_WORKER_TOKEN" in worker["environment"]) == provider,
+                "provider worker credential is not isolated to the provider overlay",
+            )
+            if provider:
+                api_env = config["services"]["trading-api"]["environment"]
+                checked(
+                    api_env["TRADINGBOT_RESEARCH_WORKER_TOKEN"] == worker["environment"]["TRADINGBOT_RESEARCH_WORKER_TOKEN"]
+                    and api_env["TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN"] != api_env["TRADINGBOT_RESEARCH_WORKER_TOKEN"],
+                    "provider overlay must configure separate research scheduler and worker roles",
+                )
             checked(
                 worker["environment"]["TRADINGBOT_RESEARCH_ARCHIVE_ROOT"] == "/archive",
                 "unexpected default archive root on the research worker",

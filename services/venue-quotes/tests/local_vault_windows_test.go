@@ -2,6 +2,7 @@ package tests
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"tradingbot/venue-quotes/internal/jupiter_signing"
 	"tradingbot/venue-quotes/internal/local_signer_keys"
 )
 
@@ -51,6 +53,24 @@ func TestLocalVaultCommand_Success(t *testing.T) {
 	t.Run("duplicate_vault", func(t *testing.T) {
 		if _, err := runCommand(t, binary, nil, "--init-local-vault", path, signerID, callerID); err == nil {
 			t.Fatal("repeated initialization replaced the existing vault")
+		}
+	})
+	t.Run("budget_migration", func(t *testing.T) {
+		if _, err := jupiter_signing.OpenLocalBudget(t.Context(), path); err != nil {
+			t.Fatalf("new vault missing budget journal: %v", err)
+		}
+		if _, err := runCommand(t, binary, nil, "--init-local-budget", path, signerID, callerID); err == nil {
+			t.Fatal("existing journal was initialized again")
+		}
+		legacy := t.TempDir()
+		if _, err := jupiter_signing.OpenLocalBudget(t.Context(), legacy); !errors.Is(err, jupiter_signing.ErrAutomationBudget) {
+			t.Fatalf("missing journal opened: %v", err)
+		}
+		if output, err := runCommand(t, binary, nil, "--init-local-budget", legacy, signerID, callerID); err != nil {
+			t.Fatalf("budget migration: %v: %s", err, output)
+		}
+		if _, err := jupiter_signing.OpenLocalBudget(t.Context(), legacy); err != nil {
+			t.Fatalf("migrated journal could not be opened: %v", err)
 		}
 	})
 	t.Run("invalid_executor_key", func(t *testing.T) {

@@ -136,6 +136,23 @@ def _provider_login() -> int:
     ).returncode
 
 
+def _worker_token() -> str | None:
+    token = os.getenv("TRADINGBOT_RESEARCH_WORKER_TOKEN")
+    path = os.getenv("TRADINGBOT_RESEARCH_WORKER_TOKEN_FILE")
+    if not path:
+        return token
+    if token:
+        raise ValueError("Configure one source for the research worker token")
+    with Path(path).open("rb") as source:
+        raw = source.read(67)
+    if len(raw) > 66:
+        raise ValueError("Invalid research worker token file")
+    token = raw.removesuffix(b"\n").removesuffix(b"\r").decode("ascii")
+    if not token:
+        raise ValueError("Invalid research worker token file")
+    return token
+
+
 def _serve_worker(args) -> None:
     import logging
     import signal
@@ -165,7 +182,7 @@ def _serve_worker(args) -> None:
             archive_root=args.archive_root,
             identity_registry=registry,
             provider_config=provider_config,
-            worker_token=os.getenv("TRADINGBOT_RESEARCH_WORKER_TOKEN"),
+            worker_token=_worker_token(),
         )
     finally:
         for signum, handler in handlers.items():
@@ -178,7 +195,7 @@ def main(argv=None) -> int:
     schema = commands.add_parser("schema", help="Export the exact research JSON contract")
     schema.add_argument("--output", type=Path, required=True)
     schema.add_argument(
-        "--document", choices=("decision-batch", "llm-usage", "perp-screen"),
+        "--document", choices=("decision-batch", "llm-usage", "perp-screen", "short-signal"),
         default="decision-batch",
     )
     commands.add_parser("doctor", help="Verify the pinned worker without credentials")
@@ -298,6 +315,10 @@ def main(argv=None) -> int:
     equity.add_argument("--config", type=Path)
     equity.add_argument("--usage-output", type=Path)
     equity.add_argument("--output", type=Path, required=True)
+    equity.add_argument(
+        "--recommend-route", action="store_true",
+        help="Evaluate the saved forecasts with equity-route and include a research short signal when selected",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "schema":
@@ -307,6 +328,10 @@ def main(argv=None) -> int:
                 from tradingbot.perp_research import PerpScreen
 
                 document = PerpScreen
+            elif args.document == "short-signal":
+                from tradingbot.equity_thesis import ShortSignal
+
+                document = ShortSignal
             else:
                 document = LLMUsageReport if args.document == "llm-usage" else DecisionBatch
             args.output.parent.mkdir(parents=True, exist_ok=True)

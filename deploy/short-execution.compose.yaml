@@ -1,0 +1,12 @@
+services:
+  short-execution:
+    build:
+      context: ../services/short-execution
+    command: ["--listen", "0.0.0.0:8085"]
+    environment:
+      TRADINGBOT_SHORTS_ENABLED: "${TRADINGBOT_SHORTS_ENABLED:-false}"
+    ports:
+      - "127.0.0.1:${TRADINGBOT_SHORTS_PORT:-8085}:8085"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
