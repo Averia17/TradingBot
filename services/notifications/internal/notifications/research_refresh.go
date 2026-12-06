@@ -25,6 +25,7 @@ const (
 var (
 	researchUUID                = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
 	errResearchInputUnavailable = errors.New("current TradingAgents inputs are unavailable")
+	errWatchlistRefreshPending  = errors.New("TradingAgents job for a previous watchlist is active")
 	errResearchJobNotFound      = errors.New("TradingAgents job not found")
 	errInvalidResearchRefresh   = errors.New("TradingAgents refresh response was invalid")
 )
@@ -56,7 +57,7 @@ func (c *PortfolioCommands) refreshEnabled() bool {
 }
 
 func researchRefreshButton() telegramButton {
-	return telegramButton{"Запустить анализ TradingAgents", researchRefreshCallback}
+	return telegramButton{Text: "Запустить анализ TradingAgents", CallbackData: researchRefreshCallback}
 }
 
 func (c *PortfolioCommands) portfolioResearchButton() telegramButton {
@@ -66,16 +67,22 @@ func (c *PortfolioCommands) portfolioResearchButton() telegramButton {
 	return researchOpenButton()
 }
 
-func (c *PortfolioCommands) startResearch(ctx context.Context, event string) error {
+func (c *PortfolioCommands) researchRequestID(event string) string {
 	// UUID derived from the exact Telegram message or callback makes redelivery
 	// safe even after this process has restarted.
 	sum := sha256.Sum256([]byte(fmt.Sprintf("telegram-research:%s:%d:%d:%s", c.telegram.botID, c.ownerID, c.telegram.chatID, event)))
 	sum[6] = (sum[6] & 0x0f) | 0x40
 	sum[8] = (sum[8] & 0x3f) | 0x80
-	requestID := fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
-	job, err := c.research.requestRefresh(ctx, http.MethodPost, "", requestID)
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+func (c *PortfolioCommands) startResearch(ctx context.Context, event string) error {
+	job, err := c.research.requestRefresh(ctx, http.MethodPost, "", c.researchRequestID(event))
 	if errors.Is(err, errResearchInputUnavailable) {
 		return c.telegram.Send(ctx, "Актуальные данные для запуска TradingAgents пока недоступны.")
+	}
+	if errors.Is(err, errWatchlistRefreshPending) {
+		return c.telegram.Send(ctx, "TradingAgents ещё анализирует предыдущий список бумаг. После завершения запустите /research снова.")
 	}
 	if err != nil {
 		slog.Warn("TradingAgents refresh was not confirmed", "error", err)
@@ -118,7 +125,7 @@ func (c *researchClient) requestRefresh(ctx context.Context, method, jobID, requ
 		var failure struct {
 			Code string `json:"error"`
 		}
-		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusNotFound {
+		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict {
 			raw, err := readBoundedBody(resp.Body, 4<<10)
 			if err == nil && json.Unmarshal(raw, &failure) == nil {
 				if resp.StatusCode == http.StatusServiceUnavailable && failure.Code == "research_input_unavailable" {
@@ -126,6 +133,9 @@ func (c *researchClient) requestRefresh(ctx context.Context, method, jobID, requ
 				}
 				if resp.StatusCode == http.StatusNotFound && failure.Code == "refresh_job_not_found" {
 					return researchRefreshJob{}, errResearchJobNotFound
+				}
+				if resp.StatusCode == http.StatusConflict && failure.Code == "watchlist_refresh_pending" {
+					return researchRefreshJob{}, errWatchlistRefreshPending
 				}
 			}
 		}
@@ -202,7 +212,7 @@ func (c *PortfolioCommands) sendRefreshJob(ctx context.Context, job researchRefr
 }
 
 func (c *PortfolioCommands) sendRefreshStatus(ctx context.Context, jobID, message string) error {
-	keyboard := &telegramKeyboard{Rows: [][]telegramButton{{{"Проверить статус", "research:job:" + jobID}}}}
+	keyboard := &telegramKeyboard{Rows: [][]telegramButton{{{Text: "Проверить статус", CallbackData: "research:job:" + jobID}}}}
 	return c.telegram.sendMessage(ctx, message, keyboard)
 }
 

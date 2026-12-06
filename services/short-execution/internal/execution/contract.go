@@ -25,6 +25,7 @@ var (
 	ErrInvalid    = errors.New("invalid live short intent")
 	amountPattern = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,8})?$`)
 	idPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$`)
+	marketPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$`)
 	symbolPattern = regexp.MustCompile(`^[A-Z][A-Z0-9.\-]{0,15}$`)
 	digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
@@ -68,10 +69,10 @@ func (i Intent) hasWireFields(raw []byte) bool {
 	return true
 }
 
-func (i Intent) validate(now time.Time) error {
+func (i Intent) Validate(now time.Time) error {
 	quantity, price, collateral := Amount(i.Quantity), Amount(i.LimitPriceUSD), Amount(i.CollateralUSDC)
 	if i.Version != Version || i.Mode != "live" || !idPattern.MatchString(i.ID) ||
-		!idPattern.MatchString(i.Venue) || !idPattern.MatchString(i.MarketID) ||
+		!idPattern.MatchString(i.Venue) || !marketPattern.MatchString(i.MarketID) ||
 		!symbolPattern.MatchString(i.Symbol) || quantity == nil || price == nil || collateral == nil ||
 		quantity.Sign() <= 0 || price.Sign() <= 0 ||
 		!i.ExpiresAt.After(now) || i.ExpiresAt.Sub(now) > 5*time.Minute {
@@ -93,14 +94,11 @@ func (i Intent) validate(now time.Time) error {
 }
 
 type Prepared struct {
-	Intent               Intent    `json:"intent"`
-	MessageBase64        string    `json:"message_base64"`
-	MessageSHA256        string    `json:"message_sha256"`
-	ExpiresAt            time.Time `json:"expires_at"`
-	LiquidationPriceUSD  string    `json:"estimated_liquidation_price_usd,omitempty"`
-	NetworkFeeLamports   uint64    `json:"network_fee_lamports"`
-	BlockhashSlot        uint64    `json:"blockhash_slot,omitempty"`
-	LastValidBlockHeight uint64    `json:"last_valid_block_height,omitempty"`
+	Intent              Intent    `json:"intent"`
+	MessageBase64       string    `json:"message_base64"`
+	MessageSHA256       string    `json:"message_sha256"`
+	ExpiresAt           time.Time `json:"expires_at"`
+	LiquidationPriceUSD string    `json:"estimated_liquidation_price_usd,omitempty"`
 }
 
 type Signed struct {
@@ -117,12 +115,15 @@ type Fill struct {
 }
 
 type Reconciliation struct {
-	Signature           string `json:"signature"`
-	Finalized           bool   `json:"finalized"`
-	Failed              bool   `json:"failed"`
-	Expired             bool   `json:"expired_without_confirmation,omitempty"`
-	ObservedBlockHeight uint64 `json:"observed_block_height,omitempty"`
-	Fills               []Fill `json:"fills,omitempty"`
+	Signature string `json:"signature"`
+	Finalized bool   `json:"finalized"`
+	Failed    bool   `json:"failed"`
+	Fills     []Fill `json:"fills,omitempty"`
+}
+
+type Submission struct {
+	OrderID  string
+	Rejected bool
 }
 
 // Adapter is the sole source of unsigned venue messages and final execution evidence.
@@ -132,8 +133,8 @@ type Adapter interface {
 	Prepare(context.Context, Intent) (Prepared, error)
 	VerifySigned(Prepared, string) (Signed, error)
 	Recheck(context.Context, Prepared) error
-	Broadcast(context.Context, Signed) error
-	Reconcile(context.Context, Prepared, string) (Reconciliation, error)
+	Broadcast(context.Context, Signed) (Submission, error)
+	Reconcile(context.Context, Prepared, string, string) (Reconciliation, error)
 }
 
 func Amount(raw string) *big.Rat {

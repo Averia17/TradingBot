@@ -33,6 +33,7 @@ type portfolioRefreshStore interface {
 // Accounts. None of these fields are accepted from the Telegram caller.
 type PortfolioRefreshInput struct {
 	Portfolio             contract.Portfolio
+	WatchlistRevision     int64
 	MarketAsOf            time.Time
 	PolicyVersion         string
 	StrategyProfile       contract.ResearchStrategyProfile
@@ -145,6 +146,8 @@ func (h *PortfolioRefresher) Start(ctx context.Context, requestID string) (jobs.
 
 func writePortfolioRefreshError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, jobs.ErrWatchlistRefreshPending):
+		writeError(w, http.StatusConflict, "watchlist_refresh_pending")
 	case errors.Is(err, jobs.ErrConflict):
 		writeError(w, http.StatusConflict, "refresh_conflict")
 	case errors.Is(err, jobs.ErrAdmissionDeadline):
@@ -189,7 +192,8 @@ func buildPortfolioRefreshJob(registry string, prepared PortfolioRefreshInput) (
 		return jobs.RefreshInput{}, errors.New("invalid prepared refresh job")
 	}
 	return jobs.RefreshInput{CreateJob: jobs.CreateJob{ID: id, Request: payload,
-		SnapshotID: prepared.Portfolio.ID, Snapshot: snapshot}, MarketAsOf: prepared.MarketAsOf}, nil
+		SnapshotID: prepared.Portfolio.ID, Snapshot: snapshot}, MarketAsOf: prepared.MarketAsOf,
+		WatchlistRevision: prepared.WatchlistRevision}, nil
 }
 
 func (h *PortfolioRefresher) status(w http.ResponseWriter, r *http.Request) {

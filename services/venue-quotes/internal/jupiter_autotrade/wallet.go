@@ -2,7 +2,9 @@ package jupiter_autotrade
 
 import (
 	"context"
+	"slices"
 	"strconv"
+	"time"
 
 	solana "github.com/solana-foundation/solana-go/v2"
 
@@ -24,6 +26,42 @@ func ReadWallet(ctx context.Context, client *solana_balance.Client) (Wallet, err
 // WalletFromSnapshot projects only the verified route's canonical accounts.
 // Other funded accounts of these mints make this partial view ambiguous.
 func WalletFromSnapshot(snapshot solana_balance.Snapshot) (Wallet, error) {
+	return walletForMint(snapshot, NVDAxMint)
+}
+
+// SelectWallet reviews an existing position first. A flat wallet rotates
+// between approved assets, with one decision and one journal per owner.
+func SelectWallet(snapshot solana_balance.Snapshot, mints []string, slot time.Time) (Wallet, error) {
+	if len(mints) == 0 || slot.IsZero() || slot.Unix() < 0 {
+		return Wallet{}, ErrWalletNotReady
+	}
+	next := int((slot.Unix() / int64(time.Hour/time.Second)) % int64(len(mints)))
+	var selected, held Wallet
+	for index, mint := range mints {
+		if !solana_balance.IsXStockMint(mint) || slices.Contains(mints[:index], mint) {
+			return Wallet{}, ErrWalletNotReady
+		}
+		wallet, err := walletForMint(snapshot, mint)
+		if err != nil {
+			return Wallet{}, err
+		}
+		if wallet.NVDAx != 0 {
+			if held.AssetMint != "" {
+				return Wallet{}, ErrWalletNotReady
+			}
+			held = wallet
+		}
+		if index == next {
+			selected = wallet
+		}
+	}
+	if held.AssetMint != "" {
+		return held, nil
+	}
+	return selected, nil
+}
+
+func walletForMint(snapshot solana_balance.Snapshot, mint string) (Wallet, error) {
 	owner, err := solana.PublicKeyFromBase58(snapshot.Owner)
 	if err != nil || snapshot.Network != quotes.SolanaMainnet || snapshot.Commitment != "finalized" {
 		return Wallet{}, ErrWalletNotReady
@@ -36,11 +74,11 @@ func WalletFromSnapshot(snapshot solana_balance.Snapshot) (Wallet, error) {
 	if !ok {
 		return Wallet{}, ErrWalletNotReady
 	}
-	nvda, nvdaSlot, ok := canonicalAmount(snapshot, owner, NVDAxMint, solana.Token2022ProgramID, 8)
+	nvda, nvdaSlot, ok := canonicalAmount(snapshot, owner, mint, solana.Token2022ProgramID, 8)
 	if !ok {
 		return Wallet{}, ErrWalletNotReady
 	}
-	wallet := Wallet{Owner: snapshot.Owner, ObservedAt: snapshot.ObservedAt, SOL: native, SOLSlot: snapshot.Native.Slot,
+	wallet := Wallet{Owner: snapshot.Owner, AssetMint: mint, ObservedAt: snapshot.ObservedAt, SOL: native, SOLSlot: snapshot.Native.Slot,
 		USDC: usdc, USDCTokenSlot: usdcSlot, NVDAx: nvda, NVDAxTokenSlot: nvdaSlot}
 	wallet.SnapshotSHA256 = walletFingerprint(wallet)
 	return wallet, nil

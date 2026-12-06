@@ -18,8 +18,8 @@ import (
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
-// NVDAxCLMMProfile pins a single authorized account and lookup layout, the
-// observed Token-2022 mint configuration and the owner's compute ceilings.
+// NVDAxCLMMProfile pins a direct xStock pool, account layout, Token-2022 mint
+// configuration and compute ceilings. Its original wire name is retained.
 type NVDAxCLMMProfile struct {
 	// The zero value means legacy Route and preserves existing signed hashes.
 	RouteInstructionFormat string                                   `json:"route_instruction_format,omitempty"`
@@ -27,6 +27,7 @@ type NVDAxCLMMProfile struct {
 	MintDataSHA256         string                                   `json:"mint_data_sha256"`
 	LoadedAddresses        solana_balance.SettlementLoadedAddresses `json:"loaded_addresses"`
 	ComputeBudgetCaps      ComputeBudgetCaps                        `json:"compute_budget_caps"`
+	Pool                   string                                   `json:"pool,omitempty"`
 }
 
 // NVDAxRouteV2Format explicitly opts a signed CLMM profile into RouteV2.
@@ -39,7 +40,7 @@ var (
 	nvdaCLMMRouteV2Plan          = [...]byte{1, 0, 0, 0, 40, 0x10, 0x27, 0, 1}
 )
 
-type nvdaSigningChain interface {
+type xStockSigningChain interface {
 	SigningPreflight
 	ResolveLookupTables(context.Context, solana.Message) (solana_balance.LookupTableResolution, error)
 	XStockTransferPolicy(context.Context, string) (solana_balance.XStockTransferPolicy, error)
@@ -64,14 +65,14 @@ func NVDAxMessageLayoutSHA256(message solana.Message) (string, error) {
 	return hex.EncodeToString(digest[:]), nil
 }
 
-func verifyNVDAxForSigning(ctx context.Context, chain nvdaSigningChain, prepared jupiter.PreparedSwap, policy RoutePolicy, now time.Time) (VerifiedSwap, error) {
+func verifyXStockForSigning(ctx context.Context, chain xStockSigningChain, prepared jupiter.PreparedSwap, policy RoutePolicy, now time.Time) (VerifiedSwap, error) {
 	inputAmount, quoted, floor, err := verifyTerms(prepared, policy, now)
 	if err != nil {
 		return VerifiedSwap{}, err
 	}
-	if prepared.AssetMint != solana_balance.XStockNVDAMint ||
+	if !solana_balance.IsXStockMint(prepared.AssetMint) ||
 		!((prepared.Side == "BUY" && policy.OutputDecimals == 8) || (prepared.Side == "SELL" && policy.InputDecimals == 8)) {
-		return VerifiedSwap{}, errors.New("only the NVDAx and native USDC CLMM pair is supported")
+		return VerifiedSwap{}, errors.New("only a registered xStock and native USDC CLMM pair is supported")
 	}
 	tx, raw, err := decodeUnsignedV0(prepared.TransactionBase64, true)
 	if err != nil {
@@ -86,22 +87,26 @@ func verifyNVDAxForSigning(ctx context.Context, chain nvdaSigningChain, prepared
 		len(message.AddressTableLookups) != 1 ||
 		(policy.ExecutionTransport == "" && message.AddressTableLookups[0].AccountKey != nvdaCLMMTable) ||
 		!samePublicKeys(message.AccountKeys, policy.AccountKeys) || message.AccountKeys[0].String() != policy.Owner {
-		return VerifiedSwap{}, errors.New("NVDAx message differs from the authorized account layout")
+		return VerifiedSwap{}, errors.New("xStock message differs from the authorized account layout")
 	}
 	if len(message.Instructions) != 3 {
-		return VerifiedSwap{}, errors.New("unexpected instructions in NVDAx transaction")
+		return VerifiedSwap{}, errors.New("unexpected instructions in xStock transaction")
 	}
 	budget, err := EvaluateComputeBudget(message, profile.ComputeBudgetCaps)
 	maxFee, _ := quotes.PositiveAmount(policy.MaximumFeeLamports)
-	if err != nil || maxFee < nvdaCLMMBaseFeeLamports || budget.PriorityFeeLamports > maxFee-nvdaCLMMBaseFeeLamports ||
+	if errors.Is(err, ErrExecutionFeeLimit) || maxFee < nvdaCLMMBaseFeeLamports ||
+		err == nil && budget.PriorityFeeLamports > maxFee-nvdaCLMMBaseFeeLamports {
+		return VerifiedSwap{}, ErrExecutionFeeLimit
+	}
+	if err != nil ||
 		prepared.SignatureFeeLamports != strconv.Itoa(nvdaCLMMBaseFeeLamports) ||
 		prepared.PriorityFeeLamports != strconv.FormatUint(budget.PriorityFeeLamports, 10) {
-		return VerifiedSwap{}, errors.New("NVDAx compute and base fees differ from the authorized quote")
+		return VerifiedSwap{}, errors.New("xStock compute and base fees differ from the authorized quote")
 	}
 	route := message.Instructions[2]
 	if !matchesNVDAxInstruction(route.Data, profile.RouteInstructionFormat, inputAmount, quoted, prepared.SlippageBPS) ||
 		!slices.Equal(route.Accounts, policy.InstructionAccounts) {
-		return VerifiedSwap{}, errors.New("NVDAx instruction differs from its approved swap and amounts")
+		return VerifiedSwap{}, errors.New("xStock instruction differs from its approved swap and amounts")
 	}
 	resolved, err := chain.ResolveLookupTables(ctx, message)
 	if err != nil {
@@ -109,19 +114,23 @@ func verifyNVDAxForSigning(ctx context.Context, chain nvdaSigningChain, prepared
 	}
 	if !samePublicKeys(resolved.Writable, profile.LoadedAddresses.Writable) ||
 		!samePublicKeys(resolved.Readonly, profile.LoadedAddresses.Readonly) {
-		return VerifiedSwap{}, errors.New("NVDAx lookup-table addresses changed")
+		return VerifiedSwap{}, errors.New("xStock lookup-table addresses changed")
 	}
-	input, output, err := checkNVDAxCLMMAccounts(message, resolved, policy, prepared.Side)
+	pool, err := xStockCLMMPool(ctx, chain, prepared.AssetMint, policy)
 	if err != nil {
 		return VerifiedSwap{}, err
 	}
-	mint, err := chain.XStockTransferPolicy(ctx, solana_balance.XStockNVDAMint)
+	input, output, err := checkXStockCLMMAccounts(message, resolved, policy, prepared.Side, solana.MustPublicKeyFromBase58(prepared.AssetMint), pool)
+	if err != nil {
+		return VerifiedSwap{}, err
+	}
+	mint, err := chain.XStockTransferPolicy(ctx, prepared.AssetMint)
 	if err != nil {
 		return VerifiedSwap{}, err
 	}
 	if mint.MintDataSHA256 != profile.MintDataSHA256 || mint.Permissions.Paused ||
 		mint.Permissions.TransferHookProgram != nil || mint.Permissions.DefaultAccountState != "initialized" {
-		return VerifiedSwap{}, errors.New("NVDAx mint permissions or transfers differ from the authorized state")
+		return VerifiedSwap{}, errors.New("xStock mint permissions or transfers differ from the authorized state")
 	}
 	return VerifiedSwap{
 		unsigned: raw, owner: policy.Owner,
@@ -167,11 +176,30 @@ func samePublicKeys(actual solana.PublicKeySlice, expected []string) bool {
 	return true
 }
 
-func checkNVDAxCLMMAccounts(message solana.Message, resolved solana_balance.LookupTableResolution, policy RoutePolicy, side string) (solana.PublicKey, solana.PublicKey, error) {
-	invalid := errors.New("unexpected NVDAx wallet, program, vault or tick account roles")
-	inMint, outMint := nvdaCLMMUSDC, nvdaCLMMMint
+func xStockCLMMPool(ctx context.Context, chain xStockSigningChain, mint string, policy RoutePolicy) (solana_balance.RaydiumCLMMPool, error) {
+	if policy.NVDAxCLMM.Pool == "" && mint == solana_balance.XStockNVDAMint {
+		return solana_balance.RaydiumCLMMPool{
+			Pool: nvdaCLMMWritable[0], Config: nvdaCLMMReadonly[5],
+			USDVault: nvdaCLMMWritable[1], XStockVault: nvdaCLMMWritable[4],
+			Observation: nvdaCLMMWritable[3], Bitmap: nvdaCLMMWritable[2],
+		}, nil
+	}
+	reader, ok := chain.(interface {
+		RaydiumCLMMPool(context.Context, string, string) (solana_balance.RaydiumCLMMPool, error)
+	})
+	if !ok || policy.NVDAxCLMM.Pool == "" || policy.ExecutionTransport != jupiter.SolanaRPCTransport {
+		return solana_balance.RaydiumCLMMPool{}, errors.New("xStock signing requires a pinned direct Raydium pool")
+	}
+	return reader.RaydiumCLMMPool(ctx, policy.NVDAxCLMM.Pool, mint)
+}
+
+func checkXStockCLMMAccounts(message solana.Message, resolved solana_balance.LookupTableResolution, policy RoutePolicy, side string,
+	stock solana.PublicKey, pool solana_balance.RaydiumCLMMPool,
+) (solana.PublicKey, solana.PublicKey, error) {
+	invalid := errors.New("unexpected xStock wallet, program, vault or tick account roles")
+	inMint, outMint := nvdaCLMMUSDC, stock
 	inProgram, outProgram := solana.TokenProgramID, solana.Token2022ProgramID
-	inVault, outVault := nvdaCLMMWritable[1], nvdaCLMMWritable[4]
+	inVault, outVault := pool.USDVault, pool.XStockVault
 	if side == "SELL" {
 		inMint, outMint = outMint, inMint
 		inProgram, outProgram = outProgram, inProgram
@@ -203,8 +231,8 @@ func checkNVDAxCLMMAccounts(message solana.Message, resolved solana_balance.Look
 	}
 	// Both Jupiter methods use the same named Raydium SwapV2 CPI roles.
 	roles = append(roles, []role{
-		{nvdaCLMMProgram, false}, {owner, true}, {nvdaCLMMReadonly[5], false}, {nvdaCLMMWritable[0], true},
-		{input, true}, {output, true}, {inVault, true}, {outVault, true}, {nvdaCLMMWritable[3], true},
+		{nvdaCLMMProgram, false}, {owner, true}, {pool.Config, false}, {pool.Pool, true},
+		{input, true}, {output, true}, {inVault, true}, {outVault, true}, {pool.Observation, true},
 		{solana.TokenProgramID, false}, {solana.Token2022ProgramID, false}, {solana.MemoProgramID, false},
 		{inMint, false}, {outMint, false},
 	}...)
@@ -243,7 +271,7 @@ func checkNVDAxCLMMAccounts(message solana.Message, resolved solana_balance.Look
 			return solana.PublicKey{}, solana.PublicKey{}, invalid
 		}
 		seen[keys[i]] = true
-		if keys[i] != nvdaCLMMWritable[2] {
+		if keys[i] != pool.Bitmap {
 			ticks++
 		}
 	}

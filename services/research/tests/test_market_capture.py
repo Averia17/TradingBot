@@ -63,13 +63,21 @@ def source(monkeypatch):
         def get_history_metadata(self):
             return deepcopy(metadata)
 
-    def ticker(symbol):
-        assert symbol == "NVDA"
+    def ticker(_symbol):
         return Ticker()
 
     monkeypatch.setattr(market_capture, "datetime", FixedClock)
     monkeypatch.setattr(market_capture.yf, "Ticker", ticker)
     return history, metadata, calls
+
+
+def test_capture_normalizes_berkshire_class_b_for_yahoo(source):
+    _, metadata, _ = source
+    metadata["symbol"] = "BRK-B"
+    price, technical = market_capture.capture_market("BRK.B")
+    for record in (price, technical):
+        assert record.symbol == "BRK.B"
+        assert record.payload["source_url"] == "https://finance.yahoo.com/quote/BRK-B/history/"
 
 
 def test_capture_uses_completed_history_and_exact_source_timestamps(source):

@@ -17,6 +17,7 @@ import (
 	"tradingbot/trading-api/internal/accounts_http"
 	"tradingbot/trading-api/internal/jobs"
 	"tradingbot/trading-api/internal/jobs_http"
+	"tradingbot/trading-api/internal/operation_alert"
 	"tradingbot/trading-api/internal/paper_check"
 	"tradingbot/trading-api/internal/trading_api"
 )
@@ -116,13 +117,23 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, allo
 		if store == nil {
 			return errors.New("Telegram research requires research job storage")
 		}
-		report, err := trading_api.NewPortfolioResearchHandler(reportAccount, identityRegistrySHA256, watchlist, store, paper)
+		report, err := trading_api.NewPortfolioResearchHandler(reportAccount, identityRegistrySHA256, store, paper)
 		if err != nil {
 			return err
 		}
+		seed, err := trading_api.ParsePortfolioResearchWatchlist(watchlist)
+		if err != nil {
+			return err
+		}
+		startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = store.SeedPortfolioWatchlist(startup, reportAccount, seed)
+		cancel()
+		if err != nil {
+			return errors.New("initialize portfolio research watchlist")
+		}
 		mux.Handle(trading_api.PortfolioResearchPath, report)
 	}
-	schedule, err := configurePortfolioRefresh(mux, reportAccount, watchlist, identityRegistrySHA256, maxResearchAge, store, paper)
+	schedule, err := configurePortfolioRefresh(mux, reportAccount, identityRegistrySHA256, maxResearchAge, store, paper)
 	if err != nil {
 		return err
 	}
@@ -132,7 +143,7 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, allo
 	}
 	defer listener.Close()
 	server := &http.Server{
-		Handler:           mux,
+		Handler:           trading_api.ObserveErrors(mux, operation_alert.Reporter("trading-api")),
 		ReadHeaderTimeout: 2 * time.Second,
 		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      10 * time.Second,

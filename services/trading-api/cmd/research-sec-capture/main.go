@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -39,6 +40,8 @@ var issuers = map[string]string{
 }
 
 var defaultResearchSymbols = strings.Join(slices.Sorted(maps.Keys(issuers)), ",")
+var symbolPattern = regexp.MustCompile(`^[A-Z][A-Z0-9.\-]{0,15}$`)
+var cikPattern = regexp.MustCompile(`^[0-9]{10}$`)
 
 type record struct {
 	Kind        string         `json:"kind"`
@@ -73,6 +76,16 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	agent := flags.String("user-agent", os.Getenv("TRADINGBOT_SEC_USER_AGENT"), "truthful SEC User-Agent identifying the requesting organization/contact")
 	path := flags.String("out", "", "new archive JSON file; omitted writes the archive to stdout")
 	cutoff := flags.String("as-of", "", "UTC cutoff in RFC3339; defaults to capture start")
+	configuredIssuers := maps.Clone(issuers)
+	explicit := make(map[string]bool)
+	flags.Func("issuer", "explicit SYMBOL=CIK from an owner-pinned registry (repeatable)", func(value string) error {
+		symbol, cik, found := strings.Cut(value, "=")
+		if !found || !symbolPattern.MatchString(symbol) || !cikPattern.MatchString(cik) || explicit[symbol] {
+			return errors.New("each issuer must specify a unique SYMBOL and a ten-digit CIK")
+		}
+		configuredIssuers[symbol], explicit[symbol] = cik, true
+		return nil
+	})
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -87,7 +100,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		asOf = parsed.UTC()
 	}
-	selected, err := parseSymbols(*symbols)
+	selected, err := parseSymbols(*symbols, configuredIssuers)
 	if err != nil {
 		return err
 	}
@@ -102,7 +115,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	source := collector{client: client, userAgent: *agent, dataRoot: "https://data.sec.gov", archiveRoot: "https://www.sec.gov", now: time.Now}
 	result := archive{Version: "0.1", Source: "local_archive", Records: []record{}}
 	for _, symbol := range selected {
-		rows, err := source.capture(ctx, symbol, asOf)
+		rows, err := source.capture(ctx, symbol, configuredIssuers[symbol], asOf)
 		if err != nil {
 			return fmt.Errorf("%s: %w", symbol, err)
 		}
@@ -130,12 +143,12 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	})
 }
 
-func parseSymbols(symbols string) ([]string, error) {
+func parseSymbols(symbols string, configuredIssuers map[string]string) ([]string, error) {
 	selected := strings.Split(symbols, ",")
 	seen := map[string]bool{}
 	for _, symbol := range selected {
-		if issuers[symbol] == "" || seen[symbol] {
-			return nil, fmt.Errorf("symbols must be unique members of %s", defaultResearchSymbols)
+		if configuredIssuers[symbol] == "" || seen[symbol] {
+			return nil, errors.New("symbols must be unique and have configured issuer CIKs")
 		}
 		seen[symbol] = true
 	}

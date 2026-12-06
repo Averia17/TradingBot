@@ -1,4 +1,4 @@
-// jupiter-phantom hosts one manually confirmed NVDAx round trip on loopback.
+// jupiter-phantom hosts one manually confirmed xStock round trip on loopback.
 package main
 
 import (
@@ -17,6 +17,7 @@ import (
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_phantom"
+	"tradingbot/venue-quotes/internal/jupiter_route_inspection"
 	"tradingbot/venue-quotes/internal/jupiter_signer_runtime"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
 	"tradingbot/venue-quotes/internal/solana_balance"
@@ -35,8 +36,8 @@ func start(ctx context.Context, args []string, getenv func(string) string) error
 	if len(args) == 0 {
 		return run(ctx, getenv, false, false)
 	}
-	if len(args) == 3 && args[0] == "--inspect-build-route" {
-		return inspectBuildRoute(ctx, getenv, args[1], args[2], os.Stdout)
+	if args[0] == "--inspect-build-route" {
+		return jupiter_route_inspection.Run(ctx, args[1:], getenv, os.Stdout)
 	}
 	if len(args) == 1 {
 		switch args[0] {
@@ -46,12 +47,12 @@ func start(ctx context.Context, args []string, getenv func(string) string) error
 			return run(ctx, getenv, true, true)
 		case "--preflight":
 			owner := getenv("TRADINGBOT_JUPITER_WALLET")
-			return serve(ctx, func(host string) (http.Handler, error) {
+			return serve(ctx, "", func(host string) (http.Handler, error) {
 				return jupiter_phantom.NewPreflightHandler(owner, host)
 			})
 		}
 	}
-	return errors.New("usage: jupiter-phantom [--preflight|--manual-build|--check-manual-build|--inspect-build-route BUY|SELL RAW_AMOUNT]")
+	return errors.New("usage: jupiter-phantom [--preflight|--manual-build|--check-manual-build|--inspect-build-route BUY|SELL RAW_AMOUNT [ASSET_MINT POOL [MAX_ACCOUNTS]]]")
 }
 
 func run(ctx context.Context, getenv func(string) string, directRPC, checkOnly bool) error {
@@ -89,7 +90,11 @@ func run(ctx context.Context, getenv func(string) string, directRPC, checkOnly b
 	defer jupiterClient.CloseIdleConnections()
 	var market jupiter_phantom.Market = jupiterClient
 	if directRPC {
-		market, err = jupiter.NewBuildMarket(jupiterClient, chain)
+		if config.Buy.NVDAxCLMM == nil || config.Sell.NVDAxCLMM == nil {
+			return errors.New("Phantom requires verified direct CLMM profiles")
+		}
+		market, err = jupiter.NewBuildMarkets(jupiterClient, chain, config.Buy.OutputMint,
+			config.Buy.NVDAxCLMM.Pool, config.Sell.NVDAxCLMM.Pool, config.BuyMaxAccounts, config.SellMaxAccounts)
 		if err != nil {
 			return err
 		}
@@ -151,13 +156,25 @@ func run(ctx context.Context, getenv func(string) string, directRPC, checkOnly b
 		return errors.New("could not read finalized Phantom balances")
 	}
 	cancel()
-	return serve(ctx, func(host string) (http.Handler, error) {
+	origin := getenv("TRADINGBOT_JUPITER_PHANTOM_REVIEW_ORIGIN")
+	passwordDigest := getenv("TRADINGBOT_JUPITER_PHANTOM_REVIEW_PASSWORD_SHA256")
+	return serve(ctx, getenv("TRADINGBOT_JUPITER_PHANTOM_LISTEN"), func(host string) (http.Handler, error) {
+		if origin != "" || passwordDigest != "" {
+			return jupiter_phantom.NewPrivateReviewHandler(runner, host, origin, passwordDigest)
+		}
 		return jupiter_phantom.NewHandler(runner, host)
 	})
 }
 
-func serve(ctx context.Context, page func(string) (http.Handler, error)) error {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+func serve(ctx context.Context, address string, page func(string) (http.Handler, error)) error {
+	if address == "" {
+		address = "127.0.0.1:0"
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || host != "127.0.0.1" {
+		return errors.New("Phantom requires a numeric IPv4 loopback listener")
+	}
+	listener, err := net.Listen("tcp4", address)
 	if err != nil {
 		return err
 	}

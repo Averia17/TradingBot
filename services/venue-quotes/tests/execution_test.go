@@ -164,7 +164,8 @@ func TestDirectExecution_Success(t *testing.T) {
 			dsn := fixtureJournalURL(t)
 			swap := newExecutionSwap(t, true)
 			var sends atomic.Int32
-			rpc := mockRPC(t, swap.rpcResponse(t, new(atomic.Bool), false, func() string {
+			var finalized atomic.Bool
+			rpc := mockRPC(t, swap.rpcResponse(t, &finalized, false, func() string {
 				sends.Add(1)
 				if status == "accepted" {
 					return `"` + swap.signature + `"`
@@ -186,6 +187,14 @@ func TestDirectExecution_Success(t *testing.T) {
 				t.Fatalf("direct RPC sends = %d, want 1", sends.Load())
 			}
 			assertReplay(t, receipt, replay)
+			settlementPath := "/v1/swaps/attempts/" + swap.approval.IntentID + "/settlement"
+			expectCode(t, server, http.MethodGet, settlementPath, nil, true, http.StatusConflict, "swap_settlement_pending")
+			finalized.Store(true)
+			proof := adapterCall[solana_balance.Settlement](t, t.Context(), server, http.MethodGet, settlementPath, nil, true, http.StatusOK)
+			if proof.Signature != swap.signature || proof.InputAmount != "20" || proof.OutputAmount != "25" ||
+				proof.FeeLamports != "5000" || sends.Load() != 1 {
+				t.Fatalf("direct RPC settlement after restart = %+v, sends = %d", proof, sends.Load())
+			}
 		})
 	}
 }

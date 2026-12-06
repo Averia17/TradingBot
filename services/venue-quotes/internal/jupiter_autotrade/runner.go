@@ -11,6 +11,8 @@ import (
 
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/jupiter_execution"
+	"tradingbot/venue-quotes/internal/jupiter_signing"
+	"tradingbot/venue-quotes/internal/jupiter_verify"
 	"tradingbot/venue-quotes/internal/quotes"
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
@@ -46,8 +48,14 @@ type TradeExecutor interface {
 	Reconcile(context.Context, Trade, string) (string, error)
 }
 
+type reviewExecutor interface {
+	QuoteForReview(context.Context, Trade) (jupiter.PreparedSwap, error)
+	PrepareApproved(context.Context, Review) (jupiter_execution.Request, error)
+}
+
 type Wallet struct {
 	Owner          string
+	AssetMint      string
 	SnapshotSHA256 string
 	ObservedAt     time.Time
 	USDC           uint64
@@ -77,6 +85,9 @@ var ErrActionUnsupported = errors.New("research action is unsupported by the sig
 
 // ErrTradeRejected means the attempt was rejected before requesting any reservation or signature.
 var ErrTradeRejected = errors.New("trade rejected before reservation")
+var ErrExecutionCostLimit = errors.New("execution cost exceeds the research limit")
+var ErrExecutionCostUnavailable = errors.New("execution cost unavailable")
+var ErrReservationFunds = errors.New("wallet cannot reserve input and fee")
 
 type Runner struct {
 	owner    string
@@ -84,7 +95,17 @@ type Runner struct {
 	research Evaluate
 	store    Store
 	executor TradeExecutor
+	control  *Control
 	clock    func() time.Time
+	report   func(context.Context, string, string)
+}
+
+func (r *Runner) EnableControl(control *Control) error {
+	if _, ok := r.executor.(reviewExecutor); !ok || control == nil || r.owner != control.owner {
+		return ErrStoreInvalid
+	}
+	r.control = control
+	return nil
 }
 
 func NewRunner(owner string, wallet WalletReader, research Evaluate, store Store, executor TradeExecutor) (*Runner, error) {
@@ -94,6 +115,16 @@ func NewRunner(owner string, wallet WalletReader, research Evaluate, store Store
 	return &Runner{owner: owner, wallet: wallet, research: research, store: store, executor: executor, clock: time.Now}, nil
 }
 
+func (r *Runner) ReportFailures(report func(context.Context, string, string)) {
+	r.report = report
+}
+
+func (r *Runner) alert(ctx context.Context, code, reference string) {
+	if r.report != nil {
+		r.report(ctx, code, reference)
+	}
+}
+
 // Tick never starts a second candidate while a previous signature needs
 // reconciliation. The submission journal, rather than a cron retry, owns send.
 func (r *Runner) Tick(ctx context.Context, slot time.Time) (string, error) {
@@ -101,6 +132,27 @@ func (r *Runner) Tick(ctx context.Context, slot time.Time) (string, error) {
 		return "store_unavailable", err
 	} else if ok {
 		return r.reconcile(ctx, pending)
+	}
+	var mode TradeMode
+	if r.control != nil {
+		var err error
+		mode, err = r.control.Mode(ctx)
+		if err != nil {
+			return "control_unavailable", err
+		}
+		if !mode.Manual && !mode.Live {
+			return "disabled", nil
+		}
+		if mode.Manual {
+			review, err := r.control.Waiting(ctx)
+			if err != nil || review != nil {
+				return "awaiting_approval", err
+			}
+			approved, err := r.control.Approved(ctx)
+			if err != nil || approved != nil {
+				return "awaiting_dispatch", err
+			}
+		}
 	}
 	now := r.clock().UTC()
 	if slot.IsZero() || slot.Location() != time.UTC || !slot.Truncate(time.Minute).Equal(slot) || now.Before(slot) {
@@ -147,36 +199,107 @@ func (r *Runner) Tick(ctx context.Context, slot time.Time) (string, error) {
 		IntentID: occurrenceID(r.owner, signal.ID, "intent"), ReservationID: occurrenceID(r.owner, signal.ID, "reservation"),
 		ExpiresAt: signal.ExpiresAt.UTC().Truncate(time.Microsecond),
 	}
+	if r.control == nil {
+		return r.execute(ctx, trade, r.executor.Prepare)
+	}
+	if mode.Manual {
+		prepared, err := r.executor.(reviewExecutor).QuoteForReview(ctx, trade)
+		if errors.Is(err, ErrTradeRejected) {
+			r.alert(ctx, rejectionCode(err), trade.IntentID)
+			return "candidate_rejected", nil
+		}
+		if err == nil {
+			err = r.control.Stage(ctx, mode, trade, prepared)
+		}
+		if errors.Is(err, ErrReviewUnavailable) || errors.Is(err, ErrStoreConflict) {
+			return "review_unavailable", nil
+		}
+		return "awaiting_approval", err
+	}
+	return r.control.automatic(ctx, mode, func() (string, error) {
+		return r.execute(ctx, trade, r.executor.Prepare)
+	})
+}
+
+func (r *Runner) DispatchApproved(ctx context.Context, id string) (string, error) {
+	if r.control == nil {
+		return "control_unavailable", ErrStoreInvalid
+	}
+	status := "approval_unavailable"
+	err := r.control.Dispatch(ctx, id, func(ctx context.Context, review Review) (string, error) {
+		var err error
+		status, err = r.execute(ctx, review.Trade, func(ctx context.Context, _ Trade) (jupiter_execution.Request, error) {
+			return r.executor.(reviewExecutor).PrepareApproved(ctx, review)
+		})
+		return status, err
+	})
+	return status, err
+}
+
+func (r *Runner) execute(ctx context.Context, trade Trade, prepare func(context.Context, Trade) (jupiter_execution.Request, error)) (string, error) {
 	if claimed, err := r.store.Claim(ctx, trade); err != nil {
 		return "claim_unavailable", err
 	} else if !claimed {
 		return "already_claimed", nil
 	}
-	request, err := r.executor.Prepare(ctx, trade)
+	request, err := prepare(ctx, trade)
 	if errors.Is(err, ErrTradeRejected) {
-		if finishErr := r.store.Finish(ctx, trade, OutcomeCancelled); finishErr != nil {
+		finishErr := r.store.Finish(ctx, trade, OutcomeCancelled)
+		if finishErr != nil {
+			r.alert(ctx, "attempt_close_failed", trade.IntentID)
 			return "pending", finishErr
 		}
+		if errors.Is(err, ErrReviewPrice) {
+			return "price_limit_not_met", nil
+		}
+		r.alert(ctx, rejectionCode(err), trade.IntentID)
 		return "candidate_rejected", nil
 	}
 	if err != nil {
+		r.alert(ctx, "candidate_preparation_failed", trade.IntentID)
 		return "pending", err
 	}
 	signed, err := jupiter.ValidateSignedSwap(request.SignedTransaction, trade.Owner)
 	if err != nil {
+		r.alert(ctx, "invalid_signed_candidate", trade.IntentID)
 		return "pending", err
 	}
 	if err := r.store.RecordSignature(ctx, trade, signed.Signature); err != nil {
+		r.alert(ctx, "signature_journal_unavailable", trade.IntentID)
 		return "pending", err
 	}
 	if err := r.executor.Submit(ctx, request); err != nil {
+		r.alert(ctx, "submission_unknown", trade.IntentID)
 		return "pending", err
 	}
 	return r.reconcile(ctx, Attempt{Trade: trade, Signature: signed.Signature})
 }
 
+func rejectionCode(err error) string {
+	switch {
+	case errors.Is(err, jupiter_signing.ErrAutomationBudgetExhausted):
+		return "signing_budget_exhausted"
+	case errors.Is(err, jupiter_verify.ErrExecutionFeeLimit):
+		return "execution_fee_limit"
+	case errors.Is(err, ErrExecutionCostLimit):
+		return "execution_cost_limit"
+	case errors.Is(err, ErrExecutionCostUnavailable):
+		return "execution_cost_unavailable"
+	case errors.Is(err, ErrReservationFunds):
+		return "reservation_funds_insufficient"
+	default:
+		return "candidate_rejected"
+	}
+}
+
 func (r *Runner) reconcile(ctx context.Context, attempt Attempt) (string, error) {
-	return ReconcileAttempt(ctx, r.store, r.executor.Reconcile, attempt)
+	status, err := ReconcileAttempt(ctx, r.store, r.executor.Reconcile, attempt)
+	if status == OutcomeFailed {
+		r.alert(ctx, "execution_failed", attempt.IntentID)
+	} else if err != nil {
+		r.alert(ctx, "reconciliation_failed", attempt.IntentID)
+	}
+	return status, err
 }
 
 func ReconcileAttempt(ctx context.Context, store Store, reconcile func(context.Context, Trade, string) (string, error), attempt Attempt) (string, error) {
@@ -228,5 +351,8 @@ func occurrenceID(owner, decision, kind string) string {
 func walletFingerprint(wallet Wallet) string {
 	payload := "tradingbot/jupiter-autotrade-wallet/v1/" + wallet.Owner + "/" +
 		strconv.FormatUint(wallet.USDC, 10) + "/" + strconv.FormatUint(wallet.NVDAx, 10) + "/" + strconv.FormatUint(wallet.SOL, 10)
+	if wallet.AssetMint != "" && wallet.AssetMint != NVDAxMint {
+		payload += "/" + wallet.AssetMint
+	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
 }

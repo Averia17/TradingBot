@@ -24,7 +24,7 @@ const nvdaxMint = solana_balance.XStockNVDAMint
 
 var ErrStage = errors.New("manual swap action is not available in this stage")
 var ErrWallet = errors.New("connected wallet differs from the signed policy")
-var ErrWalletAccounts = errors.New("wallet lacks initialized USDC/NVDAx accounts or funds")
+var ErrWalletAccounts = errors.New("wallet lacks initialized swap accounts or funds")
 
 type Market interface {
 	PrepareSwap(context.Context, string, jupiter.SwapRequest) (jupiter.PreparedSwap, error)
@@ -56,15 +56,18 @@ type Runner struct {
 }
 
 type Config struct {
-	ID        RunIDs                     `json:"ids"`
-	BuyAmount string                     `json:"buy_amount"`
-	Buy       jupiter_verify.RoutePolicy `json:"buy_route"`
-	Sell      jupiter_verify.RoutePolicy `json:"sell_route"`
+	ID              RunIDs                     `json:"ids"`
+	BuyAmount       string                     `json:"buy_amount"`
+	Buy             jupiter_verify.RoutePolicy `json:"buy_route"`
+	Sell            jupiter_verify.RoutePolicy `json:"sell_route"`
+	BuyMaxAccounts  uint8                      `json:"buy_max_accounts,omitempty"`
+	SellMaxAccounts uint8                      `json:"sell_max_accounts,omitempty"`
 }
 
 type State struct {
 	Owner string                     `json:"owner"`
 	Phase string                     `json:"phase"`
+	Asset string                     `json:"asset,omitempty"`
 	Buy   *solana_balance.Settlement `json:"buy,omitempty"`
 	Sell  *solana_balance.Settlement `json:"sell,omitempty"`
 }
@@ -83,14 +86,15 @@ func NewRunner(ctx context.Context, runs *Postgres, accounts *jupiter_signing.Po
 ) (*Runner, error) {
 	if runs == nil || accounts == nil || market == nil || chain == nil || executor == nil || signer == nil ||
 		!validConfig(config, policy) {
-		return nil, errors.New("invalid NVDAx round trip configuration")
+		return nil, errors.New("invalid xStock round trip configuration")
 	}
 	run, err := runs.Start(ctx, config.ID)
 	if err != nil {
 		return nil, err
 	}
-	if run.Prepared != nil && run.Prepared.ExecutionTransport != config.Buy.ExecutionTransport {
-		return nil, errors.New("saved Phantom run uses another execution transport")
+	if run.Prepared != nil && (run.Prepared.ExecutionTransport != config.Buy.ExecutionTransport ||
+		run.Prepared.AssetMint != config.Buy.OutputMint) {
+		return nil, errors.New("saved Phantom run uses another asset or execution transport")
 	}
 	return &Runner{runs: runs, accounts: accounts, market: market, chain: chain,
 		executor: executor, signer: signer, config: config, policy: policy}, nil
@@ -98,9 +102,18 @@ func NewRunner(ctx context.Context, runs *Postgres, accounts *jupiter_signing.Po
 
 func validConfig(config Config, policy jupiter_signing.OwnerPolicy) bool {
 	_, amountOK := quotes.PositiveAmount(config.BuyAmount)
+	mint := config.Buy.OutputMint
+	if !solana_balance.IsXStockMint(mint) || config.BuyMaxAccounts > 64 || config.SellMaxAccounts > 64 {
+		return false
+	}
+	if mint != nvdaxMint && (config.Buy.ExecutionTransport != jupiter.SolanaRPCTransport ||
+		config.Buy.NVDAxCLMM == nil || !solana_balance.ValidAddress(config.Buy.NVDAxCLMM.Pool) ||
+		config.Sell.NVDAxCLMM == nil || !solana_balance.ValidAddress(config.Sell.NVDAxCLMM.Pool)) {
+		return false
+	}
 	return amountOK && policy.SHA256() != "" && config.ID.Owner == policy.Owner() &&
-		validRoute(config.Buy, policy.Owner(), usdcMint, nvdaxMint, 6, 8) &&
-		validRoute(config.Sell, policy.Owner(), nvdaxMint, usdcMint, 8, 6) &&
+		validRoute(config.Buy, policy.Owner(), usdcMint, mint, 6, 8) &&
+		validRoute(config.Sell, policy.Owner(), mint, usdcMint, 8, 6) &&
 		config.Buy.ExecutionTransport == config.Sell.ExecutionTransport
 }
 
@@ -113,11 +126,12 @@ func validRoute(policy jupiter_verify.RoutePolicy, owner, input, output string, 
 
 func (runner *Runner) State(ctx context.Context) (State, error) {
 	run, err := runner.runs.Get(ctx, runner.config.ID.RunID)
-	return state(run), err
+	return runner.state(run), err
 }
 
-func state(run Run) State {
-	result := State{Owner: run.IDs.Owner, Buy: run.Buy, Sell: run.Sell, Phase: "blocked"}
+func (runner *Runner) state(run Run) State {
+	result := State{Owner: run.IDs.Owner, Asset: solana_balance.XStockSymbol(runner.config.Buy.OutputMint),
+		Buy: run.Buy, Sell: run.Sell, Phase: "blocked"}
 	switch run.Stage {
 	case StageStarted:
 		result.Phase = "buy_ready"
@@ -203,7 +217,7 @@ func prepareCandidate(ctx context.Context, market Market, chain BalanceReader, p
 		}
 	}
 	prepared, err := market.PrepareSwap(ctx, route.Owner, jupiter.SwapRequest{
-		Side: side, AssetMint: nvdaxMint, InAmount: amount, MinOutAmount: floor, SlippageBPS: route.MaximumSlippageBPS,
+		Side: side, AssetMint: assetMint(route), InAmount: amount, MinOutAmount: floor, SlippageBPS: route.MaximumSlippageBPS,
 	})
 	if err != nil {
 		return jupiter.PreparedSwap{}, err
@@ -217,6 +231,13 @@ func prepareCandidate(ctx context.Context, market Market, chain BalanceReader, p
 		return jupiter.PreparedSwap{}, err
 	}
 	return prepared, nil
+}
+
+func assetMint(route jupiter_verify.RoutePolicy) string {
+	if route.InputMint == usdcMint {
+		return route.OutputMint
+	}
+	return route.InputMint
 }
 
 // CheckManualBuild verifies the configured buy and indicative sell without
@@ -246,7 +267,7 @@ func walletCoversSwap(snapshot solana_balance.Snapshot, route jupiter_verify.Rou
 	for _, token := range []struct {
 		mint    string
 		program solana.PublicKey
-	}{{usdcMint, solana.TokenProgramID}, {nvdaxMint, solana.Token2022ProgramID}} {
+	}{{usdcMint, solana.TokenProgramID}, {assetMint(route), solana.Token2022ProgramID}} {
 		mint, _ := solana.PublicKeyFromBase58(token.mint)
 		address, _, err := solana.FindAssociatedTokenAddressWithProgram(owner, mint, token.program)
 		if err != nil {
@@ -366,9 +387,9 @@ func (runner *Runner) submit(ctx context.Context, run Run) (State, error) {
 		return State{}, err
 	}
 	if _, err := runner.executor.Submit(ctx, *run.Signed); err != nil {
-		return state(claimed), err
+		return runner.state(claimed), err
 	}
-	return state(claimed), nil
+	return runner.state(claimed), nil
 }
 
 func (runner *Runner) Reconcile(ctx context.Context) (State, error) {
@@ -384,51 +405,51 @@ func (runner *Runner) Reconcile(ctx context.Context) (State, error) {
 		return runner.submit(ctx, run)
 	}
 	if run.Prepared == nil || (run.Stage != StageBuySubmitting && run.Stage != StageSellSubmitting) {
-		return state(run), nil
+		return runner.state(run), nil
 	}
 	if run.Prepared.ExecutionTransport != runner.config.Buy.ExecutionTransport {
-		return state(run), ErrStage
+		return runner.state(run), ErrStage
 	}
 	request := signingRequest(run)
 	proof, err := runner.executor.Settlement(ctx, request.IntentID)
 	if errors.Is(err, solana_balance.ErrSettlementPending) {
-		return state(run), nil
+		return runner.state(run), nil
 	}
 	if errors.Is(err, jupiter_execution.ErrNotFound) {
 		if run.Signed == nil {
-			return state(run), ErrStage
+			return runner.state(run), ErrStage
 		}
 		// The separate execution journal inserts its claim before any send.
 		// Its missing intent permits only the same durable signed payload.
 		_, retryErr := runner.executor.Submit(ctx, *run.Signed)
 		if errors.Is(retryErr, jupiter_execution.ErrExpired) {
-			return state(run), nil
+			return runner.state(run), nil
 		}
-		return state(run), retryErr
+		return runner.state(run), retryErr
 	}
 	if errors.Is(err, solana_balance.ErrSettlementFailed) {
 		if _, err := runner.importSnapshot(ctx); err != nil {
-			return state(run), err
+			return runner.state(run), err
 		}
 		failure, err := runner.executor.FailedSettlement(ctx, request.IntentID)
 		if err != nil {
-			return state(run), err
+			return runner.state(run), err
 		}
 		if err := runner.accounts.ReconcileFailedSwap(ctx, request.IntentID, request.ReservationID, runner.executor); err != nil {
-			return state(run), err
+			return runner.state(run), err
 		}
 		finished, err := runner.runs.RecordFailure(ctx, run.IDs.RunID, run.Stage, failure)
-		return state(finished), err
+		return runner.state(finished), err
 	}
 	if err != nil {
-		return state(run), err
+		return runner.state(run), err
 	}
 	if _, err := runner.importSnapshot(ctx); err != nil {
-		return state(run), err
+		return runner.state(run), err
 	}
 	if err := runner.accounts.ReconcileSwap(ctx, request.IntentID, request.ReservationID, runner.executor); err != nil {
-		return state(run), err
+		return runner.state(run), err
 	}
 	finished, err := runner.runs.RecordSettlement(ctx, run.IDs.RunID, run.Stage, proof)
-	return state(finished), err
+	return runner.state(finished), err
 }

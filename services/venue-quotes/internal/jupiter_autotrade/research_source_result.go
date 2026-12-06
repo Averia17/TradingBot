@@ -87,6 +87,10 @@ type researchIntent struct {
 }
 
 func checkResearchResult(job ResearchJob, created time.Time, receipt researchResultReceipt, now time.Time, maxAge time.Duration) (ResearchPoll, error) {
+	if len(job.Request.RequestedSymbols) != 1 {
+		return ResearchPoll{}, ErrResearchResultInvalid
+	}
+	symbol := job.Request.RequestedSymbols[0]
 	batch := receipt.Result.Batch
 	expires := earlierResearchTime(batch.ExpiresAt, earlierResearchTime(job.ValidUntil, batch.AsOf.Add(maxAge))).UTC()
 	if receipt.ID != job.ID || receipt.Status != "completed" || receipt.Attempt < 1 || receipt.Attempt > 3 ||
@@ -95,12 +99,12 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 		batch.Version != "0.1" || batch.Mode != "research" || !researchUUIDPattern.MatchString(batch.RunID) ||
 		batch.SnapshotID != job.Request.Portfolio.ID || !batch.AsOf.Equal(job.Request.Portfolio.AsOf) ||
 		batch.CreatedAt.Before(created) || batch.CreatedAt.After(receipt.CompletedAt) || !now.Before(expires) ||
-		len(batch.Intents) != 1 || !validResearchReports(batch.Evidence, receipt.Result.Reports) {
+		len(batch.Intents) != 1 || !validResearchReports(symbol, batch.Evidence, receipt.Result.Reports) {
 		return ResearchPoll{}, ErrResearchResultInvalid
 	}
 	intent := batch.Intents[0]
 	notional, valid := parseResearchAmount(intent.NotionalUSD)
-	if !valid || !checkedResearchIntent(intent, batch.Evidence) {
+	if !valid || !checkedResearchIntent(symbol, intent, batch.Evidence) {
 		return ResearchPoll{}, ErrResearchResultInvalid
 	}
 	raw, err := researchInputAmount(job, intent.Action, notional)
@@ -136,22 +140,22 @@ func preparedResearchProvenance(job ResearchJob, attempt int, metadata researchM
 		p.ModelID != "scripted-offline-v1" && researchIDPattern.MatchString(p.ModelID)
 }
 
-func validResearchReports(evidence map[string]string, reports map[string]map[string]string) bool {
-	bySymbol := reports[researchSymbol]
+func validResearchReports(symbol string, evidence map[string]string, reports map[string]map[string]string) bool {
+	bySymbol := reports[symbol]
 	if len(reports) != 1 || len(bySymbol) != 3 || len(evidence) != 3 {
 		return false
 	}
 	for _, field := range []string{"market_report", "news_report", "fundamentals_report"} {
 		text := bySymbol[field]
-		if strings.TrimSpace(text) == "" || evidence[researchSymbol+":"+field] != fmt.Sprintf("%x", sha256.Sum256([]byte(text))) {
+		if strings.TrimSpace(text) == "" || evidence[symbol+":"+field] != fmt.Sprintf("%x", sha256.Sum256([]byte(text))) {
 			return false
 		}
 	}
 	return true
 }
 
-func checkedResearchIntent(intent researchIntent, evidence map[string]string) bool {
-	if intent.Symbol != researchSymbol || !researchUUIDPattern.MatchString(intent.ID) ||
+func checkedResearchIntent(symbol string, intent researchIntent, evidence map[string]string) bool {
+	if intent.Symbol != symbol || !researchUUIDPattern.MatchString(intent.ID) ||
 		intent.Horizon.Min < 1 || intent.Horizon.Max < intent.Horizon.Min ||
 		len(intent.Thesis) == 0 || len(intent.Invalidation) == 0 ||
 		intent.CostBPS == nil || *intent.CostBPS < 0 || *intent.CostBPS > 1000 {

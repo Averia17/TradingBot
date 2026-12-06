@@ -99,13 +99,21 @@ def _unique_active_entry(
 
 
 def _record_matches_registry_entry(record: ArchiveRecord, entry: RegistryEntry) -> bool:
+    identity = record.payload.get("security_id")
     if record.event_time < entry.effective_at:
-        return False
+        # SEC disclosures identify the issuer independently of the listing date.
+        return (
+            record.kind in {"filing", "news"}
+            and record.provider == "sec-edgar"
+            and (record.kind == "filing" or record.provider in entry.record_providers)
+            and entry.sec_cik is not None
+            and record.payload.get("cik") == entry.sec_cik
+            and identity == entry.security_id
+        )
     if record.kind == PAPER_KIND:
         return entry.instrument is not None and record.payload.get("instrument") == (
             entry.instrument.model_dump(mode="json")
         )
-    identity = record.payload.get("security_id")
     if record.kind == "filing" and record.provider == "sec-edgar":
         return (
             entry.sec_cik is not None

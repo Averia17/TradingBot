@@ -15,20 +15,15 @@ import (
 )
 
 type settings struct {
-	SchemaVersion  string `json:"schema_version"`
-	Owner          string `json:"owner"`
-	ResearchURL    string `json:"research_url"`
-	ArchiveRoot    string `json:"archive_root"`
-	MarketInputRef string `json:"market_input_ref"`
-	Identity       struct {
-		Ref      string `json:"ref"`
-		SHA256   string `json:"sha256"`
-		Security string `json:"security_id"`
-		Holding  string `json:"instrument_id"`
-	} `json:"identity"`
-	ResearchPolicyVersion string `json:"research_policy_version"`
-	MaxPositionPct        string `json:"research_max_position_pct"`
-	MaxArchiveAge         string `json:"max_archive_age"`
+	SchemaVersion         string        `json:"schema_version"`
+	Owner                 string        `json:"owner"`
+	ResearchURL           string        `json:"research_url"`
+	ArchiveRoot           string        `json:"archive_root"`
+	MarketInputRef        string        `json:"market_input_ref"`
+	Identity              assetIdentity `json:"identity"`
+	ResearchPolicyVersion string        `json:"research_policy_version"`
+	MaxPositionPct        string        `json:"research_max_position_pct"`
+	MaxArchiveAge         string        `json:"max_archive_age"`
 	Signer                struct {
 		Backend      string `json:"backend,omitempty"`
 		Address      string `json:"address"`
@@ -36,18 +31,39 @@ type settings struct {
 		HostKey      string `json:"host_key"`
 		IdentityFile string `json:"identity_file"`
 	} `json:"signer"`
-	Buy      jupiter_verify.RoutePolicy       `json:"buy"`
-	Sell     jupiter_verify.RoutePolicy       `json:"sell"`
-	Research jupiter_autotrade.ResearchConfig `json:"-"`
+	Buy      jupiter_verify.RoutePolicy `json:"buy"`
+	Sell     jupiter_verify.RoutePolicy `json:"sell"`
+	Assets   []assetSettings            `json:"assets,omitempty"`
+	Profiles []assetProfile             `json:"-"`
 }
 
-func configuredSigner(config settings, allowDockerHost bool) (*jupiter_autotrade.SSHSigner, error) {
+type assetIdentity struct {
+	Ref      string `json:"ref"`
+	SHA256   string `json:"sha256"`
+	Security string `json:"security_id"`
+	Holding  string `json:"instrument_id"`
+}
+
+type assetSettings struct {
+	Identity        assetIdentity              `json:"identity"`
+	Buy             jupiter_verify.RoutePolicy `json:"buy"`
+	Sell            jupiter_verify.RoutePolicy `json:"sell"`
+	BuyMaxAccounts  uint8                      `json:"buy_max_accounts,omitempty"`
+	SellMaxAccounts uint8                      `json:"sell_max_accounts,omitempty"`
+}
+
+type assetProfile struct {
+	assetSettings
+	Research jupiter_autotrade.ResearchConfig
+}
+
+func configuredSigner(config settings) (*jupiter_autotrade.SSHSigner, error) {
 	s := config.Signer
 	switch s.Backend {
-	case "", "aws_kms":
-		return nil, errors.New("KMS automation requires a signer-owned durable budget and is disabled")
-	case "windows_dpapi":
-		return jupiter_autotrade.NewLocalSSHSigner(s.Address, s.User, s.HostKey, s.IdentityFile, allowDockerHost)
+	case "coinbase_cdp":
+		return jupiter_autotrade.NewCDPSSHSigner(s.Address, s.User, s.HostKey, s.IdentityFile)
+	case "aws_kms":
+		return nil, errors.New("AWS KMS automation is disabled")
 	default:
 		return nil, errors.New("unknown autonomous signer backend")
 	}
@@ -63,7 +79,7 @@ func readConfig(path, owner string) (settings, error) {
 		return config, errors.New("autotrade configuration unavailable")
 	}
 	defer file.Close()
-	if readBoundedJSON(file, &config) != nil || config.SchemaVersion != "1" || !solana_balance.ValidAddress(config.Owner) ||
+	if readBoundedJSON(file, &config) != nil || (config.SchemaVersion != "1" && config.SchemaVersion != "2") || !solana_balance.ValidAddress(config.Owner) ||
 		(owner != "" && config.Owner != owner) ||
 		!filepath.IsAbs(config.ArchiveRoot) || !fs.ValidPath(config.MarketInputRef) || config.MarketInputRef == "." {
 		return settings{}, errors.New("invalid autotrade configuration")
@@ -72,11 +88,35 @@ func readConfig(path, owner string) (settings, error) {
 	if err != nil || archiveAge < time.Hour || archiveAge > 72*time.Hour {
 		return settings{}, errors.New("market archive maximum age must be between 1h and 72h")
 	}
-	config.Research = jupiter_autotrade.ResearchConfig{
-		IdentityRegistry: jupiter_autotrade.ResearchReference{Ref: config.Identity.Ref, SHA256: config.Identity.SHA256},
-		ArchiveRoot:      config.ArchiveRoot, SecurityID: config.Identity.Security, InstrumentID: config.Identity.Holding,
-		PolicyVersion: config.ResearchPolicyVersion, MaxPositionPct: config.MaxPositionPct,
-		MaxMarkAge: 15 * time.Second, MaxArchiveAge: archiveAge,
+	if config.SchemaVersion == "1" {
+		if len(config.Assets) != 0 || config.Identity.Holding != jupiter_autotrade.ResearchInstrumentID {
+			return settings{}, errors.New("invalid legacy NVDAx settings")
+		}
+		config.Assets = []assetSettings{{Identity: config.Identity, Buy: config.Buy, Sell: config.Sell}}
+	} else if len(config.Assets) == 0 || len(config.Assets) > 16 || config.Identity != (assetIdentity{}) ||
+		config.Buy.Owner != "" || config.Sell.Owner != "" {
+		return settings{}, errors.New("multi-asset settings require explicit per-asset route profiles")
+	}
+	seen := make(map[string]bool, len(config.Assets))
+	for _, asset := range config.Assets {
+		research := jupiter_autotrade.ResearchConfig{
+			IdentityRegistry: jupiter_autotrade.ResearchReference{Ref: asset.Identity.Ref, SHA256: asset.Identity.SHA256},
+			ArchiveRoot:      config.ArchiveRoot, SecurityID: asset.Identity.Security, InstrumentID: asset.Identity.Holding,
+			PolicyVersion: config.ResearchPolicyVersion, MaxPositionPct: config.MaxPositionPct,
+			MaxMarkAge: 15 * time.Second, MaxArchiveAge: archiveAge,
+		}
+		mint := research.AssetMint()
+		if mint == "" || seen[mint] || asset.Buy.Owner != config.Owner || asset.Sell.Owner != config.Owner ||
+			asset.Buy.OutputMint != mint || asset.Sell.InputMint != mint ||
+			asset.BuyMaxAccounts > 64 || asset.SellMaxAccounts > 64 {
+			return settings{}, errors.New("invalid or duplicate autotrade asset identity")
+		}
+		if config.SchemaVersion == "2" && (asset.Buy.NVDAxCLMM == nil || asset.Sell.NVDAxCLMM == nil ||
+			!solana_balance.ValidAddress(asset.Buy.NVDAxCLMM.Pool) || !solana_balance.ValidAddress(asset.Sell.NVDAxCLMM.Pool)) {
+			return settings{}, errors.New("both directions require a pinned direct Raydium pool")
+		}
+		seen[mint] = true
+		config.Profiles = append(config.Profiles, assetProfile{assetSettings: asset, Research: research})
 	}
 	return config, nil
 }

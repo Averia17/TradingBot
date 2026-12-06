@@ -189,8 +189,8 @@ func (job ResearchJob) valid() bool {
 		portfolio.AsOf.IsZero() || portfolio.AsOf.Before(job.Slot) || !job.ValidUntil.After(portfolio.AsOf) ||
 		!researchUUIDPattern.MatchString(portfolio.ID) || portfolio.Currency != "USD" || portfolio.CashAsset != "USDC" ||
 		portfolio.ReservedCash != "0" || request.Version != researchJobVersion || request.AnalysisMode != "prepared_provider" ||
-		request.StrategyProfile != researchStrategy || len(request.RequestedSymbols) != 1 || request.RequestedSymbols[0] != researchSymbol ||
-		len(request.Bindings) != 1 || request.Bindings[0].Symbol != researchSymbol || !researchIDPattern.MatchString(request.Bindings[0].SecurityID) ||
+		request.StrategyProfile != researchStrategy || len(request.RequestedSymbols) != 1 || !researchIDPattern.MatchString(request.RequestedSymbols[0]) ||
+		len(request.Bindings) != 1 || request.Bindings[0].Symbol != request.RequestedSymbols[0] || !researchIDPattern.MatchString(request.Bindings[0].SecurityID) ||
 		!researchIDPattern.MatchString(request.PolicyVersion) || request.MaxLLMCalls != 1 ||
 		!request.DataManifest.valid() || !request.IdentityRegistry.valid() || request.DataManifest.Ref == request.IdentityRegistry.Ref {
 		return false

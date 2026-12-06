@@ -106,6 +106,8 @@ def releases(tmp_path, monkeypatch):
         return subprocess.check_output(["git", "-C", str(remote), *args], text=True).strip()
 
     git("init", "--quiet")
+    git("config", "--local", "user.name", "fixture")
+    git("config", "--local", "user.email", "fixture@example.invalid")
     versions = {}
     for version in ("1.0.1", "1.1.0"):
         metadata = {"name": "tradingagents", "type": "module", "version": version}
@@ -113,15 +115,7 @@ def releases(tmp_path, monkeypatch):
         package_lock = json.dumps({"lockfileVersion": 3, **metadata}).encode()
         (remote / "package-lock.json").write_bytes(package_lock)
         git("add", ".")
-        git(
-            "-c",
-            "user.name=fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            version,
-        )
+        git("commit", "-qm", version)
         git("tag", "-a", f"v{version}", "-m", version)
         versions[f"v{version}"] = {
             "repository": remote.as_uri(),

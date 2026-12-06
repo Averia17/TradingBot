@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"tradingbot/venue-quotes/internal/jupiter"
+	"tradingbot/venue-quotes/internal/jupiter_autotrade"
 	"tradingbot/venue-quotes/internal/jupiter_reservation_http"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
 	"tradingbot/venue-quotes/internal/secret_file"
@@ -23,10 +24,12 @@ import (
 const containerListen = "0.0.0.0:18087"
 
 type config struct {
-	listen      string
-	wallet      string
-	databaseURL string
-	token       string
+	listen           string
+	wallet           string
+	databaseURL      string
+	token            string
+	controlToken     string
+	initialTradeMode jupiter_autotrade.TradeMode
 }
 
 func main() {
@@ -84,6 +87,17 @@ func readConfig(getenv func(string) string) (config, error) {
 	if !jupiter_reservation_http.ValidToken(cfg.token) {
 		return config{}, errors.New("TRADINGBOT_JUPITER_RESERVATION_TOKEN must be a valid bearer credential")
 	}
+	cfg.controlToken, err = secret_file.Value(getenv, jupiter_autotrade.ControlTokenEnv)
+	if err != nil {
+		return config{}, err
+	}
+	if cfg.controlToken != "" && (!jupiter_reservation_http.ValidToken(cfg.controlToken) || cfg.controlToken == cfg.token) {
+		return config{}, errors.New("Jupiter trading control requires a separate bearer credential")
+	}
+	cfg.initialTradeMode, err = jupiter_autotrade.InitialTradeMode(getenv)
+	if err != nil {
+		return config{}, err
+	}
 	return cfg, nil
 }
 
@@ -129,7 +143,43 @@ func run(ctx context.Context) error {
 		return err
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	if cfg.controlToken != "" {
+		connect, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		journal, err := jupiter_autotrade.OpenPostgres(connect, cfg.databaseURL)
+		if err != nil {
+			return err
+		}
+		defer journal.Close()
+		control, err := journal.OpenControl(connect, cfg.wallet, cfg.initialTradeMode)
+		if err != nil {
+			return err
+		}
+		controlHandler, err := jupiter_autotrade.NewControlHandler(control, cfg.controlToken)
+		if err != nil {
+			return err
+		}
+		mux.Handle(jupiter_autotrade.ControlPath, controlHandler)
+	}
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if store.Ping(ctx) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"checks":{"reservation_db":"database_unavailable"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"checks":{"reservation_db":"ok"}}`))
+	})
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		if store.Ping(ctx) != nil {
+			http.Error(w, "reservation_database_unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.Handle("/", handler)

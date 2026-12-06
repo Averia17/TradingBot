@@ -23,6 +23,8 @@ const (
 	singleSignatureBytes = 1 + len(solana.Signature{})
 )
 
+var ErrExecutionFeeLimit = errors.New("Jupiter transaction fee exceeds the owner policy")
+
 // RoutePolicy is trusted input from the verifier's owner policy. AccountKeys,
 // InstructionAccounts, and the header pin the exact independently approved route.
 // The caller must establish the account and mint state on chain and check the
@@ -119,7 +121,10 @@ func verifyTerms(prepared jupiter.PreparedSwap, policy RoutePolicy, now time.Tim
 	}
 	fee, validFee := quotes.PositiveAmount(prepared.SignatureFeeLamports)
 	feeCap, validCap := quotes.PositiveAmount(policy.MaximumFeeLamports)
-	if !validFee || !validCap || fee > feeCap ||
+	if validFee && validCap && fee > feeCap {
+		return 0, 0, 0, ErrExecutionFeeLimit
+	}
+	if !validFee || !validCap ||
 		prepared.RentFeeLamports != "0" || (policy.NVDAxCLMM == nil && prepared.PriorityFeeLamports != "0") || prepared.SwapFeeMint != nil ||
 		(prepared.SwapFeeBPS != nil && *prepared.SwapFeeBPS != 0) {
 		return 0, 0, 0, errors.New("Jupiter candidate fees exceed the supported policy")

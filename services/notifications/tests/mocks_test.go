@@ -24,6 +24,7 @@ const (
 type telegramButton struct {
 	Text string `json:"text"`
 	Data string `json:"callback_data"`
+	URL  string `json:"url"`
 }
 
 type telegramMessage struct {

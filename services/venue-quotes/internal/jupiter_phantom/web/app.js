@@ -3,9 +3,10 @@
 (() => {
   const chain = "solana:mainnet";
   const signatureFeature = "solana:signTransaction";
-  const sessionValid = ["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname)
-    && ["http:", "https:"].includes(window.location.protocol);
+  const sessionValid = window.location.protocol === "https:" ||
+    (window.location.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(window.location.hostname));
   const base58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+  const assetName = /^[A-Z][A-Z.]{0,9}x$/;
   const maxAmount = 18_446_744_073_709_551_615n;
   const messageOffset = 65;
   const payerOffset = 70;
@@ -24,6 +25,7 @@
   const display = (id) => document.getElementById(id);
   const controls = {
     connect: display("connect"),
+    autoConfirm: display("toggle-auto-confirm"),
     prepare: display("prepare"),
     sign: display("sign"),
     retry: display("retry"),
@@ -40,6 +42,7 @@
   let busy = "";
   let notice = "";
   let uncertain = false;
+  let autoConfirm;
 
   function bytesMatch(left, right) {
     return left.length === right.length && left.every((value, i) => value === right[i]);
@@ -63,7 +66,8 @@
   }
 
   function assets(side) {
-    return side === "BUY" ? [["USDC", 6], ["NVDAx", null]] : [["NVDAx", null], ["USDC", 6]];
+    const stock = [state.asset, null];
+    return side === "BUY" ? [["USDC", 6], stock] : [stock, ["USDC", 6]];
   }
 
   function amount(value, [symbol, places]) {
@@ -78,6 +82,8 @@
   function acceptState(next) {
     if (!next || typeof next.owner !== "string" || !base58.test(next.owner)
       || (state && next.owner !== state.owner) || !phases.has(next.phase)
+      || (next.phase !== "preflight" && (typeof next.asset !== "string" || !assetName.test(next.asset)))
+      || (state && state.asset !== next.asset)
       || !resultIsValid(next.buy) || !resultIsValid(next.sell)
       || (next.phase.startsWith("sell_") && !next.buy)
       || (next.phase === "complete" && (!next.buy || !next.sell))) {
@@ -156,6 +162,35 @@
     unsubscribe?.();
     unsubscribe = undefined;
     connection = undefined;
+    autoConfirm = undefined;
+  }
+
+  async function readAutoConfirm() {
+    const api = window.phantom?.autoConfirm;
+    const active = connection;
+    if (window.location.protocol !== "https:" || !active || state?.phase === "preflight" ||
+      typeof api?.autoConfirmSupportedChains !== "function" || typeof api?.autoConfirmStatus !== "function" ||
+      typeof api?.autoConfirmEnable !== "function" || typeof api?.autoConfirmDisable !== "function") return;
+    try {
+      const supported = await api.autoConfirmSupportedChains();
+      const result = await api.autoConfirmStatus();
+      if (active !== connection || !connected()) return;
+      const enabled = result.enabled === true && result.chains?.includes(chain);
+      autoConfirm = { api, available: Boolean(supported.chains?.includes(chain)), enabled };
+    } catch {
+      if (active === connection) autoConfirm = { available: false, enabled: false };
+    }
+  }
+
+  function toggleAutoConfirm() {
+    if (!autoConfirm?.available || !connected()) return;
+    const { api, enabled } = autoConfirm;
+    run(enabled ? "Отзываем Auto-Confirm." : "Подтвердите запрос Auto-Confirm в Phantom.",
+      "Phantom не подтвердил изменение Auto-Confirm. Обычная подпись доступна.", async () => {
+        if (enabled) await api.autoConfirmDisable();
+        else await api.autoConfirmEnable({ chains: [chain] });
+        await readAutoConfirm();
+      });
   }
 
   function connectWallet() {
@@ -178,6 +213,7 @@
         }
         render();
       });
+      await readAutoConfirm();
     });
   }
 
@@ -253,6 +289,7 @@
       canRetrySigned = false;
       const next = await api(reconcile ? "/api/reconcile" : "/api/state", reconcile ? {} : undefined);
       acceptState(next);
+      if (autoConfirm) await readAutoConfirm();
       if (uncertain && state.phase.endsWith("_wallet")) {
         canRetrySigned = Boolean(signedRequest && signedRequest.phase === state.phase);
         notice = canRetrySigned
@@ -316,6 +353,9 @@
     const walletDetected = walletAvailable || [...wallets].some((wallet) => wallet.name === "Phantom")
       || window.phantom?.solana?.isPhantom === true;
     display("owner").textContent = state?.owner ?? "";
+    display("market").textContent = state?.asset ? state.asset + " ↔ USDC" : "Подключение Phantom";
+    display("buy-asset").textContent = "Покупка " + (state?.asset ?? "");
+    display("sell-asset").textContent = "Продажа " + (state?.asset ?? "");
     display("trade-intro").hidden = preflight;
     display("trade-steps").hidden = preflight;
     display("wallet-status").textContent = walletReady ? "Адрес подключён"
@@ -328,6 +368,15 @@
     }
     controls.connect.hidden = walletReady || uncertain || (!preflight && !isReady && !inWallet);
     controls.connect.disabled = Boolean(busy || !walletAvailable);
+    display("auto-confirm").hidden = !walletReady || !autoConfirm;
+    if (autoConfirm) {
+      controls.autoConfirm.hidden = !autoConfirm.available;
+      controls.autoConfirm.disabled = Boolean(busy || uncertain);
+      controls.autoConfirm.textContent = autoConfirm.enabled ? "Отключить Auto-Confirm" : "Запросить Auto-Confirm";
+      display("auto-confirm-status").textContent = autoConfirm.enabled ? "Phantom подтвердил Auto-Confirm для Solana."
+        : autoConfirm.available ? "Phantom запросит согласие на Auto-Confirm."
+          : "Auto-Confirm для этой страницы недоступен. Подпись в Phantom доступна.";
+    }
     controls.prepare.hidden = uncertain || (!isReady && !(inWallet && !candidate));
     controls.prepare.disabled = Boolean(busy || !walletReady);
     controls.prepare.textContent = inWallet ? "Получить подготовленный обмен"
@@ -350,7 +399,7 @@
     }
     renderResults();
     display("status").textContent = busy || notice
-      || (!sessionValid ? "Откройте локальную ссылку из окна запуска."
+      || (!sessionValid ? "Откройте защищённую страницу TradingBot."
         : uncertain ? "Сверьте исполнение и статус сеанса."
           : (preflight || isReady || inWallet) && !walletAvailable
             ? (walletDetected ? "Откройте страницу в Phantom с поддержкой подписи Solana v0."
@@ -380,6 +429,7 @@
   window.dispatchEvent(new CustomEvent("wallet-standard:app-ready", { detail: walletApp }));
 
   controls.connect.addEventListener("click", connectWallet);
+  controls.autoConfirm.addEventListener("click", toggleAutoConfirm);
   controls.prepare.addEventListener("click", prepareSwap);
   controls.sign.addEventListener("click", signSwap);
   controls.retry.addEventListener("click", retrySubmission);

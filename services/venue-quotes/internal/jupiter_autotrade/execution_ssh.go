@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,27 +18,27 @@ import (
 
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
-	"tradingbot/venue-quotes/internal/local_signer_transport"
 )
 
 const (
-	autoSignSSHCommand = "jupiter-signer --sign-kms-auto"
-	autoSignWireLimit  = 16 << 10
-	autoSignTimeout    = 30 * time.Second
+	cdpSignSSHCommand = "jupiter-signer --sign-cdp-auto"
+	autoSignWireLimit = 16 << 10
+	autoSignTimeout   = 30 * time.Second
 )
 
 var sshUser = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_-]{0,31}$`)
+var ErrSignerSSHAuthentication = errors.New("autonomous signer SSH authentication failed")
+var ErrSignerSSHConnection = errors.New("autonomous signer SSH connection unavailable")
 
 // SSHSigner can request one verified signature using a dedicated SSH identity.
 // The pinned host must force the signer command for this identity and disable
 // forwarding and interactive sessions.
 type SSHSigner struct {
 	address string
-	command string
 	config  ssh.ClientConfig
 }
 
-func NewSSHSigner(address, username, hostKey, identityPath string) (*SSHSigner, error) {
+func NewCDPSSHSigner(address, username, hostKey, identityPath string) (*SSHSigner, error) {
 	host, port, addressErr := net.SplitHostPort(address)
 	portNumber, portErr := strconv.ParseUint(port, 10, 16)
 	if addressErr != nil || portErr != nil || portNumber == 0 || host == "" || !sshUser.MatchString(username) || !filepath.IsAbs(identityPath) {
@@ -59,26 +58,10 @@ func NewSSHSigner(address, username, hostKey, identityPath string) (*SSHSigner, 
 	if bytes.Equal(pinnedHost.Marshal(), key.PublicKey().Marshal()) {
 		return nil, errors.New("autonomous signer host and client require distinct SSH keys")
 	}
-	return &SSHSigner{address: address, command: autoSignSSHCommand, config: ssh.ClientConfig{
+	return &SSHSigner{address: address, config: ssh.ClientConfig{
 		User: username, Auth: []ssh.AuthMethod{ssh.PublicKeys(key)},
 		HostKeyCallback: ssh.FixedHostKey(pinnedHost), HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
 	}}, nil
-}
-
-func NewLocalSSHSigner(address, username, hostKey, identityPath string, allowDockerHost bool) (*SSHSigner, error) {
-	endpoint, err := netip.ParseAddrPort(address)
-	loopback := err == nil && endpoint.Addr().IsLoopback() && endpoint.Addr().Zone() == ""
-	host, _, err := net.SplitHostPort(address)
-	dockerHost := allowDockerHost && err == nil && host == "host.docker.internal"
-	if (!loopback && !dockerHost) || username != local_signer_transport.ExecutorUser {
-		return nil, errors.New("local signer SSH requires a loopback address or the production Docker host alias and the dedicated executor role")
-	}
-	signer, err := NewSSHSigner(address, username, hostKey, identityPath)
-	if err != nil {
-		return nil, err
-	}
-	signer.command = local_signer_transport.Command
-	return signer, nil
 }
 
 func readSSHIdentity(path string) (ssh.Signer, error) {
@@ -118,7 +101,7 @@ func (signer *SSHSigner) Check(ctx context.Context) error {
 func (signer *SSHSigner) connect(ctx context.Context) (*ssh.Client, func(), error) {
 	conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", signer.address)
 	if err != nil {
-		return nil, nil, errors.New("autonomous signer SSH connection unavailable")
+		return nil, nil, ErrSignerSSHConnection
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	closeConn := func() {
@@ -133,7 +116,7 @@ func (signer *SSHSigner) connect(ctx context.Context) (*ssh.Client, func(), erro
 	sshConn, channels, messages, err := ssh.NewClientConn(conn, signer.address, &signer.config)
 	if err != nil {
 		closeConn()
-		return nil, nil, errors.New("autonomous signer SSH authentication failed")
+		return nil, nil, ErrSignerSSHAuthentication
 	}
 	client := ssh.NewClient(sshConn, channels, messages)
 	return client, func() {
@@ -163,7 +146,7 @@ func (signer *SSHSigner) Sign(ctx context.Context, request jupiter_signing.Reque
 	session.Stdin = bytes.NewReader(input)
 	session.Stderr = io.Discard
 	stdout, err := session.StdoutPipe()
-	if err != nil || session.Start(signer.command) != nil {
+	if err != nil || session.Start(cdpSignSSHCommand) != nil {
 		return signed, errors.New("autonomous signer SSH command could not start")
 	}
 	response, err := io.ReadAll(io.LimitReader(stdout, autoSignWireLimit+1))
@@ -172,8 +155,7 @@ func (signer *SSHSigner) Sign(ctx context.Context, request jupiter_signing.Reque
 	}
 	if err := session.Wait(); err != nil {
 		var exit *ssh.ExitError
-		if len(response) == 0 && signer.command == local_signer_transport.Command &&
-			errors.As(err, &exit) && exit.ExitStatus() == local_signer_transport.BudgetExhaustedExitStatus {
+		if len(response) == 0 && errors.As(err, &exit) && exit.ExitStatus() == jupiter_signing.AutomationBudgetExhaustedExitCode {
 			return signed, jupiter_signing.ErrAutomationBudgetExhausted
 		}
 		return signed, errors.New("autonomous signer SSH command did not return an approval")
@@ -185,4 +167,37 @@ func (signer *SSHSigner) Sign(ctx context.Context, request jupiter_signing.Reque
 		return jupiter_execution.Request{}, errors.New("autonomous signer SSH returned an invalid approval response")
 	}
 	return signed, nil
+}
+
+func (signer *SSHSigner) Readiness(ctx context.Context) (jupiter_signing.Readiness, error) {
+	var report jupiter_signing.Readiness
+	ctx, cancel := context.WithTimeout(ctx, autoSignTimeout)
+	defer cancel()
+	client, closeClient, err := signer.connect(ctx)
+	if err != nil {
+		return report, err
+	}
+	defer closeClient()
+	session, err := client.NewSession()
+	if err != nil {
+		return report, errors.New("autonomous signer readiness session unavailable")
+	}
+	defer session.Close()
+	session.Stdin = strings.NewReader(jupiter_signing.ReadinessRequest)
+	session.Stderr = io.Discard
+	stdout, err := session.StdoutPipe()
+	if err != nil || session.Start(cdpSignSSHCommand) != nil {
+		return report, errors.New("autonomous signer readiness command unavailable")
+	}
+	data, err := io.ReadAll(io.LimitReader(stdout, 1025))
+	if err != nil || len(data) > 1024 || session.Wait() != nil {
+		return report, errors.New("autonomous signer readiness unavailable")
+	}
+	var fields map[string]*bool
+	if json.Unmarshal(data, &fields) != nil || len(fields) != 3 ||
+		fields["signer_budget_db"] == nil || fields["coinbase_cdp"] == nil || fields["signer_solana_rpc"] == nil {
+		return report, errors.New("autonomous signer returned an invalid readiness response")
+	}
+	return jupiter_signing.Readiness{BudgetDB: *fields["signer_budget_db"], CDP: *fields["coinbase_cdp"],
+		Solana: *fields["signer_solana_rpc"]}, nil
 }

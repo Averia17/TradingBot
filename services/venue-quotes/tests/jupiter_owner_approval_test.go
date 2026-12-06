@@ -21,6 +21,15 @@ import (
 
 func TestJupiterOwnerApproval(t *testing.T) {
 	binary := buildCommand(t, "jupiter-owner-approval")
+	for _, version := range []string{"3", "4"} {
+		t.Run("version_"+version, func(t *testing.T) {
+			checkJupiterOwnerApproval(t, binary, version)
+		})
+	}
+}
+
+func checkJupiterOwnerApproval(t *testing.T, binary, version string) {
+	t.Helper()
 	authority, private, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -34,11 +43,17 @@ func TestJupiterOwnerApproval(t *testing.T) {
 		return jupiter_signing.RouteLimits{ProfileSHA256: hash, MaximumInputAmount: "18446744073709551615",
 			MinimumOutputNumerator: "90", MinimumOutputDenominator: "100", MaximumFeeLamports: "5000", MaximumSlippageBPS: 50}
 	}
-	policy := jupiter_signing.OwnerPolicyDocument{SchemaVersion: "3", Owner: tradingAddress,
+	policy := jupiter_signing.OwnerPolicyDocument{SchemaVersion: version, Owner: tradingAddress,
 		ExpiresAt: time.Now().UTC().Add(time.Hour), Routes: []jupiter_signing.RouteLimits{limit(buy), limit(sell)}, AllowAutomation: true,
 		AutomationBudget: &jupiter_signing.AutomationBudget{
 			MaximumTrades: 2, MaximumInputAmountByMint: map[string]string{usdcMint: "1000000", nvdaMint: "10000"}, MaximumTotalFeeLamports: "11000",
 		}}
+	tradeCount := "До 2"
+	if version == "4" {
+		policy.AutomationBudget.MaximumTrades = 0
+		policy.AutomationBudget.UnlimitedTrades = true
+		tradeCount = "Без лимита"
+	}
 	canonical, err := json.Marshal(policy)
 	if err != nil {
 		t.Fatal(err)
@@ -113,7 +128,8 @@ func TestJupiterOwnerApproval(t *testing.T) {
 	status, page := request(http.MethodGet, "", "", "", "")
 	if status != http.StatusOK || !strings.Contains(page, tradingAddress) || !strings.Contains(page, "В пределах доступного баланса кошелька") ||
 		!strings.Contains(page, "BUY") || !strings.Contains(page, "SELL") || !strings.Contains(page, base64.StdEncoding.EncodeToString(wire)) ||
-		!strings.Contains(page, "11000 лампортов") || !strings.Contains(page, "1000000 в минимальных единицах токена") {
+		!strings.Contains(page, "<dd>"+tradeCount+"</dd>") || !strings.Contains(page, "11000 лампортов") ||
+		!strings.Contains(page, "1000000 в минимальных единицах токена") {
 		t.Fatalf("policy review did not display the required values, HTTP %d", status)
 	}
 	encoded := base64.StdEncoding.EncodeToString(ed25519.Sign(private, wire))

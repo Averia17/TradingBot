@@ -30,7 +30,7 @@ func priceCostCheck(market *jupiter.Client, chain *solana_balance.Client) func(c
 		if usdErr != nil || nativeErr != nil {
 			return errors.New("fresh USD marks for execution cost are unavailable")
 		}
-		nvda, err := rawNVDAxMark(ctx, market, usdc, trade.Side == "SELL")
+		nvda, err := rawXStockMark(ctx, market, candidate.AssetMint, usdc, trade.Side == "SELL")
 		now := time.Now().UTC()
 		if err != nil || !currentPrice(usdc, jupiter_autotrade.USDCMint, 6, snapshot.Native.Slot, now) ||
 			!currentPrice(native, wrappedSOLMint, 9, snapshot.Native.Slot, now) {
@@ -41,7 +41,7 @@ func priceCostCheck(market *jupiter.Client, chain *solana_balance.Client) func(c
 			input, output = output, input
 		}
 		if !withinCostLimit(candidate, input, output, native, trade.MaxExecutionCostBPS) {
-			return errors.New("conservative execution cost exceeds the research limit")
+			return jupiter_autotrade.ErrExecutionCostLimit
 		}
 		return nil
 	}

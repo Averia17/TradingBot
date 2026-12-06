@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from tradingbot.llm_usage import LLMCall
+from tradingbot.operations import AlertReporter, worker_readiness
 from tradingbot.prepared_analysis import MAX_PREPARED_COMPLETION_BYTES
 from tradingbot.snapshots import ArchiveReference
 
@@ -116,6 +117,8 @@ class ControlClient:
         self._port = port
         self._timeout = timeout
         self._worker_token = worker_token
+        self.last_progress: float | None = None
+        self.last_alert: float | None = None
 
     def post(
         self, endpoint: str, body: bytes, expected: tuple[int, ...], timeout: float | None = None
@@ -259,6 +262,7 @@ class _Worker:
     archive_root: Path
     identity_registry: ArchiveReference
     provider_config: "ProviderConfig"
+    alerts: AlertReporter
 
     def run(self) -> None:
         if not self.wait_for_call_usage():
@@ -271,9 +275,11 @@ class _Worker:
                 if exc.status == 409:
                     claim_id = str(uuid4())
                 elif not exc.retryable:
+                    self.alerts.send("claim_refused", _control_incident())
                     raise
                 else:
                     _LOG.warning("Research claim response unavailable: %s", exc)
+                    self.report_control_failure("claim_unavailable")
                 # The acknowledgement may have been lost. Replay its claim ID.
                 self.stop.wait(self.poll_interval)
                 continue
@@ -293,6 +299,7 @@ class _Worker:
         }
         claim = self.control.post("claim", _encode(identity), (200, 204))
         if claim is None:
+            self.control.last_progress = monotonic()
             return None
         lease = _Lease.from_response(claim, self.worker_id, claim_id)
         request = claim.get("request")
@@ -305,6 +312,7 @@ class _Worker:
             or request.get("identity_registry") != self.identity_registry.model_dump(mode="json")
         ):
             raise ControlError(retryable=True)
+        self.control.last_progress = monotonic()
         return lease, request
 
     def run_attempt(self, lease: _Lease, request: dict) -> bool:
@@ -318,6 +326,8 @@ class _Worker:
                 lease.attempt,
                 type(exc).__name__,
             )
+            status = f"_{exc.status}" if isinstance(exc, ControlError) and exc.status else ""
+            self.alerts.send("research_attempt_failed" + status, f"{lease.job_id}:{lease.attempt}")
             if isinstance(exc, ControlError) and exc.status == 404:
                 return self.wait_for_call_usage()
         return True
@@ -330,6 +340,7 @@ class _Worker:
                 if not exc.retryable:
                     raise
                 _LOG.warning("Research capabilities response unavailable: %s", exc)
+                self.report_control_failure("control_api_unavailable")
                 self.stop.wait(self.poll_interval)
                 continue
             if capabilities is not None and capabilities.get("research_call_usage") is True:
@@ -361,6 +372,7 @@ class _Worker:
                     or updated.expires < lease.expires
                 ):
                     raise ControlError(retryable=True)
+                self.control.last_progress = monotonic()
                 return updated if _remaining(lease.expires) > 0 else None
             except ControlError as exc:
                 if exc.status in (404, 409):
@@ -438,6 +450,14 @@ class _Worker:
         self._post_call(
             lease, watchdog, "/authorize-call", run_id, {"call_id": str(run_id)}, _valid_permit
         )
+
+    def report_control_failure(self, code: str) -> None:
+        # A long control outage needs one signal per five minutes, not one per poll.
+        now = monotonic()
+        last = self.control.last_alert
+        if last is None or now - last >= 300:
+            self.control.last_alert = now
+            self.alerts.send(code, _control_incident())
 
     def record_call(self, lease: _Lease, watchdog: _LeaseWatchdog, call: LLMCall) -> None:
         self._post_call(
@@ -555,6 +575,11 @@ def _valid_usage_receipt(response: dict) -> bool:
     return True
 
 
+def _control_incident() -> str:
+    now = datetime.now(UTC)
+    return now.replace(minute=now.minute // 5 * 5).strftime("%Y%m%dT%H%MZ")
+
+
 def run_worker(
     control_url: str,
     worker_id: str | None = None,
@@ -591,7 +616,7 @@ def run_worker(
     load_identity_registry(archive_root, identity_registry)
     configured_runtime()
     control = ControlClient(control_url, request_timeout, worker_token=worker_token)
-    _Worker(
+    worker = _Worker(
         control,
         worker_id,
         stop if stop is not None else Event(),
@@ -600,4 +625,19 @@ def run_worker(
         archive_root,
         identity_registry,
         provider,
-    ).run()
+        AlertReporter(),
+    )
+    max_silence = max(30, 2 * max(poll_interval, heartbeat_interval) + request_timeout)
+
+    def check() -> dict[str, str]:
+        from tradingbot.adapters.prepared_provider import provider_readiness
+
+        progress = control.last_progress
+        if progress is None:
+            status = "waiting_for_control_api"
+        else:
+            status = "ok" if monotonic() - progress <= max_silence else "control_loop_stale"
+        return {"control_loop": status} | provider_readiness(provider)
+
+    with worker_readiness(check):
+        worker.run()

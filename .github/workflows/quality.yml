@@ -227,20 +227,23 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Rehearse scheduled provider paper trades and notifications
+      - name: Rehearse paper scheduling, provider trades and notifications
         working-directory: services/research
         env:
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
           TRADINGBOT_PROVIDER_TEST_DATABASE_URL: "postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tradingbot?sslmode=disable&search_path=provider_jobs_ci"
           TRADINGBOT_PROVIDER_TEST_ACCOUNTS_DATABASE_URL: "postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tradingbot?sslmode=disable&search_path=provider_paper_ci"
+          TRADINGBOT_ENTRY_CYCLE_TEST_DATABASE_URL: "postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tradingbot?sslmode=disable&search_path=entry_jobs_ci"
+          TRADINGBOT_ENTRY_CYCLE_TEST_ACCOUNTS_DATABASE_URL: "postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/tradingbot?sslmode=disable&search_path=entry_paper_ci"
           TRADINGBOT_TEST_PROVIDER_NOTIFICATIONS: "1"
           TRADINGBOT_TEST_KAFKA_BROKERS: 127.0.0.1:19092
         run: |
           docker exec "$POSTGRES_CONTAINER" psql -U postgres -d tradingbot -v ON_ERROR_STOP=1 \
-            -c 'CREATE SCHEMA provider_jobs_ci' -c 'CREATE SCHEMA provider_paper_ci'
+            -c 'CREATE SCHEMA provider_jobs_ci' -c 'CREATE SCHEMA provider_paper_ci' \
+            -c 'CREATE SCHEMA entry_jobs_ci' -c 'CREATE SCHEMA entry_paper_ci'
           uv run --no-project python -m tradingbot.tradingagents_worker_runtime install
           uv sync --frozen
-          uv run --offline --frozen pytest -q tests/test_provider_postgres.py
+          uv run --offline --frozen pytest -q tests/test_entry_cycles.py tests/test_provider_postgres.py
 
       - name: Save Go coverage reports
         if: always()

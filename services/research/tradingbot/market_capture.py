@@ -52,7 +52,8 @@ def _decimal(value, places: int = 2) -> str:
 def capture_market(symbol: str) -> tuple[ArchiveRecord, ArchiveRecord]:
     """Return the last regular trade and indicators known at one capture cutoff."""
     symbol = _SYMBOL.validate_python(symbol)
-    ticker = yf.Ticker(symbol)
+    yahoo_symbol = "BRK-B" if symbol == "BRK.B" else symbol
+    ticker = yf.Ticker(yahoo_symbol)
     history = ticker.history(
         period="2y", interval="1d", auto_adjust=False, actions=False, prepost=False, timeout=15
     )
@@ -60,7 +61,7 @@ def capture_market(symbol: str) -> tuple[ArchiveRecord, ArchiveRecord]:
     cutoff = datetime.now(UTC)
     if (
         not isinstance(metadata, Mapping)
-        or metadata.get("symbol") != symbol
+        or metadata.get("symbol") != yahoo_symbol
         or metadata.get("currency") != "USD"
     ):
         raise ValueError("Yahoo metadata does not identify the requested USD security")
@@ -137,7 +138,7 @@ def capture_market(symbol: str) -> tuple[ArchiveRecord, ArchiveRecord]:
     latest = daily.iloc[-1]
     shared = {
         "currency": "USD",
-        "source_url": f"https://finance.yahoo.com/quote/{symbol}/history/",
+        "source_url": f"https://finance.yahoo.com/quote/{yahoo_symbol}/history/",
         "captured_at": cutoff.isoformat(),
     }
     trade = ArchiveRecord(

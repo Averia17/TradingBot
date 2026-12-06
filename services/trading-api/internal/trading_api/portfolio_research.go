@@ -25,6 +25,7 @@ const (
 
 type portfolioResearchStore interface {
 	ReadPortfolioResearch(context.Context, string, string, []jobs.ReportTarget) (jobs.PortfolioResearch, error)
+	PortfolioWatchlist(context.Context, string) (jobs.Watchlist, error)
 }
 
 type reportAccountReader interface {
@@ -46,14 +47,10 @@ type researchSection struct {
 
 // NewPortfolioResearchHandler exposes only the configured PAPER account and
 // watchlist. The caller cannot supply an account, change the universe or run jobs.
-func NewPortfolioResearchHandler(accountID, registrySHA, watchlist string, store portfolioResearchStore,
+func NewPortfolioResearchHandler(accountID, registrySHA string, store portfolioResearchStore,
 	ledger reportAccountReader) (http.Handler, error) {
 	if !jobUUID.MatchString(accountID) || !sha256Hex.MatchString(registrySHA) || store == nil || ledger == nil {
 		return nil, errors.New("Telegram research requires a paper account UUID, pinned identity registry, jobs storage and Accounts")
-	}
-	watch, err := ParsePortfolioResearchWatchlist(watchlist)
-	if err != nil {
-		return nil, err
 	}
 	slots := make(chan struct{}, 2)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -75,14 +72,14 @@ func NewPortfolioResearchHandler(accountID, registrySHA, watchlist string, store
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		if err := servePortfolioResearch(ctx, w, accountID, registrySHA, watch, store, ledger); err != nil {
+		if err := servePortfolioResearch(ctx, w, accountID, registrySHA, store, ledger); err != nil {
 			slog.Warn("portfolio research report unavailable", "error", err)
 			writeError(w, http.StatusServiceUnavailable, "report_unavailable")
 		}
 	}), nil
 }
 
-func ParsePortfolioResearchWatchlist(watchlist string) ([]jobs.ReportTarget, error) {
+func ParsePortfolioResearchWatchlist(watchlist string) ([]jobs.WatchSecurity, error) {
 	if strings.TrimSpace(watchlist) == "" {
 		return nil, nil
 	}
@@ -90,7 +87,7 @@ func ParsePortfolioResearchWatchlist(watchlist string) ([]jobs.ReportTarget, err
 	if len(entries) > jobs.MaxPortfolioResearchTargets {
 		return nil, errors.New("Telegram research watchlist exceeds its size limit")
 	}
-	targets := make([]jobs.ReportTarget, 0, len(entries))
+	targets := make([]jobs.WatchSecurity, 0, len(entries))
 	symbols := make([]string, 0, len(entries))
 	ids := make(map[string]bool, len(entries))
 	for _, entry := range entries {
@@ -100,7 +97,7 @@ func ParsePortfolioResearchWatchlist(watchlist string) ([]jobs.ReportTarget, err
 		}
 		ids[securityID] = true
 		symbols = append(symbols, symbol)
-		targets = append(targets, jobs.ReportTarget{Symbol: symbol, SecurityID: securityID})
+		targets = append(targets, jobs.WatchSecurity{Symbol: symbol, SecurityID: securityID})
 	}
 	if contract.CheckSymbols(symbols) != nil {
 		return nil, errors.New("Telegram research watchlist symbols must be valid and unique")
@@ -109,19 +106,25 @@ func ParsePortfolioResearchWatchlist(watchlist string) ([]jobs.ReportTarget, err
 }
 
 func servePortfolioResearch(ctx context.Context, w http.ResponseWriter, accountID, registrySHA string,
-	watch []jobs.ReportTarget, store portfolioResearchStore, ledger reportAccountReader) error {
+	store portfolioResearchStore, ledger reportAccountReader) error {
+	watch, err := store.PortfolioWatchlist(ctx, accountID)
+	if err != nil {
+		return err
+	}
 	account, err := ledger.GetAccount(ctx, accountID)
 	if err != nil || account.ID != accountID {
 		return errors.New("could not read configured paper account")
 	}
-	if len(account.Positions)+len(watch) > jobs.MaxPortfolioResearchTargets {
+	if len(account.Positions)+len(watch.Securities) > jobs.MaxPortfolioResearchTargets {
 		return errors.New("paper positions and watchlist exceed report size limit")
 	}
-	targets := make([]jobs.ReportTarget, 0, len(account.Positions)+len(watch))
+	targets := make([]jobs.ReportTarget, 0, len(account.Positions)+len(watch.Securities))
 	for _, position := range account.Positions {
 		targets = append(targets, jobs.ReportTarget{InstrumentID: position.ID, RegistryVersion: position.RegistryVersion, Decimals: position.Decimals})
 	}
-	targets = append(targets, watch...)
+	for _, entry := range watch.Securities {
+		targets = append(targets, jobs.ReportTarget{Symbol: entry.Symbol, SecurityID: entry.SecurityID})
+	}
 	saved, err := store.ReadPortfolioResearch(ctx, accountID, registrySHA, targets)
 	if err != nil || len(saved.ByTarget) != len(targets) {
 		return errors.New("could not read archived portfolio research")

@@ -88,6 +88,8 @@ func OpenPinnedPostgresReservations(ctx context.Context, databaseURL, owner, gen
 
 func (store *PostgresReservations) Close() { store.pool.Close() }
 
+func (store *PostgresReservations) Ping(ctx context.Context) error { return store.pool.Ping(ctx) }
+
 // ImportWalletSnapshot accepts a complete snapshot fetched independently by the
 // account writer from its pinned chain. Commitments, component slots and expiry
 // remain separate because the three finalized balance reads need not share a slot.

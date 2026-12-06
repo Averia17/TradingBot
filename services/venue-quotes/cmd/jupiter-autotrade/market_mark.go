@@ -11,31 +11,31 @@ import (
 	"tradingbot/venue-quotes/internal/quotes"
 )
 
-const rawNVDAxUnit = "100000000"
+const rawXStockUnit = "100000000"
 
-// rawNVDAxMark values 10^8 raw units regardless of the issuer's Scaled UI
+// rawXStockMark values 10^8 raw units regardless of the issuer's Scaled UI
 // multiplier. Use the sell-side bid for research and purchase cost estimates,
 // and the buy-side ask as the more conservative mark for sale cost estimates.
-func rawNVDAxMark(ctx context.Context, market *jupiter.Client, usdc jupiter.Price, ask bool) (jupiter.Price, error) {
-	bidRequest := quotes.Request{Network: quotes.SolanaMainnet, InputMint: jupiter_autotrade.NVDAxMint,
-		OutputMint: jupiter_autotrade.USDCMint, InAmount: rawNVDAxUnit}
+func rawXStockMark(ctx context.Context, market *jupiter.Client, mint string, usdc jupiter.Price, ask bool) (jupiter.Price, error) {
+	bidRequest := quotes.Request{Network: quotes.SolanaMainnet, InputMint: mint,
+		OutputMint: jupiter_autotrade.USDCMint, InAmount: rawXStockUnit}
 	bid, err := market.Quote(ctx, bidRequest)
 	if err != nil || !currentMarkQuote(bid, bidRequest, time.Now().UTC()) {
-		return jupiter.Price{}, errors.New("raw NVDAx bid unavailable")
+		return jupiter.Price{}, errors.New("raw xStock bid unavailable")
 	}
 	mark := bid
 	if ask {
 		askRequest := quotes.Request{Network: quotes.SolanaMainnet, InputMint: jupiter_autotrade.USDCMint,
-			OutputMint: jupiter_autotrade.NVDAxMint, InAmount: bid.OutAmount}
+			OutputMint: mint, InAmount: bid.OutAmount}
 		mark, err = market.Quote(ctx, askRequest)
 		now := time.Now().UTC()
 		if err != nil || !currentMarkQuote(mark, askRequest, now) || !currentMarkQuote(bid, bidRequest, now) {
-			return jupiter.Price{}, errors.New("raw NVDAx ask unavailable")
+			return jupiter.Price{}, errors.New("raw xStock ask unavailable")
 		}
 	}
-	price, ok := priceFromRawQuote(mark, usdc, ask)
+	price, ok := priceFromRawQuote(mark, mint, usdc, ask)
 	if !ok {
-		return jupiter.Price{}, errors.New("raw NVDAx quote cannot be valued in USD")
+		return jupiter.Price{}, errors.New("raw xStock quote cannot be valued in USD")
 	}
 	return price, nil
 }
@@ -47,7 +47,7 @@ func currentMarkQuote(quote quotes.Observation, request quotes.Request, now time
 		(quote.ProviderExpiresAt == nil || now.Before(*quote.ProviderExpiresAt))
 }
 
-func priceFromRawQuote(quote quotes.Observation, usdc jupiter.Price, ask bool) (jupiter.Price, bool) {
+func priceFromRawQuote(quote quotes.Observation, mint string, usdc jupiter.Price, ask bool) (jupiter.Price, bool) {
 	if usdc.Mint != jupiter_autotrade.USDCMint || usdc.Decimals != 6 {
 		return jupiter.Price{}, false
 	}
@@ -69,5 +69,5 @@ func priceFromRawQuote(quote quotes.Observation, usdc jupiter.Price, ask bool) (
 		digits.Add(digits, big.NewInt(1))
 	}
 	price := new(big.Rat).SetFrac(digits, scale)
-	return jupiter.Price{Mint: jupiter_autotrade.NVDAxMint, Decimals: 8, USDPrice: price.FloatString(12), ObservedAt: quote.ObservedAt}, price.Sign() > 0
+	return jupiter.Price{Mint: mint, Decimals: 8, USDPrice: price.FloatString(12), ObservedAt: quote.ObservedAt}, price.Sign() > 0
 }

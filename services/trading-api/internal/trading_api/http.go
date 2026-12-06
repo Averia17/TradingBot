@@ -253,6 +253,17 @@ func hasExactKeys(parts map[string]json.RawMessage, keys ...string) bool {
 }
 
 func writeError(w http.ResponseWriter, status int, code string) {
+	if response, ok := w.(*operationResponse); ok {
+		if status >= 500 {
+			response.code = code
+		} else {
+			switch code {
+			case "budget_exhausted", "paper_insufficient_funds", "paper_snapshot_stale",
+				"paper_quote_expired", "paper_conflict", "lease_conflict", "call_conflict":
+				response.code = code
+			}
+		}
+	}
 	writeJSON(w, status, map[string]string{"error": code})
 }
 

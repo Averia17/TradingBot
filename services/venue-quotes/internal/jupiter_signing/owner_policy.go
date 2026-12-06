@@ -98,10 +98,15 @@ func VerifyOwnerPolicy(canonical, signature []byte, authority ed25519.PublicKey,
 // ValidateOwnerPolicyDocument checks the terms before an owner signs or a
 // verifier accepts the canonical serialization.
 func ValidateOwnerPolicyDocument(document OwnerPolicyDocument, now time.Time) error {
-	const maxRoutes = 32
+	maxRoutes := 32
+	budgetedVersion := document.SchemaVersion == "3" || document.SchemaVersion == "4"
+	if budgetedVersion {
+		maxRoutes = 46
+	}
 	validVersion := (document.SchemaVersion == "1" && !document.AllowAutomation && document.AutomationBudget == nil) ||
 		(document.SchemaVersion == "2" && document.AllowAutomation && document.AutomationBudget == nil) ||
-		(document.SchemaVersion == "3" && document.AllowAutomation && document.AutomationBudget != nil && document.AutomationBudget.valid())
+		(budgetedVersion && document.AllowAutomation && document.AutomationBudget != nil && document.AutomationBudget.valid() &&
+			document.AutomationBudget.UnlimitedTrades == (document.SchemaVersion == "4"))
 	if !validVersion || !solana_balance.ValidAddress(document.Owner) || now.IsZero() || !now.Before(document.ExpiresAt) ||
 		len(document.Routes) == 0 || len(document.Routes) > maxRoutes {
 		return errors.New("invalid Jupiter owner policy document")
@@ -130,7 +135,23 @@ func (policy OwnerPolicy) Owner() string { return policy.owner }
 
 // AllowsAutomation requires an authenticated, unexpired policy with a lifetime budget.
 func (policy OwnerPolicy) AllowsAutomation() bool {
-	return policy.automatic && policy.budget.MaximumTrades > 0 && time.Now().Before(policy.expiresAt)
+	return policy.automatic && (policy.budget.MaximumTrades > 0 || policy.budget.UnlimitedTrades) && time.Now().Before(policy.expiresAt)
+}
+
+// AllowsAutomationRoute checks the configured profile and fee ceilings before
+// the scheduler requests research or attempts a reservation.
+func (policy OwnerPolicy) AllowsAutomationRoute(route jupiter_verify.RoutePolicy) bool {
+	if !policy.AllowsAutomation() || route.Owner != policy.owner {
+		return false
+	}
+	profile, err := RouteProfileSHA256(route)
+	limits, supported := policy.routes[profile]
+	fee, validFee := quotes.PositiveAmount(route.MaximumFeeLamports)
+	maxFee, _ := quotes.PositiveAmount(limits.MaximumFeeLamports)
+	totalFee, _ := quotes.PositiveAmount(policy.budget.MaximumTotalFeeLamports)
+	_, budgetedInput := policy.budget.MaximumInputAmountByMint[route.InputMint]
+	return err == nil && supported && validFee && budgetedInput && fee <= min(maxFee, totalFee) &&
+		route.MaximumSlippageBPS <= limits.MaximumSlippageBPS
 }
 
 // MinimumOutputFor derives the smallest permitted raw output for an exact-in

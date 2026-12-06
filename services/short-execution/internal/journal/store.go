@@ -13,6 +13,9 @@ import (
 //go:embed 001_attempts.sql
 var initialSchema string
 
+//go:embed 002_venue_orders.sql
+var venueOrdersSchema string
+
 type Store struct {
 	pool *pgxpool.Pool
 }
@@ -50,6 +53,8 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 
 func (s *Store) Close() { s.pool.Close() }
 
+func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+
 func (s *Store) migrate(ctx context.Context) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -72,17 +77,18 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := tx.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM short_execution_schema_migrations`).Scan(&version); err != nil {
 		return errors.New("read short execution schema version")
 	}
-	switch version {
-	case 0:
-		if _, err := tx.Exec(ctx, initialSchema, pgx.QueryExecModeSimpleProtocol); err != nil {
+	migrations := []string{initialSchema, venueOrdersSchema}
+	if version < 0 || version > len(migrations) {
+		return errors.New("unsupported short execution schema version")
+	}
+	for index, migration := range migrations[version:] {
+		if _, err := tx.Exec(ctx, migration, pgx.QueryExecModeSimpleProtocol); err != nil {
 			return errors.New("apply short execution journal migration")
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO short_execution_schema_migrations (version) VALUES (1)`); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO short_execution_schema_migrations (version) VALUES ($1)`,
+			version+index+1); err != nil {
 			return errors.New("record short execution journal migration")
 		}
-	case 1:
-	default:
-		return errors.New("unsupported short execution schema version")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return errors.New("commit short execution journal migration")

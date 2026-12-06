@@ -42,7 +42,7 @@ type SettlementExpectation struct {
 }
 
 // SettlementLoadedAddresses pins the writable and readonly lookup keys in v0
-// message order. The lookup settlement profile supports only native USDC and NVDAx.
+// message order. Lookup settlement supports native USDC and a registered xStock.
 type SettlementLoadedAddresses struct {
 	Writable []string `json:"writable"`
 	Readonly []string `json:"readonly"`
@@ -54,7 +54,7 @@ func (expect SettlementExpectation) Valid() bool {
 		validSettlementAddress(expect.InputMint) && validSettlementAddress(expect.OutputMint) && expect.InputMint != expect.OutputMint &&
 		expect.InputMint != solana.WrappedSol.String() && expect.OutputMint != solana.WrappedSol.String() &&
 		positiveSettlementAmount(expect.InputAmount) && positiveSettlementAmount(expect.MinimumOutputAmount) && positiveSettlementAmount(expect.MaximumFeeLamports) &&
-		(expect.LoadedAddresses == nil || (expect.validNVDAxPair() && expect.LoadedAddresses.valid()))
+		(expect.LoadedAddresses == nil || (expect.validXStockPair() && expect.LoadedAddresses.valid()))
 }
 
 func validSettlementHash(value string) bool {
@@ -62,11 +62,11 @@ func validSettlementHash(value string) bool {
 	return err == nil && len(hash) == sha256.Size && hex.EncodeToString(hash) == value
 }
 
-func (expect SettlementExpectation) validNVDAxPair() bool {
+func (expect SettlementExpectation) validXStockPair() bool {
 	if expect.InputMint == settlementNativeUSDC && expect.InputDecimals == 6 {
-		return expect.OutputMint == XStockNVDAMint && expect.OutputDecimals == xStockDecimals
+		return xStockSymbol(expect.OutputMint) != "" && expect.OutputDecimals == xStockDecimals
 	}
-	return expect.InputMint == XStockNVDAMint && expect.InputDecimals == xStockDecimals &&
+	return xStockSymbol(expect.InputMint) != "" && expect.InputDecimals == xStockDecimals &&
 		expect.OutputMint == settlementNativeUSDC && expect.OutputDecimals == 6
 }
 
@@ -412,7 +412,7 @@ func settlementATA(owner solana.PublicKey, account, mint, program string) (solan
 }
 
 func (expect SettlementExpectation) tokenProgram(mint string) string {
-	if expect.LoadedAddresses != nil && mint == XStockNVDAMint {
+	if expect.LoadedAddresses != nil && xStockSymbol(mint) != "" {
 		return token2022Program
 	}
 	return tokenProgram

@@ -1,0 +1,16 @@
+services:
+  short-execution:
+    environment:
+      TRADINGBOT_ALERT_URL: http://trade-operations-outbox:8086/v1/operations/alerts
+      TRADINGBOT_ALERT_TOKEN_FILE: /run/secrets/operations_alert_token
+    secrets: [operations_alert_token]
+    networks: [default, operations]
+
+networks:
+  operations:
+    name: tradingbot-operations
+    external: true
+
+secrets:
+  operations_alert_token:
+    file: ${TRADINGBOT_ALERT_TOKEN_FILE:?}

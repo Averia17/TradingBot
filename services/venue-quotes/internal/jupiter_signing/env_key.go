@@ -9,6 +9,7 @@ import (
 
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_verify"
+	"tradingbot/venue-quotes/internal/secret_file"
 )
 
 const (
@@ -50,7 +51,10 @@ func approvalKeyFromEnv() (environmentKey, error) {
 type environmentKey ed25519.PrivateKey
 
 func readApprovalSeed() (environmentKey, error) {
-	value := os.Getenv(ApprovalSeedEnv)
+	value, err := secret_file.Value(os.Getenv, ApprovalSeedEnv)
+	if err != nil {
+		return nil, err
+	}
 	if len(value) != base64.StdEncoding.EncodedLen(ed25519.SeedSize) {
 		return nil, errors.New(ApprovalSeedEnv + " must contain a Base64-encoded 32-byte Ed25519 seed")
 	}

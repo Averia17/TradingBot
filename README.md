@@ -64,9 +64,9 @@ go -C services/venue-quotes run ./cmd/venue-quotes
 `POST /v1/quotes` принимает входной и выходной mint и сумму в минимальных
 единицах входного токена. `POST /v1/quotes/round-trip` дополнительно запрашивает
 обратную котировку на ожидаемый выход первого свопа.
-Локальный ключ можно хранить в `services/venue-quotes/.env` строкой
-`TRADINGBOT_JUPITER_API_KEY=...`. Команды Go с `-C services/venue-quotes`
-читают его при запуске. Явная переменная процесса имеет приоритет.
+Локальный ключ `TRADINGBOT_JUPITER_API_KEY` задаётся в корневом `.env`.
+Команды Go с `-C services/venue-quotes` читают его при запуске. Явная
+переменная процесса имеет приоритет.
 
 Пример котировки обмена 100 USDC на NVDAx для второго терминала.
 
@@ -201,7 +201,7 @@ $env:TRADINGBOT_RESEARCH_ARCHIVE_ROOT = '/archive'
 $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF = 'identity-registry.json'
 $registryPath = Join-Path $env:TRADINGBOT_PAPER_ARCHIVE_DIR $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF
 $env:TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256 = (Get-FileHash $registryPath -Algorithm SHA256).Hash.ToLowerInvariant()
-docker compose -f deploy/research/compose.yaml up -d --build --wait research-worker
+docker compose --env-file .env -f deploy/research/compose.yaml up -d --build --wait research-worker
 ```
 
 Передайте те же `--identity-registry-ref` и `--identity-registry-sha256`
@@ -235,46 +235,41 @@ Research-команда `equity-theses --recommend-route` возвращает `
 привязанные к исследованию. Для оценки маршрута используется тот же прогноз
 без дополнительного вызова модели.
 
-Для изолированного шорта Phoenix с залогом USDC сигнал также возвращает
+Для изолированного шорта Trade[XYZ] с залогом USDC сигнал версии `0.2` возвращает
 выбранное плечо и объект `liquidation` с ценой входа, текущей mark price,
-расчётным уровнем ликвидации по mark price, залогом, стрессовыми издержками
-и расстоянием до ликвидации в базисных пунктах. Уровень вычисляет Go по
-нормализованному снимку и округляет вниз до шага цены. Кандидат исключается,
+расчётным уровнем ликвидации по mark price, количеством, залогом, стрессовыми
+издержками и расстоянием до ликвидации в базисных пунктах. Go вычисляет
+уровень по нормализованному снимку. Кандидат исключается,
 если ликвидация возможна в заданном политикой стресс-сценарии роста.
 Оценка относится к одной новой позиции с залогом USDC и зависит от цены
 исполнения, funding и состояния счёта. Полный отчёт `equity-route` содержит
 оценки по рассмотренным уровням плеча и причины отклонения кандидатов.
-[Модель маржи Phoenix](https://docs.phoenix.trade/phoenix/margin-and-risk/margin-math#liquidation-estimates)
+[Модель маржи Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/liquidations)
 
-Для расчёта передайте в `perp.phoenix_liquidation` цену входа для конкретного
-размера, mark price, шаг цены и `maintenance_factor_bps` из того же снимка
-рынка. `venue_max_leverage` берётся из действующей ступени для этого размера,
-а `maintenance_margin_bps` равен округлённому вверх отношению
-`maintenance_factor_bps / venue_max_leverage`. Поле `liquidation` включается
-в сигнал при наличии параметров расчёта.
-
-`phoenix-short-study` собирает такой снимок напрямую из публичного API
-Phoenix. Команда берёт стакан, mark и index price, комиссию taker, funding,
-ступени плеча и границу внешней сессии. Издержки рассчитаны для заданного
-количества на обе стороны стакана. При недостаточной глубине, устаревших
-данных или ошибке API команда отклоняет снимок.
-[API рынка Phoenix](https://docs.phoenix.trade/sdk/markets)
+`hyperliquid-short-study` читает рынки `xyz:SYMBOL` в публичном API Hyperliquid
+mainnet. Команда берёт обе стороны стакана, mark price, oracle price,
+часовой funding и действующее ограничение плеча. Она рассчитывает
+издержки на заданное количество с учётом `taker_fee_bps` из политики
+владельца. Команда отклоняет устаревшие снимки и рынки с недостаточной
+глубиной или многоступенчатой маржой.
+[Рыночные данные Hyperliquid](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals)
 
 План `--plan` содержит `schema_version: "0.1"`, `symbol`, `security_id`,
-`horizon_hours`, целое положительное `quantity`, подтверждение
+`horizon_hours`, целое положительное `quantity`, `external_session_until`
+в RFC 3339, десятичную строку `taker_fee_bps`, подтверждение
 `corporate_action_window_clear`, поля `market_stress_up_bps` и
 `market_stress_down_bps`, `execution_stress_bps`, `basis_stress_bps`,
 `funding_stress_bps`, `max_input_age_seconds` и `policy` из схемы исследования.
-В `account` передайте `source: "owner_supplied_phoenix_account"`,
+В `account` передайте `source: "owner_supplied_phantom_account"`,
 `snapshot_id`, SHA-256 исходного снимка как `snapshot_sha256`,
 `observed_at`, `available_at`, `perp_collateral_usd`,
 `remaining_stress_budget_usd`, `has_open_perps` и `has_pending_orders`.
 Сигнал сохраняет хеш рыночного ответа и происхождение снимка счёта в
-`phoenix_inputs`. Баланс и позиции в нём предоставлены владельцем и служат
+`hyperliquid_inputs`. Баланс и позиции в нём предоставлены владельцем и служат
 входом для исследования.
 
 ```powershell
-go -C services/trading-api run ./cmd/phoenix-short-study --plan $phoenixPlan > $studyPath
+go -C services/trading-api run ./cmd/hyperliquid-short-study --plan $hyperliquidPlan > $studyPath
 ```
 
 Подготовьте нормализованный снимок по [схеме исследования](services/trading-api/internal/contract/equity-route-study.schema.json).
@@ -292,53 +287,75 @@ uv --directory services/research run --frozen tradingbot schema --document short
 `short-execution` владеет отдельным журналом PostgreSQL и исполняет только
 заявки `execution_mode: "live"` после подтверждения подписи и повторной
 проверки площадки. Общий интерфейс адаптера покрывает подготовку, проверку
-подписи, отправку и сверку. Первый адаптер использует Phoenix на Solana
-mainnet. Он сверяет актуальное состояние изолированного субсчёта,
-лимит цены, объём, плечо и комиссию сети. Выход отправляется с `reduce-only`.
-[API ордеров Phoenix](https://docs.phoenix.trade/sdk/orders)
+подписи, отправку и сверку. Адаптер работает напрямую с Hyperliquid
+mainnet для Ethereum-адреса владельца в Phantom. Он проверяет делегированный
+API-кошелёк, доступный залог USDC, плечо в изолированном режиме, стакан и
+расстояние до расчётной ликвидации. Перед открытием сервис также проверяет
+верхнюю оценку комиссии taker по текущей таблице Hyperliquid и режиму
+рынка. Открытие отправляется как IOC sell,
+закрытие как IOC buy с `reduce-only`.
+[Phantom equity perps](https://help.phantom.com/articles/46856867235603) ·
+[Hyperliquid Exchange API](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint)
 
 `TRADINGBOT_SHORTS_ENABLED=false` используется по умолчанию. Сервис в этом
 режиме запускается без торговых ключей, отвечает на `GET /healthz` и
 отклоняет запросы к шортам до подключения к площадке или базе.
 
 ```powershell
-docker compose -f deploy/short-execution.compose.yaml up -d --build
+docker compose --env-file .env -f deploy/short-execution.compose.yaml up -d --build
 Invoke-RestMethod http://127.0.0.1:8085/healthz
 go -C services/short-execution run ./cmd/short-execution intent --signal $signalPath --id $intentId --limit-price-usd $limitPrice --collateral-usdc $fundedCollateral
 ```
 
 Подкоманда `intent` формирует заявку из сохранённого вывода
-`equity-theses --recommend-route`. Она привязывает SHA-256 сигнала, требует
-указанные владельцем цену и реальный залог и выводит JSON без обращения к
-площадке. Для подачи заявки нужен отдельный Bearer-токен сервиса.
+`equity-theses --recommend-route`. Она принимает наблюдение Hyperliquid
+младше пяти минут, привязывает SHA-256 сигнала, требует указанные владельцем
+минимальную цену входа и предел залога, выводит JSON без обращения к
+площадке. Для подачи заявки нужен отдельный Bearer-токен сервиса. В ответе
+`POST /v1/shorts` поле `prepared` содержит данные для независимого signer,
+включая `message_sha256`. Подкоманда signer принимает только утверждённый
+хеш сообщения, сверяет действие и лимиты по своей копии политики и выводит
+тело для `/submit`.
+
+```powershell
+$prepared.prepared | ConvertTo-Json -Depth 10 -Compress | go -C services/short-execution run ./cmd/short-sign --config $signerConfig --approve-message-sha256 $approvedMessageHash
+```
 
 | HTTP | Действие |
 |---|---|
 | `POST /v1/shorts` | Проверить [live-заявку](services/short-execution/intent.schema.json) и зафиксировать проверенное неподписанное сообщение. |
-| `POST /v1/shorts/{id}/submit` | Принять `signed_transaction_base64` с подписью торгового кошелька над подготовленным сообщением и отправить её один раз. |
-| `POST /v1/shorts/{id}/reconcile` | Сверить сигнатуру, финальность и исполнения. При недостающих данных попытка остаётся открытой до сверки. |
+| `POST /v1/shorts/{id}/submit` | Принять `signed_transaction_base64` с точным EIP-712-подписанным ордером и отправить его один раз. |
+| `POST /v1/shorts/{id}/reconcile` | Проверить терминальный статус заявки по биржевому ID и сверить исполнения, включая частичные. |
 | `GET /v1/shorts/{id}` | Прочитать сохранённую попытку. |
 
-Для будущего включения нужны подтверждённый допуск владельца и разрешение
-Phoenix на автоматизированный доступ. В конфигурации укажите `adapter:
-"phoenix"`, `venue_automation_approved: true`, публичные ключи владельца и
-заранее пополненного изолированного субсчёта, максимальный залог, плечо,
-сетевую комиссию, хеш данных программы Phoenix и закреплённые счета и единицы
-разрешённых рынков. Структура конфигурации определена типом
-[`phoenix_adapter.Config`](services/short-execution/internal/phoenix_adapter/adapter.go).
-Файлы конфигурации, токена, DSN отдельной базы и mainnet RPC задаются
+Для включения нужны подтверждённый допуск владельца к рынкам Trade[XYZ],
+активное разрешение от Ethereum-адреса Phantom для отдельного именованного
+Hyperliquid API-кошелька, реальный баланс USDC в режиме Standard или
+Unified и заранее установленные изолированное плечо и режим маржи рынка.
+Используйте выделенный аккаунт Phantom для этого контура. В конфигурации
+задайте `"adapter": "hyperliquid"`, `"venue_automation_approved": true` и объект
+`hyperliquid` по [схеме конфигурации](services/short-execution/internal/hyperliquid_adapter/adapter.go)
+с публичными адресами Phantom и API-кошелька, лимитами и разрешёнными рынками
+с закреплёнными `asset_id`. Приватный ключ API-кошелька передаётся только
+независимому signer через `TRADINGBOT_HYPERLIQUID_AGENT_KEY_FILE`. При потере
+ответа с биржевым ID журнал сохраняет попытку в неопределённом состоянии
+и блокирует новую заявку для этого аккаунта.
+
+Файлы конфигурации, токена и DSN отдельной базы задаются
 переменными `TRADINGBOT_SHORTS_CONFIG_FILE`, `TRADINGBOT_SHORTS_TOKEN_FILE`,
-`TRADINGBOT_SHORTS_DATABASE_URL_FILE` и `TRADINGBOT_SHORTS_RPC_URL_FILE`.
+`TRADINGBOT_SHORTS_DATABASE_URL_FILE`.
 Контейнер с этими файлами запускается через отдельный
 [`short-execution.live.compose.yaml`](deploy/short-execution.live.compose.yaml).
-[Условия Phoenix](https://www.phoenix.trade/terms-of-service)
 
 ## Локальный контур в Docker Compose
 
 ### Разработка
 
+Скопируйте [шаблон](.env.example) в `.env` в корне репозитория и заполните
+параметры нужных сервисов. Запускайте команды Compose из корня с `--env-file .env`.
+
 ```powershell
-docker compose --project-name tradingbot-dev -f deploy/compose.yaml up -d --build --wait
+docker compose --env-file .env --project-name tradingbot-dev -f deploy/compose.yaml up -d --build --wait
 ```
 
 Проект `tradingbot-dev` использует собственные образы, сеть и тома. Trading API
@@ -355,13 +372,55 @@ Accounts.
 
 ### Production
 
+#### Подтверждение сделки в Phantom
+
+Команда `jupiter-phantom --manual-build` обслуживает один цикл покупки и продажи
+заданного xStock за USDC. Она проверяет точные маршруты, резервы, подпись и
+финализацию. Кошелёк Phantom подписывает каждую транзакцию. Серверному
+проверяющему нужен отдельный ключ одобрения, например через
+`TRADINGBOT_JUPITER_APPROVAL_SEED_B64_FILE`.
+
+Для лимитов ручного режима используйте политику версии 1 и
+`jupiter-owner-approval --manual`. В этом режиме политику может подписать тот же
+кошелёк, который подписывает сделки. Профили маршрутов привязаны к этому адресу.
+
+Для просмотра из Telegram установите `TRADINGBOT_TELEGRAM_OWNER_USER_ID` и
+`TRADINGBOT_TELEGRAM_PHANTOM_REVIEW_URL`. Команда `/trade` в личном чате с ботом
+выдаёт кнопку открытия настроенной страницы. На странице пользователь
+подключает Phantom, проверяет условия и отдельно запрашивает подпись.
+
+Удалённая страница требует HTTPS-прокси на доверенном домене. Задайте
+`TRADINGBOT_JUPITER_PHANTOM_LISTEN` как постоянный адрес `127.0.0.1:порт`,
+`TRADINGBOT_JUPITER_PHANTOM_REVIEW_ORIGIN` как точный HTTPS origin и
+`TRADINGBOT_JUPITER_PHANTOM_REVIEW_PASSWORD_SHA256` как SHA-256 случайного пароля.
+Прокси передаёт исходные `Host` и `Authorization`. Логин страницы `tradingbot`.
+Telegram получает только URL страницы. При запросе подписи Phantom сам
+применяет разрешение Auto-Confirm, если оно доступно для этой страницы и ещё
+действует. [Ограничения Auto-Confirm](https://help.phantom.com/articles/19385761078547)
+
+#### Автоторговля
+
 Проект `tradingbot-prod` использует отдельные образы и базы. Для реальных
 сделок Jupiter требуется явный запуск профиля `live` и действующая
-подписанная политика владельца версии 3. Разрешённый маршрут обменивает
-USDC и NVDAx в Solana. Подписант работает под отдельной учётной записью.
+подписанная политика владельца версии 3 или 4. Подписант работает под отдельной
+учётной записью.
+
+Реестр Solana содержит mint-адреса 16 xStocks, выбранных для live. Конфигурация
+версии 2 привязывает каждую бумагу к записи в архиве и к отдельным маршрутам
+покупки и продажи за USDC. Автоторговля использует один кошелёк и один журнал.
+Она пересматривает открытую позицию, а при свободном портфеле выбирает одну
+бумагу по часовому расписанию. Для покрытия 16 бумаг нужны 32 профиля
+маршрутов в подписанной политике.
+
+Команда `jupiter-autotrade --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS]`
+проверяет один неподписанный прямой маршрут Raydium CLMM. Она сверяет
+роли аккаунтов, адрес пула и его mint с финализированным состоянием
+Solana и возвращает черновик профиля с суммами и комиссиями котировки.
+Подготовка черновика не резервирует
+средства и не отправляет транзакцию.
 
 Заполните [пример окружения prod](deploy/.env.prod.example) и сохраните
-файл вне репозитория с доступом только для оператора запуска. Запишите
+как `.prod.env` на хосте деплоя с доступом только для оператора запуска. Запишите
 значения паролей БД, токенов, ключей провайдеров и адреса Solana RPC
 в отдельные защищённые файлы вне Git. Укажите их абсолютные пути в
 параметрах `TRADINGBOT_PROD_*_FILE`. Compose монтирует каждый файл только
@@ -376,16 +435,7 @@ SSH-подписанту. Отдельный процесс публикует �
 В этих настройках укажите
 `research_url` равным `http://127.0.0.1:8080`, `archive_root` равным
 `/archive` и `signer.identity_file` равным `/run/tradingbot/signer-key`.
-Ключи кошелька и одобрения находятся только у подписанта.
-
-Для [локального подписанта Windows](#локальный-подписант-windows-для-автоторговли)
-задайте `signer.backend: windows_dpapi` и
-`signer.address: host.docker.internal:18673` в настройках executor.
-Подписант слушает на `127.0.0.1:18673`. Его
-`TRADINGBOT_JUPITER_RESERVATION_URL` указывает на
-`http://127.0.0.1:18674` с токеном reservation bridge из prod. Режим
-автоторговли `aws_kms` отключён до появления независимого журнала лимитов
-для внешнего подписанта.
+Для подписания используется [Coinbase CDP](#coinbase-cdp-для-автоторговли-jupiter).
 
 Для первого перехода с прежнего live-запуска остановите его планировщик.
 Если кошелёк уже использовался, сначала инициализируйте обе prod-базы
@@ -409,22 +459,23 @@ sh deploy/deploy_prod.sh --build-only
 
 Утвердите проверенную конфигурацию перед деплоем. Команда `make`
 выводит SHA-256 файла блокировки. Храните эту контрольную сумму отдельно
-от `production.env`, например в защищённой конфигурации запуска.
+от `.prod.env`, например в защищённой конфигурации запуска.
 Проверка связывает точное содержимое окружения, Compose, настроек, политики
 и файловых секретов с этим хешем. Для архива проверяется путь, поскольку
 его данные пополняются в ходе работы. При изменении утверждённых настроек
 утвердите новый хеш.
 
 ```sh
-python deploy/prod_config_lock.py make --env-file /path/to/prod.env --out /path/to/production.lock.json
-sh deploy/deploy_prod.sh --env-file /path/to/prod.env \
+python deploy/prod_config_lock.py make --env-file /path/to/.prod.env --out /path/to/production.lock.json
+sh deploy/deploy_prod.sh --env-file /path/to/.prod.env \
   --config-lock /path/to/production.lock.json --expected-config-lock-sha256 "$reviewed_lock_sha256"
 ```
 
-На Windows Git Bash принимает пути вида `C:/TradingBot/prod.env`.
+На Windows Git Bash принимает пути вида `C:/TradingBot/.prod.env`.
 [Установщик конфигурации](deploy/live/install_prod_config.ps1) переносит
 проверенные по манифесту файлы в новую версию в
-`C:/ProgramData/TradingBot-ProdConfig`. Установка требует подтверждения
+`C:/ProgramData/TradingBot-ProdConfig`. В установленном комплекте файл окружения
+называется `production.env`. Установка требует подтверждения
 администратора. Обычная учётная запись запуска получает только чтение.
 Обычный деплой останавливает прежний контейнер автоторговли и запускает
 prod без профиля `live`.
@@ -451,6 +502,72 @@ Runner с меткой `tradingbot-prod` должен иметь Docker Compose 
 При переносе на отдельную машину перенесите prod-тома и конфигурацию
 вместе с ней. Для нового хоста используется тот же workflow.
 
+#### Режимы торговли Jupiter в Telegram
+
+Планировщик Jupiter поддерживает три режима. Статус показывает оба
+переключателя и действующий режим.
+
+| Manual | Live | Действие |
+|---|---|---|
+| ON | ON или OFF | Покупки и продажи после подтверждения владельца в Telegram |
+| OFF | ON | Автоматические покупки и продажи |
+| OFF | OFF | Пауза новых сделок, сверка уже отправленных продолжается |
+
+- `/trade status` показывает статус.
+- `/trade manual on` и `/trade manual off` переключают подтверждение.
+- `/trade live on` и `/trade live off` переключают автоматический режим.
+
+Покупка проходит по показанной цене или дешевле, продажа — по показанной
+цене или дороже. Сообщение фиксирует инструмент, расход и минимальное
+получение. Предложение ждёт подтверждения или отклонения владельца.
+При подтверждении планировщик запрашивает свежую котировку и отправляет
+новую транзакцию Solana, если получение по ней не меньше указанного.
+Если цена ухудшилась, бот сообщает об этом, а заявка закрывается без отправки.
+Отклонение и смена любого переключателя отменяют ожидающее предложение.
+
+На стороне планировщика переменные
+`TRADINGBOT_JUPITER_MANUAL_CONFIRMATION` и
+`TRADINGBOT_JUPITER_AUTOTRADE_ENABLED` задают начальные значения для кошелька.
+В [prod Compose](deploy/compose.prod.yaml) им соответствуют
+`TRADINGBOT_PROD_JUPITER_MANUAL_CONFIRMATION` и
+`TRADINGBOT_PROD_JUPITER_AUTOTRADE_ENABLED`. Изменения из Telegram хранятся
+в базе резервов и переживают рестарт. Для безопасного первоначального
+подключения задайте `true` для manual и `false` для live.
+
+Добавьте [trading.compose.yaml](deploy/notifications/trading.compose.yaml)
+к существующему стеку уведомлений. Передайте обоим стекам путь к одному
+отдельному файлу `TRADINGBOT_PROD_TRADE_CONTROL_TOKEN_FILE` с bearer-токеном.
+Укажите личный чат владельца, где `TRADINGBOT_TELEGRAM_CHAT_ID` совпадает
+с `TRADINGBOT_TELEGRAM_OWNER_USER_ID`. Для планировщика по-прежнему требуется
+профиль инфраструктуры `live` и действующая подписанная политика владельца.
+Bridge, планировщик и уведомления с HTTP v2 обновляются вместе. Миграция
+закрывает старые предложения с привязкой к транзакции. Форматы обмена
+описаны в [схеме HTTP](contracts/jupiter-trade-control.schema.json).
+
+#### Остановка и восстановление Jupiter
+
+При инциденте остановите планировщик и заблокируйте на хосте подписанта
+использование SSH-ключа исполнителя. После остановки сохраните резервные копии
+PostgreSQL резервов, отправок и бюджета CDP из одного окна обслуживания.
+Сохраните утверждённые настройки и подписанную политику вместе с версиями
+артефактов. При восстановлении сначала поднимите базы и примените миграции.
+
+На хосте с утверждённым `.prod.env` выполните:
+
+```sh
+docker compose --env-file .prod.env -f deploy/compose.prod.yaml --profile live stop jupiter-autotrade
+docker compose --env-file .prod.env -f deploy/compose.prod.yaml --profile live run --rm --no-deps jupiter-autotrade --reconcile
+```
+
+Сверка использует журналы и финализированный RPC. Если попытка остаётся
+`pending`, проверьте подпись, доступную в журнале, и фактические остатки по
+независимому RPC. При неизвестном исходе оставьте планировщик остановленным
+и сохраните резерв. Когда судьба заявки установлена, проверьте остаток
+конкретного xStock и получите свежую котировку выхода. Ручной выход выполняет
+владелец из восстановленного торгового кошелька. Запишите подпись,
+финализированные дельты USDC, xStock и SOL, комиссию и отклонение от котировки.
+Возобновляйте автоторговлю только после сверки журналов и остатков.
+
 ### Дополнительные сценарии research и paper
 
 Для запуска `research-worker` подключите
@@ -465,7 +582,7 @@ Trading API доступен на `127.0.0.1:18080`.
 томах `jobs-data` и `accounts-data`. [Границы данных](docs/decisions/005-service-databases.md)
 
 ```powershell
-docker compose -f deploy/research/compose.yaml up -d --build --wait trading-api trading-api-accounts
+docker compose --env-file .env -f deploy/research/compose.yaml up -d --build --wait trading-api trading-api-accounts
 ```
 
 Создайте [виртуальный счёт](#виртуальный-paper-счёт) и задайте его UUID через
@@ -485,7 +602,7 @@ docker compose -f deploy/research/compose.yaml up -d --build --wait trading-api 
 модели в закреплённом скрининге.
 
 ```powershell
-docker compose -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml --profile paper up -d --build
+docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml --profile paper up -d --build
 ```
 
 Профиль поднимает общий `research-worker`, планировщик входов и диспетчер.
@@ -496,7 +613,7 @@ docker compose -f deploy/research/compose.yaml -f deploy/research/provider.compo
 [Пример плана](contracts/valid-paper-identity-entry-cycle-plan.json) ·
 [Пример ленты](contracts/valid-paper-identity-quote-tape.json).
 
-Для отдельного анализа в Nautilus используйте `docker compose -f
+Для отдельного анализа в Nautilus используйте `docker compose --env-file .env -f
 deploy/research/compose.yaml run --rm --build evaluation doctor`.
 
 Журнал входов хранится в `paper-entry-journal`. После последнего окна
@@ -694,7 +811,7 @@ Go возвращает `not_due` до положенного пересмотр
 ```powershell
 $env:TRADINGBOT_PAPER_REVIEW_PLAN_REF = 'review-plan.json'
 $env:TRADINGBOT_PAPER_REVIEW_PLAN_SHA256 = (Get-FileHash (Join-Path $env:TRADINGBOT_PAPER_ARCHIVE_DIR $env:TRADINGBOT_PAPER_REVIEW_PLAN_REF)).Hash.ToLowerInvariant()
-docker compose -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml up -d --build research-worker research-paper-review trading-api-paper-orders-identity
+docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml up -d --build research-worker research-paper-review trading-api-paper-orders-identity
 ```
 
 Укажите пины реестра `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF` и
@@ -1294,7 +1411,7 @@ Relay читает outbox Accounts по HTTP и подтверждает его 
 о сделке не создают.
 
 ```powershell
-docker compose -f deploy/research/compose.yaml --profile paper-notifications-direct up -d --build
+docker compose --env-file .env -f deploy/research/compose.yaml --profile paper-notifications-direct up -d --build
 ```
 
 Профиль `paper-notifications` использует pgqueue в PostgreSQL Trade Events
@@ -1312,12 +1429,199 @@ go -C services/trade-events test -mod=readonly -count=1 -v ./tests
 того же образа Go. Локальная сборка проверена с
 `mirror.gcr.io/library/golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd`.
 
-## Ручной research анализ
+## Команды Telegram-бота
 
-Задайте ключ выбранного провайдера в окружении. Для файла `services/research/.env` передайте `--env-file .env` команде `uv run`. [Пример окружения](services/research/.env.example). Обновите `snapshot_id` и `as_of` в копии [portfolio-1000.json](services/research/examples/portfolio-1000.json) на действительный snapshot. Цена USDC в примере условно $1.
+В личном чате владельца `/help` и `/start` показывают команды, доступные в текущей конфигурации бота. Для справки достаточно настроить `TRADINGBOT_TELEGRAM_OWNER_USER_ID` вместе с токеном и ID чата.
+
+| Команда | Действие |
+|---|---|
+| `/portfolio` | Показать сводку PAPER-портфеля с кнопками позиций и доходности |
+| `/portfolio positions` | Показать открытые позиции |
+| `/portfolio performance [7d\|30d\|all]` | Показать доходность за выбранный период. По умолчанию `30d` |
+| `/research` | Запустить анализ TradingAgents, если настроен ручной запуск. При подключённом архиве без ручного запуска команда открывает сохранённый отчёт |
+| `/research report` | Открыть сохранённый отчёт TradingAgents |
+| `/papers` | Открыть список наблюдения |
+| `/health` | Проверить состояние сервисов |
+| `/trade` | Открыть страницу проверки сделки в Phantom |
+
+Прежние команды `/positions`, `/performance [7d|30d|all]` и `/healthcheck` также принимаются.
+
+## Список наблюдения TradingAgents в Telegram
+
+В личном чате владельца нажмите **Список бумаг** после `/help` или используйте команды.
+
+| Команда | Действие |
+|---|---|
+| `/papers` | Показать текущий список наблюдения |
+| `/papers available` или `/papers available AA` | Показать до 30 доступных для добавления бумаг, при необходимости отфильтровать по началу тикера |
+| `/papers add AAPL` | Добавить бумагу по тикеру |
+| `/papers remove AAPL` | Убрать бумагу из списка наблюдения |
+
+Прежние команды `/paper_add AAPL` и `/paper_remove AAPL` также принимаются.
+
+Добавление требует однозначной активной записи в закреплённом реестре,
+свидетельства листинга, свежей цены, отчётности и новостей в текущем архиве.
+Возраст цены определяется `max_market_age_hours` в описании архива. Для новых
+тикеров сначала опубликуйте эти данные через штатный сборщик. Список и журнал
+команд хранятся в PostgreSQL Trading API. Переменная
+`TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST` задаёт начальные пары
+`SYMBOL=security-id` только при первой инициализации списка для PAPER-счёта.
+
+Изменения вступают в силу после подтверждения команды. Новый ручной или
+плановый анализ берёт актуальный список и открытые позиции PAPER. Если анализ
+предыдущего списка уже идёт, он завершится с исходным снимком. После этого
+можно снова отправить `/research`. Удаление бумаги с открытой позицией
+сохраняет её в анализе портфеля до закрытия позиции. Исторические отчёты
+показывают исходный состав исследования. Торговые операции и live-политики
+управляются отдельно.
+
+В обоих Compose-проектах задайте `TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_SECRET_FILE`
+с абсолютным путём к одному файлу с 64-символьным нижнерегистровым hex-токеном.
+На Linux предоставьте чтение файла UID 65532, под которым работают контейнеры.
+Укажите
+`TRADINGBOT_TELEGRAM_BOT_TOKEN`, `TRADINGBOT_TELEGRAM_CHAT_ID` и
+`TRADINGBOT_TELEGRAM_OWNER_USER_ID` для бота. Для Trading API задайте
+`TRADINGBOT_TELEGRAM_RESEARCH_ACCOUNT_ID`, корень архива
+`TRADINGBOT_RESEARCH_ARCHIVE_DIR`, ссылку
+`TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF`, путь и SHA-256 закреплённого реестра
+`TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF` и `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256`.
+Пути к описанию входов и реестру относительны к корню архива.
 
 ```powershell
-uv --directory services/research run --frozen --extra evaluation tradingbot analyze --portfolio examples/portfolio-1000.json --symbols TSLA NVDA --max-calls 64 --output runtime/research-001
+docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/research/research-refresh.compose.yaml up -d --build --wait trading-api
+docker compose --env-file .env -f deploy/notifications/compose.yaml -f deploy/notifications/research-report.compose.yaml -f deploy/notifications/research-refresh.compose.yaml up -d --build --wait notifications
+```
+
+Для выполнения `/research` также нужен запущенный research worker с настройкой
+провайдера. [HTTP-контракт списка бумаг](services/trading-api/internal/contract/portfolio-watchlist-http.schema.json).
+
+Для обновления архива PAPER используйте режим сборщика с Trading API. Он
+берёт те же привязки тикеров к `security_id`, что и TradingAgents, включая
+открытые позиции, а также путь к описанию входов и хеш реестра. Если во время
+сбора изменится состав списка или версия счёта, сборщик прервёт публикацию.
+
+```powershell
+uv --directory services/research run --offline --frozen python -m tradingbot.publish_research_market --archive-root $archiveRoot --watchlist-api http://127.0.0.1:18082 --watchlist-token-file $secretFile
+```
+
+`$archiveRoot` и `$secretFile` задаются абсолютными путями к архиву и тому же
+файлу секрета, который использует Compose. В PAPER-расписании достаточно
+хранить эти пути и адрес API. Изменения списка через Telegram сохраняются в
+PostgreSQL и подхватываются на следующем запуске сборщика.
+
+Чтобы по тому же списку регулярно обновлять отчётность и корпоративные
+события SEC EDGAR, добавьте `--sec-capture` с путём к собранному
+`research-sec-capture` и `--sec-contact-file` с идентификатором сборщика
+и контактным адресом для User-Agent. При каждом запуске проверяется,
+каких эмитентов пора обновить. Повторный сбор для того же тикера и CIK
+выполняется через сутки, а добавленные бумаги собираются на ближайшем
+прогоне. Сборщик сохраняет время публикации и получения раскрытий.
+
+## Диагностика и ошибки в Telegram
+
+`/health` и `/healthcheck` доступны владельцу в личном чате существующего бота.
+Ответ содержит `OK` или `НЕ OK` по каждой проверке и код причины при отказе.
+Проверки выполняют чтение. Они не вызывают модель, не подписывают транзакции и
+не отправляют заявки.
+
+Подключите [Compose для операционных уведомлений](deploy/notifications/operations.compose.yaml)
+к основному Compose Notifications. Укажите `TRADINGBOT_TELEGRAM_OWNER_USER_ID`,
+обычные Telegram credentials, `TRADINGBOT_OPERATIONS_DB_PASSWORD_FILE` и
+`TRADINGBOT_ALERT_TOKEN_FILE`. Пути указывают на файлы с отдельным паролем
+PostgreSQL и токеном outbox от 32 символов, доступные сервисным пользователям.
+
+```powershell
+docker compose -f deploy/notifications/compose.yaml -f deploy/notifications/operations.compose.yaml up -d --build
+```
+
+Этот Compose создаёт внутреннюю сеть `tradingbot-operations`. Подключите к
+существующему набору файлов Compose [production Jupiter](deploy/operations.prod.compose.yaml),
+[paper и research](deploy/research/operations.compose.yaml) или
+[short execution](deploy/operations.short.compose.yaml) в зависимости от
+развёрнутых сервисов. Для базового локального Compose используйте
+[локальный overlay](deploy/operations.dev.compose.yaml).
+Добавляйте эти файлы и при последующих обновлениях Compose.
+Бинарник `jupiter-signer` на отдельном хосте нужно обновить для поддержки
+readiness-запроса через существующий принудительный SSH command.
+Если подписант работает отдельно от торгового планировщика, добавьте
+[Compose диагностики подписанта](deploy/notifications/operations.signer.compose.yaml)
+к проекту Notifications. Он использует существующие настройки с закреплённым
+SSH host key и файл SSH-идентичности из `TRADINGBOT_OPERATIONS_SIGNER_SETTINGS_FILE`
+и `TRADINGBOT_OPERATIONS_SIGNER_IDENTITY_FILE`. Добавьте
+`http://operations-signer-probe:8087/readyz` с mode `checks` в список бота.
+Сервис запускается в режиме диагностики подписанта с HTTP-доступом через
+сети Docker без публикации порта на хосте.
+
+`TRADINGBOT_TELEGRAM_HEALTH_TARGETS` задаёт JSON-массив адресов из сети
+Notifications. Обязательное поле `name` отображается в отчёте. Поле `mode`
+равно `checks` для детализации компонентов, `storage` для API с
+`storage_enabled` или отсутствует для простой проверки HTTP 2xx. Для
+авторизованной проверки можно указать `token_env` с именем переменной,
+доступной внутри процесса Notifications. URL и HTTP body провайдеров в отчёт
+не попадают. Kafka, её необходимые темы и доступность Telegram проверяются
+самим ботом.
+
+В production Jupiter список `TRADINGBOT_TELEGRAM_HEALTH_TARGETS` может выглядеть так.
+
+```json
+[
+  {"name":"Trade Events","url":"http://trade-operations-outbox:8086/readyz","mode":"checks"},
+  {"name":"Trading API / PostgreSQL","url":"http://prod-trading-api:8080/readyz","mode":"storage"},
+  {"name":"Research worker","url":"http://prod-research-worker:8089/readyz","mode":"checks"},
+  {"name":"Jupiter reservation bridge","url":"http://prod-jupiter-reservation-bridge:18087/readyz","mode":"checks"},
+  {"name":"Jupiter autotrade","url":"http://prod-trading-api:8087/readyz","mode":"checks"}
+]
+```
+
+Для paper и analytics используются адреса из таблицы. Включайте только
+активный вариант relay.
+
+| Компонент | URL | Mode |
+| --- | --- | --- |
+| Paper Trading API и jobs PostgreSQL | `http://paper-trading-api:8080/readyz` | `storage` |
+| Accounts и PostgreSQL | `http://paper-accounts-api:8081/readyz` | `storage` |
+| Paper research worker | `http://paper-research-worker:8089/readyz` | `checks` |
+| Paper fill relay и PostgreSQL | `http://trade-events-paper-fill-relay:8086/readyz` | `checks` |
+| Paper fill relay напрямую в Kafka | `http://trade-events-paper-fill-relay-direct:8086/readyz` | `checks` |
+| Paper account relay и PostgreSQL | `http://paper-account-relay:8086/readyz` | `checks` |
+| Portfolio Analytics, PostgreSQL и поток событий | `http://portfolio-analytics:8080/readyz` | `checks` |
+| Short journal и API-делегация Hyperliquid | `http://short-execution:8085/readyz` | `checks` |
+| Research Report Gateway | `http://research-report-gateway:8080/readyz` | `storage` |
+| Локальный Trading API и jobs PostgreSQL | `http://dev-trading-api:8080/readyz` | `storage` |
+| Локальные Accounts и PostgreSQL | `http://dev-accounts-api:8081/readyz` | `storage` |
+| Локальный research worker | `http://dev-research-worker:8089/readyz` | `checks` |
+| Локальный Jupiter adapter | `http://jupiter-adapter:8084/healthz` | HTTP |
+
+Проверка Jupiter опрашивает Trading API с токеном планировщика, базы резервов
+и отправок, Solana RPC, Price API и индикативную котировку. Через SSH она
+проверяет PostgreSQL бюджета подписанта, доступ к закреплённым аккаунтам CDP
+и Solana RPC с хоста подписанта. Research проверяет свежесть обмена с Trading
+API. В режиме OpenAI он читает метаданные настроенной модели. В режиме
+ChatGPT проверяет наличие локального входа и доступность API авторизации.
+Работоспособность генерации и право CDP на подпись подтверждаются штатными
+операциями. Для независимых API и интерфейсов добавляйте их read-only адреса
+в конфигурацию бота.
+
+Операционные события отправляются в тот же личный чат. Например, там появятся
+исчерпание бюджета LLM или подписанта, превышение лимита комиссии или полной
+стоимости, отказ paper risk policy и неизвестный статус отправки. Сервис
+передаёт только код и ссылочный ID по
+[контракту операционных событий](contracts/operations-alert.schema.json).
+Trade Events подтверждает приём HTTP `202` после записи в pgqueue,
+дедуплицирует одинаковые `source + code + reference` и публикует в отдельную
+тему `tradingbot.operations.alert.v1`. Notifications подтверждает Kafka offset
+после ответа Telegram. Повтор возможен при потере подтверждения доставки.
+Сбои передачи в PostgreSQL outbox остаются в журнале источника. Принятые
+события повторно публикуются после временного сбоя Kafka. После исчерпания
+повторов `/health` показывает `failed_tasks`, а существующий
+`trade-events --requeue-task ID` позволяет восстановить задачу.
+
+## Ручной research анализ
+
+Задайте ключ выбранного провайдера в корневом `.env`. С `uv --directory services/research` передайте `--env-file ../../.env` команде `uv run`. [Пример окружения](.env.example). Обновите `snapshot_id` и `as_of` в копии [portfolio-1000.json](services/research/examples/portfolio-1000.json) на действительный snapshot. Цена USDC в примере условно $1.
+
+```powershell
+uv --directory services/research run --env-file ../../.env --frozen --extra evaluation tradingbot analyze --portfolio examples/portfolio-1000.json --symbols TSLA NVDA --max-calls 64 --output runtime/research-001
 ```
 
 `--config my-models.json` задаёт `llm_provider`, `quick_think_llm`, `deep_think_llm` и optional tier provider/endpoints. Ключи задаются в окружении. Для OpenAI-совместимого endpoint используется `TRADINGAGENTS_MODEL_API_KEY`. Модели проекта по умолчанию — `gpt-6-luna` и `gpt-6.2-sol`.
@@ -1361,7 +1665,7 @@ $outputPath = Join-Path $capturePath 'result'
 $archiveSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $symbols = @((Get-Content -Raw -LiteralPath $archivePath | ConvertFrom-Json).records |
     Where-Object kind -eq 'bar' | Select-Object -ExpandProperty symbol -Unique)
-uv --directory services/research run --offline --frozen tradingbot analyze --portfolio $portfolioPath --symbols @symbols --data-archive $archivePath --data-sha256 $archiveSha --max-calls 1 --output $outputPath
+uv --directory services/research run --env-file ../../.env --offline --frozen tradingbot analyze --portfolio $portfolioPath --symbols @symbols --data-archive $archivePath --data-sha256 $archiveSha --max-calls 1 --output $outputPath
 ```
 
 `max-calls` — shared thread-safe ограничение provider calls, не гарантированная сумма USD. SDK retries выключены; tool rounds/output tokens ограничены. Usage сохраняется где provider возвращает metadata; USD cost пока null. Structured output failure/unknown evidence/risk mismatch → error, без BUY по умолчанию и без free-text fallback в наш contract.
@@ -1392,8 +1696,8 @@ uv --directory services/research run --offline --frozen tradingbot analyze --por
 контейнера, вставьте адрес последней страницы в терминал, где запущен вход.
 
 ```powershell
-docker compose -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml run --rm --build --no-deps research-worker provider-login
-docker compose -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml up -d --build research-worker research-paper-entry trading-api-paper-orders-identity
+docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml run --rm --build --no-deps research-worker provider-login
+docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml up -d --build research-worker research-paper-entry trading-api-paper-orders-identity
 ```
 
 Когда настроен план пересмотра, запустите `research-paper-review`.
@@ -1436,47 +1740,53 @@ uv --directory services/research run --offline --frozen pytest -v tests/test_pro
 - Real paid LLM run ещё не проверен. Интеграционные прогоны используют локальные данные и подмену внешнего провайдера.
 - Готовность live execution и фактическую доходность отслеживаем отдельно по [плану](docs/planning/plan.md), [backlog](docs/planning/todo.md) и [результатам проверок](docs/verification.md).
 
-## Локальный подписант Windows для автоторговли
+## Coinbase CDP для автоторговли Jupiter
 
-Подписант может работать на этой же машине под отдельной стандартной
-учётной записью Windows. Режим `windows_dpapi` хранит ключ торгового
-кошелька, ключ одобрения и ключ сервера SSH в трёх защищённых файлах DPAPI.
-Планировщик работает под другой учётной записью и получает только право
-запросить подпись через SSH на loopback. Публичный ключ сервера закрепляется
-в настройках планировщика.
+Создайте два отдельных Solana-аккаунта в проекте Coinbase Developer Platform.
+Сохраните зашифрованную копию экспортированного приватного ключа торгового
+кошелька на внешнем носителе. Сверьте адрес, полученный из резервной копии,
+с адресом в CDP до перевода средств. Второй аккаунт подписывает одобрения
+подписанта. Владелец может подписать политику личным кошельком Phantom.
+[Экспорт ключа Solana](https://github.com/coinbase/cdp-sdk/tree/main/typescript/packages/cdp-sdk#exporting-evm-or-solana-accounts)
 
-[Скрипт подготовки](deploy/live/prepare_local_signer.ps1) в режиме `-Check`
-показывает наличие отдельной учётной записи и хранилища. Подготовка требует
-PowerShell от администратора и проверенный `jupiter-signer.exe` с
-утверждённым SHA-256. Она создаёт хранилище под учётной записью подписанта
-и публикует только метаданные открытых ключей. Публичный адрес из
-`signer_public.json` относится к отдельному торговому кошельку.
+Запустите `jupiter-signer` под отдельной сервисной учётной записью на
+изолированном хосте. Храните CDP-учётные данные только в окружении подписанта.
+Закрепите `/абсолютный/путь/jupiter-signer --sign-cdp-auto`
+как единственную SSH-команду для ключа исполнителя и отключите интерактивный
+вход, приём клиентских переменных окружения и перенаправление портов.
+В настройках исполнителя задайте `signer.backend` равным `coinbase_cdp`,
+SSH-адрес, имя пользователя, закреплённый публичный ключ хоста и путь
+к отдельному SSH-ключу исполнителя.
 
-Под учётной записью подписанта `jupiter-signer --check-local-keys` проверяет
-хранилище и диагностическую подпись без обращения к сети. Команда
-`jupiter-signer --serve-local-auto` открывает локальный SSH-канал только с
-действующей подписанной политикой версии 3 и доступным журналом лимитов.
-Для существующего подписанта остановите старый процесс, установите
-проверенную новую сборку и выполните `prepare_local_signer.ps1 -InitializeBudget`.
-Журнал принадлежит учётной записи подписанта. Его нужно сохранять при
-обновлении и переносе хранилища. Повторный запуск с той же политикой
-учитывает уже использованные лимиты.
+Подписанту задайте `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET_FILE`,
+`CDP_WALLET_SECRET_FILE`, `TRADINGBOT_JUPITER_WALLET` с торговым адресом и
+`TRADINGBOT_JUPITER_APPROVAL_PUBLIC_KEY` с открытым ключом одобрения в Base64.
+Настройте подписанную политику, Solana RPC и доступ к reservation bridge
+по [примеру окружения подписанта](deploy/live/cdp_signer.env.example).
+`TRADINGBOT_JUPITER_SIGNER_BUDGET_DATABASE_URL` должен указывать
+на отдельную PostgreSQL-базу подписанта. Пароль можно подключить через
+`TRADINGBOT_JUPITER_SIGNER_BUDGET_DATABASE_PASSWORD_FILE`. Один раз примените
+`jupiter-signer --migrate-signer-budget` с правами миграции. Сервисной учётной
+записи достаточно читать и добавлять записи бюджета. Сохраните базу при
+переносе подписанта, поскольку в ней учтены уже использованные лимиты.
 
-Подпишите новую политику с полем `automation_budget`. В нём укажите
-`maximum_trades`, `maximum_input_amount_by_mint` с лимитами в raw единицах
-токенов и `maximum_total_fee_lamports`. Суммы задаются строками. Лимиты
-действуют на весь срок этой подписанной политики. Подписант списывает
-максимально разрешённый расход перед выдачей подписи. Для запуска используется
-[отдельное окружение подписанта](deploy/live/local_signer.env.example).
-В конфигурации `jupiter-autotrade` укажите `signer.backend` равным
-`windows_dpapi`, `signer.user` равным `tradingbot-signer`, числовой адрес
-loopback, открытый ключ сервера и путь к отдельному SSH-ключу планировщика.
+Политика `automation_budget` задаёт лимиты по mint и суммарной комиссии в raw
+единицах. Версия 3 требует положительный `maximum_trades`. Версия 4 допускает
+`maximum_trades: 0` с `unlimited_trades: true` при действующих денежных лимитах.
+Подписант записывает расход в бюджет до выдачи подписи.
 
-До включения автоторговли подтвердите владельцем лимиты, проверьте
-разделение учётных записей и восстановление доступа к хранилищу. Ключи
-зашифрованы для локальной учётной записи и компьютера. Сохраните доступ к
-этой учётной записи: сброс её пароля администратором может лишить доступа
-к ключам. [Документация DPAPI](https://learn.microsoft.com/en-us/windows/win32/seccrypto/example-c-program-using-cryptprotectdata)
+При успешном автоподписании CDP получает один запрос на подпись транзакции и
+один на подпись одобрения. Подписант проверяет обе подписи по закреплённым
+ключам. Проверка готовности по SSH делает только авторизованные чтения двух
+аккаунтов.
+
+При настройке на хосте подписанта выполните `jupiter-signer --check-cdp-keys`.
+Команда проверяет обе возможности подписания через CDP по закреплённым ключам
+без отправки в Solana. Подготовьте профили BUY и SELL на адрес торгового кошелька,
+подпишите политику и проверьте SSH, архив и финализированный баланс командой
+`jupiter-autotrade --check`. Перед первым циклом сохраните точные суммы
+котировок и предусмотрите SOL для комиссий. Для продажи получите свежую
+котировку на фактически полученное количество xStock.
 
 ## Проверки
 

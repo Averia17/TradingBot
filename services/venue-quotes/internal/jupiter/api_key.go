@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -29,7 +30,7 @@ func DevelopmentMode(getenv func(string) string) (bool, error) {
 }
 
 // ReadAPIKey uses the process setting first and otherwise reads just this key
-// from .env in the caller's working directory. It never exports file entries.
+// from the local .env. It never exports file entries.
 func ReadAPIKey(getenv func(string) string) (string, error) {
 	return ReadLocalSetting(getenv, APIKeyEnv)
 }
@@ -41,7 +42,7 @@ func ReadLocalSetting(getenv func(string) string, setting string) (string, error
 		return value, nil
 	}
 
-	file, err := os.Open(".env")
+	file, err := os.Open(localEnvPath())
 	if os.IsNotExist(err) {
 		return "", nil
 	}
@@ -80,4 +81,15 @@ func ReadLocalSetting(getenv func(string) string, setting string) (string, error
 		}
 	}
 	return result, nil
+}
+
+func localEnvPath() string {
+	cwd, err := os.Getwd()
+	if err == nil && filepath.Base(cwd) == "venue-quotes" && filepath.Base(filepath.Dir(cwd)) == "services" {
+		root := filepath.Dir(filepath.Dir(cwd))
+		if info, err := os.Stat(filepath.Join(root, "AGENTS.md")); err == nil && info.Mode().IsRegular() {
+			return filepath.Join(root, ".env")
+		}
+	}
+	return ".env"
 }

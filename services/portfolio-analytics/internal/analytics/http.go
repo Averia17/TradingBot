@@ -21,6 +21,23 @@ func HTTPHandler(store *Store, accountID string, policy Policy, streamReady func
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		checks := map[string]string{"analytics_db": "ok", "account_stream": "ok"}
+		if store.Ready(ctx) != nil {
+			checks["analytics_db"] = "database_unavailable"
+		}
+		if streamReady == nil || !streamReady() {
+			checks["account_stream"] = "stream_not_ready"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if checks["analytics_db"] != "ok" || checks["account_stream"] != "ok" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"checks": checks})
+	})
 	mux.HandleFunc("GET /v1/portfolio", func(w http.ResponseWriter, r *http.Request) {
 		query, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {

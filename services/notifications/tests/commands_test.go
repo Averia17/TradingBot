@@ -7,7 +7,101 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"tradingbot/notifications/internal/notifications"
 )
+
+func TestHelpCommand(t *testing.T) {
+	t.Run("all_features", func(t *testing.T) {
+		backend := testServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			t.Error("help must not call a backend")
+			w.WriteHeader(http.StatusBadRequest)
+		})
+		bot, stub := telegramCommands(t)
+		commands, err := notifications.NewPortfolioCommands(bot, backend.URL, fmt.Sprint(ownerID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, err := range []error{
+			commands.ConfigureResearch(backend.URL),
+			commands.ConfigureResearchRefresh(strings.Repeat("a", 64)),
+			commands.ConfigureHealth(fmt.Sprintf(`[{"name":"Trading API","url":%q}]`, backend.URL), nil, nil),
+			commands.ConfigurePhantomReview("https://trade.example.net/review"),
+		} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		ctx := runCommands(t, commands)
+		stub.command(1, ownerID+1, "/help")
+		waitFor(t, ctx, func() bool { return stub.offset.Load() == 2 })
+		if len(stub.replies) != 0 {
+			t.Fatal("unauthorized user received help")
+		}
+		stub.command(2, ownerID, "/help")
+		help := reply(t, ctx, stub)
+		for _, command := range []string{
+			"/help", "/start", "/portfolio", "/portfolio positions", "/portfolio performance [7d|30d|all]",
+			"/research", "/research report", "/papers", "/papers available [префикс]", "/papers add ТИКЕР",
+			"/papers remove ТИКЕР", "/health", "/trade", "/positions", "/performance", "/paper_add", "/paper_remove", "/healthcheck",
+		} {
+			if !strings.Contains(help.Text, command) {
+				t.Errorf("help omitted %q: %q", command, help.Text)
+			}
+		}
+		findButton(t, help, "Сохранённые отчёты")
+		findButton(t, help, "Список бумаг")
+		stub.command(3, ownerID, "/start")
+		if got := reply(t, ctx, stub); got.Text != help.Text {
+			t.Fatalf("/start returned %q, want the same text as /help", got.Text)
+		}
+	})
+	t.Run("help_only", func(t *testing.T) {
+		bot, stub := telegramCommands(t)
+		ctx := startCommands(t, bot, "", "", "")
+		stub.command(1, ownerID, "/help")
+		help := reply(t, ctx, stub)
+		if !strings.Contains(help.Text, "/help") || len(help.Keyboard.Rows) != 0 {
+			t.Fatalf("unexpected help response: %+v", help)
+		}
+		for _, command := range []string{"/portfolio", "/research", "/papers", "/health", "/trade"} {
+			if strings.Contains(help.Text, command) {
+				t.Errorf("help advertised disabled command %s", command)
+			}
+		}
+	})
+}
+
+func TestPortfolioSubcommands(t *testing.T) {
+	payload := fixture(t, "valid-paper-portfolio-report")
+	periods := []string{"30d", "7d", "7d", "30d"}
+	var requests atomic.Int32
+	analytics := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		period := r.URL.Query().Get("period")
+		index := int(requests.Add(1)) - 1
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/portfolio" || index >= len(periods) || period != periods[index] {
+			t.Errorf("unexpected analytics request %s %s", r.Method, r.URL)
+		}
+		fmt.Fprint(w, strings.Replace(string(payload), `"7d"`, fmt.Sprintf("%q", period), 1))
+	})
+	bot, stub := telegramCommands(t)
+	ctx := startCommands(t, bot, analytics.URL, "", "")
+	for i, step := range []struct{ command, expected string }{
+		{"/portfolio positions", "equity:ABC"},
+		{"/portfolio performance 7d", "1.25%"},
+		{"/performance 7d", "1.25%"},
+		{"/positions", "equity:ABC"},
+		{"/portfolio performance 1d", "/portfolio performance [7d|30d|all]"},
+	} {
+		stub.command(int64(i+1), ownerID, step.command)
+		if got := reply(t, ctx, stub).Text; !strings.Contains(got, step.expected) {
+			t.Fatalf("%s: %q, want %q", step.command, got, step.expected)
+		}
+	}
+	if got := int(requests.Load()); got != len(periods) {
+		t.Fatalf("analytics requests = %d, want %d", got, len(periods))
+	}
+}
 
 func TestPortfolioCommand(t *testing.T) {
 	payload := strings.Replace(string(fixture(t, "valid-paper-portfolio-report")), `"7d"`, `"30d"`, 1)
@@ -109,6 +203,10 @@ func TestResearchRefreshSuccess(t *testing.T) {
 	token := strings.Repeat("a", 64)
 	var starts, reads atomic.Int32
 	research := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/research/portfolio-report" {
+			fmt.Fprint(w, `{"schema_version":"1.0","status":"not_available"}`)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer "+token {
 			t.Error("missing refresh authorization")
 		}
@@ -135,9 +233,13 @@ func TestResearchRefreshSuccess(t *testing.T) {
 	})
 	bot, stub := telegramCommands(t)
 	ctx := startCommands(t, bot, "", research.URL, token)
-	stub.command(1, ownerID, "/start")
+	stub.command(1, ownerID, "/research report")
+	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "Сохранённых отчётов") || starts.Load() != 0 {
+		t.Fatalf("archive lookup returned %q, jobs started=%d", got, starts.Load())
+	}
+	stub.command(2, ownerID, "/start")
 	button := findButton(t, reply(t, ctx, stub), "Запустить анализ TradingAgents")
-	stub.click(2, ownerID, button)
+	stub.click(3, ownerID, button)
 	if message := reply(t, ctx, stub); !strings.Contains(message.Text, "в очереди") {
 		t.Fatalf("unexpected queued reply: %q", message.Text)
 	}

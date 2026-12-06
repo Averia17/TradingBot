@@ -14,7 +14,7 @@ import (
 	"tradingbot/trading-api/internal/trading_api"
 )
 
-func configurePortfolioRefresh(mux *http.ServeMux, accountID, watchlist, registrySHA string, maxAge time.Duration,
+func configurePortfolioRefresh(mux *http.ServeMux, accountID, registrySHA string, maxAge time.Duration,
 	store *jobs.Store, paper trading_api.PaperAccountStore) (func(context.Context), error) {
 	interval, err := portfolioRefreshInterval(os.Getenv(portfolioRefreshIntervalEnv))
 	if err != nil {
@@ -28,23 +28,20 @@ func configurePortfolioRefresh(mux *http.ServeMux, accountID, watchlist, registr
 	if accountID == "" || store == nil || !ok {
 		return nil, errors.New("portfolio research refresh requires the configured PAPER account, Accounts and jobs storage")
 	}
-	watch, err := trading_api.ParsePortfolioResearchWatchlist(watchlist)
-	if err != nil {
-		return nil, err
-	}
-	bindings := make([]paper_workflow.ResearchSecurityBinding, len(watch))
-	for i, target := range watch {
-		bindings[i] = paper_workflow.ResearchSecurityBinding{Symbol: target.Symbol, SecurityID: target.SecurityID}
-	}
+	inputRef := os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF")
+	registryRef := os.Getenv("TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF")
 	preparer, err := paper_workflow.NewInteractiveResearch(os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_ARCHIVE_ROOT"),
-		os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF"),
-		paper_workflow.ArchiveReference{Ref: os.Getenv("TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF"), SHA256: registrySHA}, bindings)
+		inputRef, paper_workflow.ArchiveReference{Ref: registryRef, SHA256: registrySHA})
 	if err != nil {
 		return nil, err
 	}
 	refresher, err := trading_api.NewPortfolioRefresher(accountID, registrySHA, maxAge, store,
 		func(ctx context.Context) (trading_api.PortfolioRefreshInput, error) {
-			prepared, err := preparer.Prepare(ctx, ledger, accountID, time.Now())
+			watch, err := store.PortfolioWatchlist(ctx, accountID)
+			if err != nil {
+				return trading_api.PortfolioRefreshInput{}, err
+			}
+			prepared, err := preparer.Prepare(ctx, ledger, accountID, time.Now(), watch.Securities)
 			if err != nil {
 				return trading_api.PortfolioRefreshInput{}, err
 			}
@@ -54,6 +51,7 @@ func configurePortfolioRefresh(mux *http.ServeMux, accountID, watchlist, registr
 			}
 			return trading_api.PortfolioRefreshInput{
 				Portfolio: prepared.Portfolio, MarketAsOf: prepared.MarketAsOf, PolicyVersion: prepared.PolicyVersion,
+				WatchlistRevision:     watch.Revision,
 				StrategyProfile:       prepared.StrategyProfile,
 				AddOnlyCashReserveBPS: prepared.AddOnlyCashReserveBPS,
 				RegistryRef:           prepared.IdentityRegistry.Ref, DataRef: prepared.DataManifest.Ref,
@@ -70,6 +68,15 @@ func configurePortfolioRefresh(mux *http.ServeMux, accountID, watchlist, registr
 		}
 		mux.Handle(trading_api.PortfolioRefreshPath, handler)
 		mux.Handle(trading_api.PortfolioRefreshPath+"/", handler)
+		watchlist, err := trading_api.NewPortfolioWatchlistHandler(accountID, token, store, paper, preparer.WatchlistCatalog,
+			trading_api.PortfolioCollectionConfig{InputRef: inputRef, RegistryRef: registryRef, RegistrySHA256: registrySHA,
+				Targets: preparer.CollectionTargets})
+		if err != nil {
+			return nil, err
+		}
+		mux.Handle(trading_api.PortfolioWatchlistPath, watchlist)
+		mux.Handle(trading_api.PortfolioWatchlistPath+"/available", watchlist)
+		mux.Handle(trading_api.PortfolioWatchlistPath+"/collection", watchlist)
 	}
 	if interval == 0 {
 		return nil, nil

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>NVDAx в Phantom · TradingBot</title>
+  <title>Обмен в Phantom · TradingBot</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" defer></script>
 </head>
@@ -17,12 +17,12 @@
 
     <section class="ticket" aria-labelledby="market">
       <div class="intro">
-        <h1 id="market">NVDAx <span>↔</span> USDC</h1>
+        <h1 id="market">Подключение Phantom</h1>
         <p id="trade-intro">Одна покупка и одна продажа через Phantom.</p>
       </div>
       <ol id="trade-steps" class="legs" aria-label="Шаги обмена">
-        <li id="buy-step"><span>01</span><strong>Покупка NVDAx</strong><small>За USDC</small></li>
-        <li id="sell-step"><span>02</span><strong>Продажа NVDAx</strong><small>Обратно в USDC</small></li>
+        <li id="buy-step"><span>01</span><strong id="buy-asset">Покупка</strong><small>За USDC</small></li>
+        <li id="sell-step"><span>02</span><strong id="sell-asset">Продажа</strong><small>Обратно в USDC</small></li>
       </ol>
       <div class="wallet">
         <div>
@@ -31,12 +31,16 @@
         </div>
         <button id="connect" class="secondary" type="button" disabled>Подключить Phantom</button>
       </div>
+      <div id="auto-confirm" hidden>
+        <button id="toggle-auto-confirm" class="secondary" type="button">Запросить Auto-Confirm</button>
+        <p id="auto-confirm-status" role="status" aria-live="polite"></p>
+      </div>
       <dl id="quote" class="quote" hidden>
         <div><dt>К списанию</dt><dd id="input-amount"></dd></div>
         <div><dt>Минимум к получению</dt><dd id="minimum-output"></dd></div>
         <div><dt>Сетевая комиссия</dt><dd id="fee"></dd></div>
       </dl>
-      <p id="unit-note" class="unit-note" hidden>Raw NVDAx — минимальные единицы сети. В Phantom сумма может отображаться с множителем.</p>
+      <p id="unit-note" class="unit-note" hidden>Raw — минимальные единицы сети. В Phantom сумма xStock может отображаться с множителем.</p>
       <div id="results" class="results" hidden>
         <p id="buy-result" hidden></p>
         <p id="sell-result" hidden></p>

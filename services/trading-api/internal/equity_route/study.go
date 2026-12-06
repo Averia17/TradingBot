@@ -120,35 +120,37 @@ type perpCosts struct {
 }
 
 type perpQuote struct {
-	Observation          observation              `json:"observation"`
-	ExternalSessionUntil *time.Time               `json:"external_session_until"`
-	MarkBasis            int                      `json:"mark_basis_bps"`
-	MarginMode           string                   `json:"margin_mode"`
-	MaxLeverage          int                      `json:"venue_max_leverage"`
-	Maintenance          int                      `json:"maintenance_margin_bps"`
-	Long                 *perpCosts               `json:"long"`
-	Short                *perpCosts               `json:"short"`
-	PhoenixLiquidation   *phoenixLiquidationInput `json:"phoenix_liquidation,omitempty"`
+	Observation            observation                  `json:"observation"`
+	ExternalSessionUntil   *time.Time                   `json:"external_session_until"`
+	MarkBasis              int                          `json:"mark_basis_bps"`
+	MarginMode             string                       `json:"margin_mode"`
+	MaxLeverage            int                          `json:"venue_max_leverage"`
+	Maintenance            int                          `json:"maintenance_margin_bps"`
+	Long                   *perpCosts                   `json:"long"`
+	Short                  *perpCosts                   `json:"short"`
+	HyperliquidLiquidation *hyperliquidLiquidationInput `json:"hyperliquid_liquidation,omitempty"`
 }
 
-type PhoenixInputs struct {
+type HyperliquidInputs struct {
 	MarketObservationSHA256 string    `json:"market_observation_sha256"`
+	MarketObservedAt        time.Time `json:"market_observed_at"`
+	MarketAvailableAt       time.Time `json:"market_available_at"`
 	AccountSource           string    `json:"account_source"`
 	AccountSnapshotSHA256   string    `json:"account_snapshot_sha256"`
 	AccountObservedAt       time.Time `json:"account_observed_at"`
 }
 
 type Study struct {
-	Version       string         `json:"schema_version"`
-	Source        string         `json:"source_mode"`
-	InputSHA256   string         `json:"normalization_input_sha256,omitempty"`
-	AsOf          time.Time      `json:"as_of"`
-	Horizon       int            `json:"horizon_hours"`
-	Account       account        `json:"account"`
-	Policy        policy         `json:"policy"`
-	Securities    []security     `json:"securities"`
-	PhoenixInputs *PhoenixInputs `json:"phoenix_inputs,omitempty"`
-	digest        string
+	Version           string             `json:"schema_version"`
+	Source            string             `json:"source_mode"`
+	InputSHA256       string             `json:"normalization_input_sha256,omitempty"`
+	AsOf              time.Time          `json:"as_of"`
+	Horizon           int                `json:"horizon_hours"`
+	Account           account            `json:"account"`
+	Policy            policy             `json:"policy"`
+	Securities        []security         `json:"securities"`
+	HyperliquidInputs *HyperliquidInputs `json:"hyperliquid_inputs,omitempty"`
+	digest            string
 }
 
 type StudyInfo struct {
@@ -187,12 +189,15 @@ func LoadStudy(raw []byte) (Study, error) {
 			return Study{}, fmt.Errorf("duplicate security or symbol")
 		}
 		ids[sec.ID], symbols[sec.Symbol] = true, true
-		if err := validateSecurity(sec, marketOwners, brokerOwners); err != nil {
+		if err := validateSecurity(sec, marketOwners, brokerOwners, s.HyperliquidInputs != nil); err != nil {
 			return Study{}, fmt.Errorf("security %s: %w", sec.ID, err)
 		}
 	}
-	if s.PhoenixInputs != nil {
-		if err := s.validatePhoenixInputs(); err != nil {
+	if (s.Version == "0.2") != (s.HyperliquidInputs != nil) {
+		return Study{}, fmt.Errorf("invalid study version and market provenance")
+	}
+	if s.HyperliquidInputs != nil {
+		if err := s.validateHyperliquidInputs(); err != nil {
 			return Study{}, err
 		}
 	}
@@ -200,24 +205,28 @@ func LoadStudy(raw []byte) (Study, error) {
 	return s, nil
 }
 
-func (s Study) validatePhoenixInputs() error {
-	p := s.PhoenixInputs
+func (s Study) validateHyperliquidInputs() error {
+	p := s.HyperliquidInputs
 	if s.Source != "observed_market" || s.InputSHA256 == "" || len(s.Securities) != 1 ||
-		p.AccountObservedAt.IsZero() || p.AccountObservedAt.After(s.AsOf) {
-		return fmt.Errorf("invalid Phoenix input provenance")
+		p.AccountObservedAt.IsZero() || p.AccountObservedAt.After(s.AsOf) ||
+		s.AsOf.Sub(p.AccountObservedAt) > time.Duration(s.Policy.MaxObservationAge)*time.Second ||
+		p.MarketObservedAt.IsZero() || p.MarketAvailableAt.Before(p.MarketObservedAt) || p.MarketAvailableAt.After(s.AsOf) {
+		return fmt.Errorf("invalid Hyperliquid input provenance")
 	}
 	for _, entry := range s.Securities[0].Sizes {
 		if entry.Spot != nil || entry.StockShort != nil ||
-			entry.Perp == nil || entry.Perp.PhoenixLiquidation == nil ||
-			!strings.HasPrefix(entry.Perp.Observation.MarketID, "phoenix-") ||
-			entry.Perp.Observation.SHA256 != p.MarketObservationSHA256 {
-			return fmt.Errorf("Phoenix observations do not match source provenance")
+			entry.Perp == nil || entry.Perp.HyperliquidLiquidation == nil ||
+			entry.Perp.Observation.MarketID != "xyz:"+s.Securities[0].Symbol ||
+			entry.Perp.Observation.SHA256 != p.MarketObservationSHA256 ||
+			!entry.Perp.Observation.ObservedAt.Equal(p.MarketObservedAt) ||
+			!entry.Perp.Observation.AvailableAt.Equal(p.MarketAvailableAt) {
+			return fmt.Errorf("Hyperliquid observations do not match source provenance")
 		}
 	}
 	return nil
 }
 
-func validateSecurity(sec security, marketOwners map[string]string, brokerOwners map[int32]string) error {
+func validateSecurity(sec security, marketOwners map[string]string, brokerOwners map[int32]string, hasHyperliquidInputs bool) error {
 	sizes := map[string]bool{}
 	if sec.HeldSpot != nil {
 		if sec.HeldSpot.Notional.Sign() <= 0 {
@@ -236,7 +245,7 @@ func validateSecurity(sec security, marketOwners map[string]string, brokerOwners
 		sizes[key] = true
 		if q := size.StockShort; q != nil {
 			owner := brokerOwners[q.ConID]
-			if !q.valid(size.Notional.Rat) || (owner != "" && owner != sec.ID) ||
+			if strings.HasPrefix(q.Observation.MarketID, "xyz:") || !q.valid(size.Notional.Rat) || (owner != "" && owner != sec.ID) ||
 				(stockConID != 0 && stockConID != q.ConID) {
 				return fmt.Errorf("invalid stock short quote")
 			}
@@ -246,7 +255,8 @@ func validateSecurity(sec security, marketOwners map[string]string, brokerOwners
 			}
 		}
 		if quote := size.Spot; quote != nil {
-			if !quote.Observation.valid() || quote.Costs.Stress < quote.Costs.Base || quote.Exit > quote.Costs.Base {
+			if strings.HasPrefix(quote.Observation.MarketID, "xyz:") || !quote.Observation.valid() ||
+				quote.Costs.Stress < quote.Costs.Base || quote.Exit > quote.Costs.Base {
 				return fmt.Errorf("invalid spot observation or incomplete cost bands")
 			}
 			if err := bindMarket(marketOwners, quote.Observation.MarketID, sec.ID+":spot"); err != nil {
@@ -257,8 +267,9 @@ func validateSecurity(sec security, marketOwners map[string]string, brokerOwners
 			if !quote.Observation.valid() || (quote.Long == nil && quote.Short == nil) {
 				return fmt.Errorf("invalid perpetual observation or missing sides")
 			}
-			if quote.PhoenixLiquidation != nil && !quote.validPhoenixLiquidation() {
-				return fmt.Errorf("invalid Phoenix liquidation inputs")
+			if (quote.HyperliquidLiquidation != nil || strings.HasPrefix(quote.Observation.MarketID, "xyz:")) &&
+				(!hasHyperliquidInputs || quote.HyperliquidLiquidation == nil || !quote.validHyperliquidLiquidation(size.Notional.Rat)) {
+				return fmt.Errorf("invalid Hyperliquid liquidation inputs")
 			}
 			if err := bindMarket(marketOwners, quote.Observation.MarketID, sec.ID+":perp"); err != nil {
 				return err

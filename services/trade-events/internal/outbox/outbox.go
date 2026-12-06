@@ -91,7 +91,7 @@ func (o *Outbox) Requeue(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
-	if task.Queue != paperQueueName && task.Queue != paperAccountQueue {
+	if task.Queue != paperQueueName && task.Queue != paperAccountQueue && task.Queue != alertQueueName {
 		return pgqueue.ErrTaskNotFound
 	}
 	return o.queue.Enable(ctx, id)

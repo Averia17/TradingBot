@@ -10,13 +10,18 @@ import (
 
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/quotes"
-	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 // InspectBuildProfile verifies a current unsigned Build observation and returns
 // a draft route with an unset expiration. Approval is separate and the draft
 // cannot be used as a live route as returned.
-func InspectBuildProfile(ctx context.Context, chain nvdaSigningChain, prepared jupiter.PreparedSwap) (RoutePolicy, error) {
+func InspectBuildProfile(ctx context.Context, chain xStockSigningChain, prepared jupiter.PreparedSwap) (RoutePolicy, error) {
+	return InspectXStockBuildProfile(ctx, chain, prepared, "")
+}
+
+// InspectXStockBuildProfile binds the draft to the explicitly selected CLMM
+// pool, which must match the finalized Raydium accounts and transaction.
+func InspectXStockBuildProfile(ctx context.Context, chain xStockSigningChain, prepared jupiter.PreparedSwap, pool string) (RoutePolicy, error) {
 	tx, _, err := decodeUnsignedV0(prepared.TransactionBase64, true)
 	if err != nil {
 		return RoutePolicy{}, err
@@ -24,7 +29,7 @@ func InspectBuildProfile(ctx context.Context, chain nvdaSigningChain, prepared j
 	message := tx.Message
 	if chain == nil || prepared.ExecutionTransport != jupiter.SolanaRPCTransport ||
 		len(message.Instructions) != 3 || len(message.AddressTableLookups) != 1 {
-		return RoutePolicy{}, errors.New("expected an unsigned direct NVDAx Build")
+		return RoutePolicy{}, errors.New("expected an unsigned direct xStock Build")
 	}
 	layout, err := NVDAxMessageLayoutSHA256(message)
 	if err != nil {
@@ -41,7 +46,7 @@ func InspectBuildProfile(ctx context.Context, chain nvdaSigningChain, prepared j
 	if err != nil {
 		return RoutePolicy{}, err
 	}
-	mint, err := chain.XStockTransferPolicy(ctx, solana_balance.XStockNVDAMint)
+	mint, err := chain.XStockTransferPolicy(ctx, prepared.AssetMint)
 	if err != nil {
 		return RoutePolicy{}, err
 	}
@@ -55,6 +60,7 @@ func InspectBuildProfile(ctx context.Context, chain nvdaSigningChain, prepared j
 		ExpiresAt: time.Now().UTC().Add(time.Minute),
 		NVDAxCLMM: &NVDAxCLMMProfile{
 			RouteInstructionFormat: NVDAxRouteV2Format, MessageLayoutSHA256: layout, MintDataSHA256: mint.MintDataSHA256,
+			Pool: pool,
 			ComputeBudgetCaps: ComputeBudgetCaps{
 				MaximumUnits: budget.Units, MaximumMicroLamportsPerUnit: budget.MicroLamportsPerUnit,
 				MaximumPriorityFeeLamports: budget.PriorityFeeLamports,

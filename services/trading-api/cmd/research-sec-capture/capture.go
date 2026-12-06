@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	_ "time/tzdata"
 )
 
 const maxResponse = 24 << 20
@@ -47,11 +48,12 @@ type recentFilings struct {
 	Documents  []string `json:"primaryDocument"`
 	Items      []string `json:"items"`
 	ReportDate []string `json:"reportDate"`
+	Filed      []string `json:"filingDate"`
 }
 
 type filing struct {
-	accession, form, document, items, period string
-	accepted                                 time.Time
+	accession, form, document, items, period, filed string
+	accepted, available                             time.Time
 }
 
 func (c *collector) get(ctx context.Context, endpoint string) ([]byte, error) {
@@ -87,8 +89,7 @@ func (c *collector) get(ctx context.Context, endpoint string) ([]byte, error) {
 	return raw, nil
 }
 
-func (c *collector) capture(ctx context.Context, symbol string, asOf time.Time) ([]record, error) {
-	cik := issuers[symbol]
+func (c *collector) capture(ctx context.Context, symbol, cik string, asOf time.Time) ([]record, error) {
 	endpoint := c.dataRoot + "/submissions/CIK" + cik + ".json"
 	raw, err := c.get(ctx, endpoint)
 	if err != nil {
@@ -102,8 +103,11 @@ func (c *collector) capture(ctx context.Context, symbol string, asOf time.Time) 
 			Recent recentFilings `json:"recent"`
 		} `json:"filings"`
 	}
+	symbolKey := strings.ReplaceAll(symbol, "-", ".")
 	if err := json.Unmarshal(raw, &submissions); err != nil ||
-		!matchesCIK(submissions.CIK, cik) || !slices.Contains(submissions.Tickers, symbol) {
+		!matchesCIK(submissions.CIK, cik) || !slices.ContainsFunc(submissions.Tickers, func(ticker string) bool {
+		return strings.ReplaceAll(ticker, "-", ".") == symbolKey
+	}) {
 		return nil, errors.New("SEC submissions do not verify the requested ticker and CIK")
 	}
 	filings, err := selectFilings(submissions.Filings.Recent, asOf)
@@ -129,7 +133,7 @@ func (c *collector) capture(ctx context.Context, symbol string, asOf time.Time) 
 		payload["headline"] = symbol + " filed an 8-K earnings release under Item 2.02"
 		payload["summary"] = "The filing announces results; numerical quarterly statements, when present below, are separately bound to their own filing and period."
 		c.attachRelease(ctx, payload, cik, *earnings)
-		records = append(records, c.makeRecord("filing", "sec-earnings-"+earnings.accession, symbol, earnings.accepted, payload))
+		records = append(records, c.makeRecord("filing", "sec-earnings-"+earnings.accession, symbol, *earnings, payload))
 	}
 	if periodic != nil {
 		payload := c.filingPayload(symbol, cik, *periodic, endpoint, raw)
@@ -154,7 +158,7 @@ func (c *collector) capture(ctx context.Context, symbol string, asOf time.Time) 
 			payload["latest_earnings_accepted_at"] = earnings.accepted
 			payload["summary"] = "These figures belong to the periodic filing and stated period. A newer earnings announcement does not update them."
 		}
-		records = append(records, c.makeRecord("filing", "sec-statements-"+periodic.accession, symbol, periodic.accepted, payload))
+		records = append(records, c.makeRecord("filing", "sec-statements-"+periodic.accession, symbol, *periodic, payload))
 	}
 	for _, item := range filings {
 		if len(records) >= 7 {
@@ -166,15 +170,20 @@ func (c *collector) capture(ctx context.Context, symbol string, asOf time.Time) 
 		payload := c.filingPayload(symbol, cik, item, endpoint, raw)
 		payload["headline"] = symbol + " SEC 8-K disclosure, Items " + item.items
 		payload["summary"] = "Factual filing-item notice. The item codes alone do not establish a positive or negative investment impact."
-		records = append(records, c.makeRecord("news", "sec-notice-"+item.accession, symbol, item.accepted, payload))
+		records = append(records, c.makeRecord("news", "sec-notice-"+item.accession, symbol, item, payload))
 	}
 	return records, nil
 }
 
 func selectFilings(recent recentFilings, asOf time.Time) ([]filing, error) {
 	n := len(recent.Accessions)
-	if n == 0 || len(recent.Accepted) != n || len(recent.Forms) != n || len(recent.Documents) != n || len(recent.Items) != n || len(recent.ReportDate) != n {
+	if n == 0 || len(recent.Accepted) != n || len(recent.Forms) != n || len(recent.Documents) != n ||
+		len(recent.Items) != n || len(recent.ReportDate) != n || len(recent.Filed) != n {
 		return nil, errors.New("SEC recent filing columns differ in length or are empty")
+	}
+	eastern, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		return nil, err
 	}
 	var result []filing
 	seen := map[string]bool{}
@@ -184,16 +193,26 @@ func selectFilings(recent recentFilings, asOf time.Time) ([]filing, error) {
 			return nil, errors.New("SEC filing accession or acceptance timestamp is invalid")
 		}
 		seen[accession] = true
-		if accepted.After(asOf) {
-			continue
-		}
 		if recent.Forms[i] != "8-K" && recent.Forms[i] != "10-Q" && recent.Forms[i] != "10-K" {
 			continue
 		}
 		if !documentPattern.MatchString(recent.Documents[i]) {
 			return nil, errors.New("SEC primary document path is unsupported")
 		}
-		result = append(result, filing{accession, recent.Forms[i], recent.Documents[i], recent.Items[i], recent.ReportDate[i], accepted.UTC()})
+		filed, err := time.ParseInLocation(time.DateOnly, recent.Filed[i], eastern)
+		if err != nil || recent.Filed[i] < accepted.In(eastern).Format(time.DateOnly) {
+			return nil, errors.New("SEC filing date disagrees with submission acceptance")
+		}
+		available := accepted
+		if filed.After(accepted) {
+			// A later filing date can reflect next-business-day dissemination.
+			// Use a conservative date-only cutoff when EDGAR gives no time.
+			available = filed.AddDate(0, 0, 1)
+		}
+		if !available.After(asOf) {
+			result = append(result, filing{accession, recent.Forms[i], recent.Documents[i], recent.Items[i],
+				recent.ReportDate[i], recent.Filed[i], accepted.UTC(), available.UTC()})
+		}
 	}
 	slices.SortFunc(result, func(a, b filing) int { return b.accepted.Compare(a.accepted) })
 	return result, nil
@@ -202,7 +221,7 @@ func selectFilings(recent recentFilings, asOf time.Time) ([]filing, error) {
 func (c *collector) filingPayload(symbol, cik string, item filing, source string, raw []byte) map[string]any {
 	return map[string]any{
 		"symbol": symbol, "cik": cik, "accession_number": item.accession, "form": item.form, "items": item.items,
-		"filing_report_date": item.period, "accepted_at": item.accepted, "source_url": c.documentURL(cik, item),
+		"filing_report_date": item.period, "filing_date": item.filed, "accepted_at": item.accepted, "source_url": c.documentURL(cik, item),
 		"submissions_url": source, "submissions_sha256": digest(raw), "intraday_pit_verified": false,
 	}
 }
@@ -211,8 +230,8 @@ func (c *collector) documentURL(cik string, item filing) string {
 	return c.archiveRoot + "/Archives/edgar/data/" + strings.TrimLeft(cik, "0") + "/" + strings.ReplaceAll(item.accession, "-", "") + "/" + item.document
 }
 
-func (c *collector) makeRecord(kind, id, symbol string, accepted time.Time, payload map[string]any) record {
-	return record{kind, "sec-edgar", id, symbol, 1, accepted, accepted, c.now().UTC(), payload}
+func (c *collector) makeRecord(kind, id, symbol string, item filing, payload map[string]any) record {
+	return record{kind, "sec-edgar", id, symbol, 1, item.accepted, item.available, c.now().UTC(), payload}
 }
 
 func (c *collector) attachRelease(ctx context.Context, payload map[string]any, cik string, item filing) {
@@ -343,9 +362,8 @@ func statementFacts(raw []byte, cik string, report filing) ([]statementValue, er
 			if fact.Accession != report.accession || fact.Form != report.form || fact.End != report.period {
 				continue
 			}
-			filed, err := time.Parse("2006-01-02", fact.Filed)
-			if err != nil || filed.After(report.accepted) {
-				return nil, errors.New("SEC fact filing date is after its accepted submission")
+			if fact.Filed != report.filed {
+				return nil, errors.New("SEC fact filing date differs from the submission filing date")
 			}
 			amount, ok := new(big.Rat).SetString(fact.Value.String())
 			if !ok {

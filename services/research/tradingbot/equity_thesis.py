@@ -8,7 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, ConfigDict, Field, model_validator
 
 from tradingbot.adapters.tradingagents import create_runtime
 from tradingbot.budget import CallBudget, capture_usage
@@ -30,6 +30,7 @@ Invalidation = Annotated[
 RouteAction = Literal[
     "NO_TRADE", "SPOT_BUY", "SPOT_REDUCE", "SPOT_CLOSE", "PERP_LONG", "PERP_SHORT", "STOCK_SHORT",
 ]
+MarketID = Identifier | Annotated[str, Field(pattern=r"^xyz:[A-Z][A-Z0-9._-]{0,15}$")]
 Notional = Annotated[str, Field(pattern=DECIMAL_PATTERN)]
 Leverage = Annotated[int, Field(strict=True, ge=1, le=100)]
 PositiveBPS = Annotated[int, Field(strict=True, gt=0)]
@@ -71,18 +72,22 @@ class PublishedThesis(SecurityBinding):
 
 
 class ShortLiquidation(Contract):
-    model: Literal["phoenix_isolated_usdc_v1"]
+    model: Literal["hyperliquid_isolated_usdc_v1"]
     entry_price_usd: LiquidationAmount
     mark_price_usd: LiquidationAmount
+    quantity: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,6}$")]
+    size_decimals: Annotated[int, Field(strict=True, ge=0, le=6)]
     estimated_liquidation_mark_usd: LiquidationAmount
     posted_collateral_usdc: LiquidationAmount
     stress_cost_usdc: LiquidationAmount
     distance_from_mark_bps: Annotated[int, Field(strict=True, ge=0)]
 
 
-class PhoenixInputs(Contract):
+class HyperliquidInputs(Contract):
     market_observation_sha256: Digest
-    account_source: Literal["owner_supplied_phoenix_account"]
+    market_observed_at: AwareDatetime
+    market_available_at: AwareDatetime
+    account_source: Literal["owner_supplied_phantom_account"]
     account_snapshot_sha256: Digest
     account_observed_at: AwareDatetime
 
@@ -105,7 +110,7 @@ class StockShort(Contract):
 class RouteCandidate(SecurityBinding):
     action: RouteAction | Literal["HOLD_SPOT"]
     status: Identifier
-    market_id: Identifier | None = None
+    market_id: MarketID | None = None
     observation_sha256: Digest | None = None
     notional_usd: Notional
     leverage: Leverage | None = None
@@ -126,7 +131,7 @@ class RouteCandidate(SecurityBinding):
 
 
 class RouteDecision(Contract):
-    schema_version: Literal["0.1"]
+    schema_version: Literal["0.1", "0.2"]
     execution_mode: Literal["research"]
     source_mode: Literal["observed_market"]
     alpha_measured: Literal[False]
@@ -142,7 +147,7 @@ class RouteDecision(Contract):
     selected_thesis: PublishedThesis | None
     best_unlevered_candidate: RouteCandidate | None
     candidates: tuple[RouteCandidate, ...]
-    phoenix_inputs: PhoenixInputs | None = None
+    hyperliquid_inputs: HyperliquidInputs | None = None
 
 
 class ShortRecommendation(PublishedThesis):
@@ -153,7 +158,7 @@ class ShortRecommendation(PublishedThesis):
     expected_price_return_bps: Annotated[int, Field(strict=True, ge=-10000, lt=0)]
     as_of: AwareDatetime
     horizon_hours: Hours
-    market_id: Identifier
+    market_id: MarketID
     notional_usd: Notional
     conservative_net_return_bps: PositiveBPS
     study_sha256: Digest
@@ -165,9 +170,28 @@ class ShortRecommendation(PublishedThesis):
 
 
 class ShortSignal(ShortRecommendation):
+    model_config = ConfigDict(json_schema_extra={
+        "if": {"properties": {"schema_version": {"const": "0.2"}}, "required": ["schema_version"]},
+        "then": {
+            "required": ["liquidation", "hyperliquid_inputs"],
+            "properties": {"liquidation": {"type": "object"}, "hyperliquid_inputs": {"type": "object"}},
+        },
+        "else": {"not": {"anyOf": [{"required": ["liquidation"]}, {"required": ["hyperliquid_inputs"]}]}},
+    })
+
+    schema_version: Literal["0.1", "0.2"] = "0.1"
     leverage: Leverage
     liquidation: ShortLiquidation | None = Field(default=None, exclude_if=lambda value: value is None)
-    phoenix_inputs: PhoenixInputs | None = Field(default=None, exclude_if=lambda value: value is None)
+    hyperliquid_inputs: HyperliquidInputs | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def versioned_evidence(self):
+        if self.schema_version == "0.2":
+            if self.liquidation is None or self.hyperliquid_inputs is None:
+                raise ValueError("Hyperliquid short signal requires market and liquidation evidence")
+        elif self.liquidation is not None or self.hyperliquid_inputs is not None:
+            raise ValueError("generic short signal cannot include Hyperliquid evidence")
+        return self
 
 
 class StockShortSignal(ShortRecommendation):
@@ -202,6 +226,7 @@ def _recommend_route(
         or route.theses_sha256 != theses_digest
         or route.as_of != study.as_of
         or route.horizon_hours != study.horizon_hours
+        or (route.schema_version == "0.2") != (route.hyperliquid_inputs is not None)
     ):
         raise DecisionError("route decision does not match the saved research inputs")
     summary = {"route_action": route.action, "route_reason": route.reason, "short_signal": None}
@@ -242,22 +267,30 @@ def _recommend_route(
     if route.action == "STOCK_SHORT":
         if (
             candidate.stock_short is None or candidate.leverage is not None
-            or candidate.liquidation is not None or route.phoenix_inputs is not None
+            or candidate.liquidation is not None or route.hyperliquid_inputs is not None
         ):
             raise DecisionError("stock short does not match the broker route")
         signal = StockShortSignal(**thesis.model_dump(), **context, stock_short=candidate.stock_short)
     else:
         if candidate.leverage is None or candidate.stock_short is not None:
             raise DecisionError("perpetual short does not match the derivatives route")
-        if route.phoenix_inputs is not None and (
+        if route.hyperliquid_inputs is not None and (
             candidate.liquidation is None
-            or route.phoenix_inputs.market_observation_sha256 != candidate.observation_sha256
-            or route.phoenix_inputs.account_observed_at > route.as_of
+            or route.hyperliquid_inputs.market_observation_sha256 != candidate.observation_sha256
+            or candidate.market_id != f"xyz:{thesis.symbol}"
+            or Decimal(candidate.liquidation.quantity) * Decimal(candidate.liquidation.entry_price_usd)
+            != Decimal(candidate.notional_usd)
+            or not (
+                route.hyperliquid_inputs.market_observed_at
+                <= route.hyperliquid_inputs.market_available_at <= route.as_of
+            )
+            or route.hyperliquid_inputs.account_observed_at > route.as_of
         ):
-            raise DecisionError("Phoenix research inputs do not match the selected route")
+            raise DecisionError("Hyperliquid research inputs do not match the selected route")
         signal = ShortSignal(
-            **thesis.model_dump(), **context, leverage=candidate.leverage, liquidation=candidate.liquidation,
-            phoenix_inputs=route.phoenix_inputs,
+            **thesis.model_dump(), **context, schema_version=route.schema_version,
+            leverage=candidate.leverage, liquidation=candidate.liquidation,
+            hyperliquid_inputs=route.hyperliquid_inputs,
         )
     return summary | {"short_signal": signal.model_dump(mode="json")}
 

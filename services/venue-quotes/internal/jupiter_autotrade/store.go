@@ -34,6 +34,12 @@ const (
 //go:embed 001_autotrade_attempts.sql
 var autotradeMigration string
 
+//go:embed 002_trade_control.sql
+var tradeControlMigration string
+
+//go:embed 003_manual_price_limits.sql
+var manualPriceLimitsMigration string
+
 const (
 	storeAttemptColumns = `owner, slot_utc, decision_id, intent_id::text, reservation_id::text,
 		side, raw_amount, expires_at, wallet_sha256, max_execution_cost_bps, signature`
@@ -71,6 +77,12 @@ func MigratePostgres(ctx context.Context, databaseURL string) error {
 		return storeDatabaseError(err)
 	}
 	if _, err := tx.Exec(ctx, autotradeMigration); err != nil {
+		return storeDatabaseError(err)
+	}
+	if _, err := tx.Exec(ctx, tradeControlMigration); err != nil {
+		return storeDatabaseError(err)
+	}
+	if _, err := tx.Exec(ctx, manualPriceLimitsMigration); err != nil {
 		return storeDatabaseError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

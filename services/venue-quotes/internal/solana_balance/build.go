@@ -6,6 +6,18 @@ import (
 	solana "github.com/solana-foundation/solana-go/v2"
 )
 
+// MinimumBalanceForRentExemption reads the current rent-exempt balance in lamports.
+func (client *Client) MinimumBalanceForRentExemption(ctx context.Context, dataBytes uint64) (uint64, error) {
+	if err := client.checkGenesis(ctx); err != nil {
+		return 0, err
+	}
+	lamports, err := rpcCall[uint64](ctx, client, "getMinimumBalanceForRentExemption", dataBytes, rpcOptions{Commitment: commitment})
+	if err != nil || lamports == 0 || lamports > 1_000_000_000 {
+		return 0, ErrUnavailable
+	}
+	return lamports, nil
+}
+
 // LatestBlockhash pins an unsigned message to the validity window of this RPC.
 func (client *Client) LatestBlockhash(ctx context.Context) (solana.Hash, uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)

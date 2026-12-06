@@ -1,0 +1,38 @@
+services:
+  trading-api:
+    environment: &operations-alert
+      TRADINGBOT_ALERT_URL: http://trade-operations-outbox:8086/v1/operations/alerts
+      TRADINGBOT_ALERT_TOKEN_FILE: /run/secrets/operations_alert_token
+    secrets: [operations_alert_token]
+    networks:
+      operations:
+        aliases: [prod-trading-api]
+
+  research-worker:
+    environment:
+      <<: *operations-alert
+      TRADINGBOT_RESEARCH_HEALTH_LISTEN: '0.0.0.0:8089'
+    secrets: [operations_alert_token]
+    networks:
+      operations:
+        aliases: [prod-research-worker]
+
+  jupiter-reservation-bridge:
+    networks:
+      operations:
+        aliases: [prod-jupiter-reservation-bridge]
+
+  jupiter-autotrade:
+    environment:
+      <<: *operations-alert
+      TRADINGBOT_JUPITER_HEALTH_LISTEN: '0.0.0.0:8087'
+    secrets: [operations_alert_token]
+
+networks:
+  operations:
+    name: tradingbot-operations
+    external: true
+
+secrets:
+  operations_alert_token:
+    file: ${TRADINGBOT_ALERT_TOKEN_FILE:?}

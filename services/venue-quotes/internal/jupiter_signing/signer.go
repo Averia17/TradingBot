@@ -114,7 +114,7 @@ func newWalletSigner(checker jupiter_verify.SigningPreflight, reservations Reser
 	if wallet == nil {
 		return nil, errors.New("Jupiter signer requires a wallet signing key")
 	}
-	signer, err := newSigner(checker, reservations, approver, policy)
+	signer, err := newSigner(checker, reservations, approver, policy, false)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +132,7 @@ func NewWithExternalWallet(checker jupiter_verify.SigningPreflight, reservations
 	if !supported {
 		return nil, errors.New("Jupiter external wallet requires a durable exposure source")
 	}
-	signer, err := newSigner(checker, reservations, approver, policy)
+	signer, err := newSigner(checker, reservations, approver, policy, !policy.automatic)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +140,9 @@ func NewWithExternalWallet(checker jupiter_verify.SigningPreflight, reservations
 	return signer, nil
 }
 
-func newSigner(checker jupiter_verify.SigningPreflight, reservations ReservationSource, approver MessageKey, policy OwnerPolicy) (*Signer, error) {
+func newSigner(checker jupiter_verify.SigningPreflight, reservations ReservationSource, approver MessageKey,
+	policy OwnerPolicy, allowWalletAuthority bool,
+) (*Signer, error) {
 	if checker == nil || reservations == nil || approver == nil ||
 		policy.hash == "" || !time.Now().Before(policy.expiresAt) {
 		return nil, errors.New("Jupiter signer requires verification, reservations, an approval key and an active policy")
@@ -155,7 +157,7 @@ func newSigner(checker jupiter_verify.SigningPreflight, reservations Reservation
 	}
 	approvalKey, err := jupiter_execution.DecodeApprovalPublicKey(base64.StdEncoding.EncodeToString(approver.PublicKey()))
 	if err != nil ||
-		walletPublic.Equal(approvalKey) || walletPublic.Equal(policy.authority) || approvalKey.Equal(policy.authority) {
+		walletPublic.Equal(approvalKey) || (!allowWalletAuthority && walletPublic.Equal(policy.authority)) || approvalKey.Equal(policy.authority) {
 		return nil, errors.New("Jupiter wallet, approval and owner policy require distinct Ed25519 keys")
 	}
 	return &Signer{

@@ -75,12 +75,30 @@ try {
 
     $reservation = Invoke-TestCompose exec -T jupiter-reservation-db psql -U reservation -d live_reservation -Atqc 'SELECT count(*) FROM jupiter_schema_migrations'
     $submission = Invoke-TestCompose exec -T jupiter-submission-db psql -U submission -d live_submission -Atqc 'SELECT count(*) FROM jupiter_schema_migrations'
+    $budgetInReservations = Invoke-TestCompose exec -T jupiter-reservation-db psql -U reservation -d live_reservation -Atqc "SELECT to_regclass('jupiter_signer_budget_charges') IS NOT NULL"
+    $budgetInSubmissions = Invoke-TestCompose exec -T jupiter-submission-db psql -U submission -d live_submission -Atqc "SELECT to_regclass('jupiter_signer_budget_charges') IS NOT NULL"
+    if ($budgetInReservations -ne 'f' -or $budgetInSubmissions -ne 'f') {
+        throw 'The independent signer budget must not be migrated into either executor database.'
+    }
     $sqlRoot = Join-Path $PSScriptRoot '../../services/venue-quotes/internal'
     if ([int]$reservation -ne @(Get-ChildItem -LiteralPath (Join-Path $sqlRoot 'jupiter_signing') -Filter '*.sql').Count -or
         [int]$submission -ne @(Get-ChildItem -LiteralPath (Join-Path $sqlRoot 'jupiter_execution') -Filter '*.sql').Count) {
         throw 'Migration records did not match the SQL bundled with the deployment.'
     }
-    Write-Output 'Production database migrations passed twice in an isolated project.'
+
+    foreach ($store in @(
+        @{ Service = 'jupiter-reservation-db'; Role = 'reservation'; Database = 'live_reservation'; Expected = $reservation },
+        @{ Service = 'jupiter-submission-db'; Role = 'submission'; Database = 'live_submission'; Expected = $submission }
+    )) {
+        Invoke-TestCompose exec -T $store.Service createdb -U $store.Role restored_journal
+        Invoke-TestCompose exec -T $store.Service pg_dump -U $store.Role -Fc -f /tmp/journal.dump $store.Database
+        Invoke-TestCompose exec -T $store.Service pg_restore -U $store.Role -d restored_journal --exit-on-error /tmp/journal.dump
+        $restored = Invoke-TestCompose exec -T $store.Service psql -U $store.Role -d restored_journal -Atqc 'SELECT count(*) FROM jupiter_schema_migrations'
+        if ($restored -ne $store.Expected) {
+            throw 'The restored journal lost its migration history.'
+        }
+    }
+    Write-Output 'Production database migrations passed twice and both journals were restored from backups in an isolated project.'
 } finally {
     try {
         if (Test-Path -LiteralPath $envFile -PathType Leaf) {

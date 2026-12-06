@@ -27,6 +27,9 @@ type PortfolioCommands struct {
 	telegram        *Telegram
 	analytics       *portfolioClient
 	research        *researchClient
+	phantomReview   string
+	trading         *tradeControlClient
+	health          *healthChecks
 	ownerID         int64
 	cache           [maxCachedReports]cachedPortfolio
 	nextCache       int
@@ -92,7 +95,10 @@ type analyticsTelegramUpdate struct {
 // previous batch when the next request supplies its offset.
 func (c *PortfolioCommands) Run(ctx context.Context) {
 	defer c.refreshWorkers.Wait()
-	slog.Info("polling Telegram for portfolio and research commands")
+	if c.trading != nil {
+		c.refreshWorkers.Go(func() { c.pollTradeReviews(ctx) })
+	}
+	slog.Info("polling Telegram for owner commands")
 	var offset int64
 	backoff := 2 * time.Second
 	for ctx.Err() == nil {
@@ -156,13 +162,7 @@ func (c *PortfolioCommands) poll(ctx context.Context, offset *int64) error {
 
 func (c *PortfolioCommands) handleUpdate(ctx context.Context, update analyticsTelegramUpdate) error {
 	if m := update.Message; m != nil && c.isOwner(m.From, m.Chat) {
-		if c.refreshEnabled() && strings.TrimSpace(m.Text) == "/research" {
-			if m.ID <= 0 {
-				return errors.New("Telegram research request has no message identifier")
-			}
-			return c.startResearch(ctx, fmt.Sprintf("message:%d", m.ID))
-		}
-		return c.handleCommand(ctx, m.Text)
+		return c.handleCommand(ctx, m.Text, m.ID)
 	}
 	if q := update.Callback; q != nil && q.Message != nil && c.isOwner(q.From, q.Message.Chat) {
 		return c.handleCallback(ctx, q.ID, q.Data)
@@ -174,58 +174,50 @@ func (c *PortfolioCommands) isOwner(user analyticsTelegramUser, chat analyticsTe
 	return !user.IsBot && user.ID == c.ownerID && chat.ID == c.telegram.chatID && chat.Type == "private"
 }
 
-func (c *PortfolioCommands) handleCommand(ctx context.Context, message string) error {
-	args := strings.Fields(message)
-	if len(args) == 0 {
-		return nil
-	}
-	maxArgs := 1
-	switch args[0] {
-	case "/research":
-		if c.research != nil && len(args) == 1 {
-			return c.sendResearch(ctx)
+const portfolioHelp = "/portfolio — сводка PAPER-портфеля\n/portfolio positions — открытые позиции\n/portfolio performance [7d|30d|all] — доходность (по умолчанию 30d)"
+
+func (c *PortfolioCommands) handlePortfolioCommand(ctx context.Context, args []string) error {
+	view, period := "portfolio", defaultPortfolioPeriod
+	switch {
+	case len(args) == 0:
+	case args[0] == "positions" && len(args) == 1:
+		view = "positions"
+	case args[0] == "performance" && len(args) <= 2:
+		view = "performance"
+		if len(args) == 2 {
+			period = args[1]
 		}
-		return nil
-	case "/start":
-		if c.research != nil && len(args) == 1 {
-			buttons := [][]telegramButton{{c.portfolioResearchButton()}}
-			if c.refreshEnabled() {
-				buttons = append(buttons, []telegramButton{{"Сохранённые отчёты", researchOpenCallback}})
-			}
-			return c.telegram.sendMessage(ctx, "Отчёт TradingAgents по портфелю и списку наблюдения.", &telegramKeyboard{Rows: buttons})
-		}
-		return nil
-	case "/portfolio", "/positions":
-	case "/performance":
-		maxArgs = 2
 	default:
-		return nil
+		return c.telegram.Send(ctx, portfolioHelp)
 	}
-	period := defaultPortfolioPeriod
-	if len(args) == 2 {
-		period = args[1]
-	}
-	if len(args) > maxArgs || (period != "7d" && period != "30d" && period != "all") {
-		return c.telegram.Send(ctx, "Команды: /portfolio, /positions, /performance [7d|30d|all].")
+	if period != "7d" && period != "30d" && period != "all" {
+		return c.telegram.Send(ctx, portfolioHelp)
 	}
 	if c.analytics == nil {
-		return c.sendPortfolioUnavailable(ctx, args[0])
+		return c.sendPortfolioUnavailable(ctx, view)
 	}
 	report, err := c.analytics.fetch(ctx, period)
 	if err != nil {
 		slog.Warn("paper portfolio report unavailable", "error", err)
-		return c.sendPortfolioUnavailable(ctx, args[0])
+		return c.sendPortfolioUnavailable(ctx, view)
 	}
 	sum := sha256.Sum256([]byte(report.ID))
 	key := base64.RawURLEncoding.EncodeToString(sum[:12])
 	c.cache[c.nextCache] = cachedPortfolio{key: key, report: report}
 	c.nextCache = (c.nextCache + 1) % maxCachedReports
-	return c.sendView(ctx, args[0][1:], 0, key, report)
+	return c.sendView(ctx, view, 0, key, report)
 }
 
 func (c *PortfolioCommands) handleCallback(ctx context.Context, id, data string) error {
 	if id == "" {
 		return nil
+	}
+	if c.trading != nil && strings.HasPrefix(data, "trade:") {
+		return c.handleTradingCallback(ctx, id, data)
+	}
+	if c.refreshEnabled() && (data == watchlistOpenCallback || data == watchlistAvailableCallback) {
+		c.acknowledgeCallback(ctx, id)
+		return c.sendWatchlist(ctx, data == watchlistAvailableCallback, "", nil)
 	}
 	if c.research != nil && strings.HasPrefix(data, "research:") {
 		return c.handleResearchCallback(ctx, id, data)
@@ -272,7 +264,7 @@ func (c *PortfolioCommands) answerCallback(ctx context.Context, id, text string)
 
 func (c *PortfolioCommands) sendView(ctx context.Context, view string, page int, key string, report portfolioReport) error {
 	button := func(text, target string, targetPage int) telegramButton {
-		return telegramButton{text, fmt.Sprintf("report:%s:%s:%d", key, target, targetPage)}
+		return telegramButton{Text: text, CallbackData: fmt.Sprintf("report:%s:%s:%d", key, target, targetPage)}
 	}
 	var content string
 	var rows [][]telegramButton
@@ -303,9 +295,9 @@ func (c *PortfolioCommands) sendView(ctx context.Context, view string, page int,
 	return c.telegram.sendMessage(ctx, content, &telegramKeyboard{Rows: rows})
 }
 
-func (c *PortfolioCommands) sendPortfolioUnavailable(ctx context.Context, command string) error {
+func (c *PortfolioCommands) sendPortfolioUnavailable(ctx context.Context, view string) error {
 	const message = "Отчёт PAPER сейчас недоступен."
-	if c.research != nil && command == "/portfolio" {
+	if c.research != nil && view == "portfolio" {
 		return c.telegram.sendMessage(ctx, message, &telegramKeyboard{Rows: [][]telegramButton{{c.portfolioResearchButton()}}})
 	}
 	return c.telegram.Send(ctx, message)

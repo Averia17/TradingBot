@@ -12,26 +12,33 @@
     "policy",
     "securities"
   ],
+  "if": {"properties": {"schema_version": {"const": "0.2"}}},
+  "then": {"required": ["hyperliquid_inputs"]},
+  "else": {"not": {"required": ["hyperliquid_inputs"]}},
   "properties": {
     "schema_version": {
-      "const": "0.1"
+      "enum": ["0.1", "0.2"]
     },
     "normalization_input_sha256": {
       "type": "string",
       "pattern": "^[a-f0-9]{64}$"
     },
-    "phoenix_inputs": {
+    "hyperliquid_inputs": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "market_observation_sha256",
+        "market_observed_at",
+        "market_available_at",
         "account_source",
         "account_snapshot_sha256",
         "account_observed_at"
       ],
       "properties": {
         "market_observation_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-        "account_source": {"const": "owner_supplied_phoenix_account"},
+        "market_observed_at": {"type": "string", "format": "date-time"},
+        "market_available_at": {"type": "string", "format": "date-time"},
+        "account_source": {"const": "owner_supplied_phantom_account"},
         "account_snapshot_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "account_observed_at": {"type": "string", "format": "date-time"}
       }
@@ -357,7 +364,10 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "market_id": {
-          "$ref": "#/$defs/Id"
+          "anyOf": [
+            {"$ref": "#/$defs/Id"},
+            {"type": "string", "pattern": "^xyz:[A-Z][A-Z0-9._-]{0,15}$"}
+          ]
         },
         "observed_at": {
           "type": "string",
@@ -458,29 +468,25 @@
             }
           ]
         },
-        "phoenix_liquidation": {
-          "$ref": "#/$defs/PhoenixLiquidationInput"
+        "hyperliquid_liquidation": {
+          "$ref": "#/$defs/HyperliquidLiquidationInput"
         }
       }
     },
-    "PhoenixLiquidationInput": {
+    "HyperliquidLiquidationInput": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "entry_price_usd",
         "mark_price_usd",
-        "price_tick_usd",
-        "maintenance_factor_bps"
+        "quantity",
+        "size_decimals"
       ],
       "properties": {
         "entry_price_usd": {"$ref": "#/$defs/PositiveAmount"},
         "mark_price_usd": {"$ref": "#/$defs/PositiveAmount"},
-        "price_tick_usd": {"$ref": "#/$defs/PositiveAmount"},
-        "maintenance_factor_bps": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 10000
-        }
+        "quantity": {"type": "string", "pattern": "^[1-9][0-9]{0,6}$"},
+        "size_decimals": {"type": "integer", "minimum": 0, "maximum": 6}
       }
     },
     "PositiveAmount": {

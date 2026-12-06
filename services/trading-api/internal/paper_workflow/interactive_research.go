@@ -23,7 +23,6 @@ type InteractiveResearch struct {
 	archiveRoot string
 	inputRef    string
 	registry    ArchiveReference
-	watch       []ResearchSecurityBinding
 }
 
 type PreparedInteractiveResearch struct {
@@ -40,12 +39,12 @@ type PreparedInteractiveResearch struct {
 
 // NewInteractiveResearch uses a configured owner input published under the same
 // archive root used by the prepared-provider worker.
-func NewInteractiveResearch(archiveRoot, inputRef string, registry ArchiveReference, watch []ResearchSecurityBinding) (*InteractiveResearch, error) {
+func NewInteractiveResearch(archiveRoot, inputRef string, registry ArchiveReference) (*InteractiveResearch, error) {
 	if archiveRoot == "" || !archivePathPattern.MatchString(inputRef) || !fs.ValidPath(inputRef) ||
-		!validArchiveReference(registry) || inputRef == registry.Ref || len(watch) > jobs.MaxPortfolioResearchTargets {
+		!validArchiveReference(registry) || inputRef == registry.Ref {
 		return nil, errors.New("invalid interactive research archive configuration")
 	}
-	return &InteractiveResearch{archiveRoot, inputRef, registry, slices.Clone(watch)}, nil
+	return &InteractiveResearch{archiveRoot, inputRef, registry}, nil
 }
 
 type interactiveMarketInput struct {
@@ -60,8 +59,9 @@ type interactiveMarketInput struct {
 
 // Prepare reads the current versioned PAPER account and the latest owner
 // publication, then freezes their cutoff and immutable data references.
-func (p *InteractiveResearch) Prepare(ctx context.Context, ledger EntryLedger, accountID string, now time.Time) (PreparedInteractiveResearch, error) {
-	if ledger == nil || !uuidPattern.MatchString(accountID) || now.IsZero() {
+func (p *InteractiveResearch) Prepare(ctx context.Context, ledger EntryLedger, accountID string, now time.Time,
+	watch []jobs.WatchSecurity) (PreparedInteractiveResearch, error) {
+	if ledger == nil || !uuidPattern.MatchString(accountID) || now.IsZero() || len(watch) > jobs.MaxPortfolioResearchTargets {
 		return PreparedInteractiveResearch{}, ErrInvalid
 	}
 	asOf := now.UTC().Truncate(time.Microsecond)
@@ -72,7 +72,7 @@ func (p *InteractiveResearch) Prepare(ctx context.Context, ledger EntryLedger, a
 	if account.ID != accountID || account.Version < 1 {
 		return PreparedInteractiveResearch{}, accounts.ErrStale
 	}
-	if len(account.Positions) == 0 && len(p.watch) == 0 {
+	if len(account.Positions) == 0 && len(watch) == 0 {
 		return PreparedInteractiveResearch{}, ErrNoInteractiveResearchTargets
 	}
 	events, err := ledger.Events(ctx, account.ID, account.Version-1, 1)
@@ -87,17 +87,14 @@ func (p *InteractiveResearch) Prepare(ctx context.Context, ledger EntryLedger, a
 		return PreparedInteractiveResearch{}, errors.New("open interactive research archive root failed")
 	}
 	defer root.Close()
-	input, err := readInteractiveMarketInput(root, p.inputRef)
+	input, err := p.marketInput(root)
 	if err != nil {
 		return PreparedInteractiveResearch{}, err
 	}
-	if input.DataManifest.Ref == p.inputRef || !independentEntryRefs(input.DataManifest, p.registry) {
-		return PreparedInteractiveResearch{}, errors.New("research inputs require separate market and registry files")
-	}
 	snapshot := SnapshotContext{AccountID: accountID, SnapshotVersion: account.Version}
-	if contract.Decode(input.Policy, contract.PaperRiskPolicy, &snapshot.Policy) != nil ||
-		!scheduleName.MatchString(snapshot.Policy.Version) {
-		return PreparedInteractiveResearch{}, errors.New("invalid interactive research policy")
+	snapshot.Policy, err = interactiveResearchPolicy(input.Policy)
+	if err != nil {
+		return PreparedInteractiveResearch{}, err
 	}
 	snapshot.Marks, err = interactiveHeldMarks(input.Marks, account.Positions)
 	if err != nil {
@@ -111,7 +108,7 @@ func (p *InteractiveResearch) Prepare(ctx context.Context, ledger EntryLedger, a
 	if err != nil {
 		return PreparedInteractiveResearch{}, err
 	}
-	entries, err := interactiveResearchEntries(registry, account, snapshot, p.watch, asOf)
+	entries, err := interactiveResearchEntries(registry, account, snapshot.Policy, watch, asOf)
 	if err != nil {
 		return PreparedInteractiveResearch{}, err
 	}
@@ -134,6 +131,56 @@ func (p *InteractiveResearch) Prepare(ctx context.Context, ledger EntryLedger, a
 		StrategyProfile: input.StrategyProfile, AddOnlyCashReserveBPS: input.AddOnlyCashReserveBPS,
 		MarketAsOf: marketAsOf, DataManifest: input.DataManifest,
 		IdentityRegistry: p.registry, Bindings: bindings}, nil
+}
+
+// CollectionTargets resolves the same identities as Prepare without requiring
+// current quotes or valued holdings before the collector can refresh the data.
+func (p *InteractiveResearch) CollectionTargets(account accounts.Account, watch []jobs.WatchSecurity, now time.Time) ([]jobs.WatchSecurity, error) {
+	root, err := os.OpenRoot(p.archiveRoot)
+	if err != nil {
+		return nil, errors.New("open interactive research archive root failed")
+	}
+	defer root.Close()
+	input, err := p.marketInput(root)
+	if err != nil {
+		return nil, err
+	}
+	policy, err := interactiveResearchPolicy(input.Policy)
+	if err != nil {
+		return nil, err
+	}
+	registry, err := readIdentityRegistry(root, p.registry)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := interactiveResearchEntries(registry, account, policy, watch, now)
+	if err != nil {
+		return nil, err
+	}
+	securities := make([]jobs.WatchSecurity, 0, len(entries))
+	for _, entry := range entries {
+		securities = append(securities, jobs.WatchSecurity{Symbol: entry.Symbol, SecurityID: entry.SecurityID})
+	}
+	return securities, nil
+}
+
+func interactiveResearchPolicy(raw json.RawMessage) (paper_risk.Policy, error) {
+	var policy paper_risk.Policy
+	if contract.Decode(raw, contract.PaperRiskPolicy, &policy) != nil || !scheduleName.MatchString(policy.Version) {
+		return policy, errors.New("invalid interactive research policy")
+	}
+	return policy, nil
+}
+
+func (p *InteractiveResearch) marketInput(root *os.Root) (interactiveMarketInput, error) {
+	input, err := readInteractiveMarketInput(root, p.inputRef)
+	if err != nil {
+		return interactiveMarketInput{}, err
+	}
+	if input.DataManifest.Ref == p.inputRef || !independentEntryRefs(input.DataManifest, p.registry) {
+		return interactiveMarketInput{}, errors.New("research inputs require separate market and registry files")
+	}
+	return input, nil
 }
 
 // Interactive research uses marks only to value actual holdings. The rest of the
@@ -188,10 +235,10 @@ func readInteractiveResearchFile(root *os.Root, ref string, limit int64) ([]byte
 	return raw, nil
 }
 
-func interactiveResearchEntries(registry identityRegistry, account accounts.Account, snapshot SnapshotContext,
-	watch []ResearchSecurityBinding, cutoff time.Time) ([]*registryEntry, error) {
-	policySymbols := make(map[accounts.Instrument]string, len(snapshot.Policy.Instruments))
-	for _, rule := range snapshot.Policy.Instruments {
+func interactiveResearchEntries(registry identityRegistry, account accounts.Account, policy paper_risk.Policy,
+	watch []jobs.WatchSecurity, cutoff time.Time) ([]*registryEntry, error) {
+	policySymbols := make(map[accounts.Instrument]string, len(policy.Instruments))
+	for _, rule := range policy.Instruments {
 		policySymbols[rule.Instrument] = rule.Symbol
 	}
 	entries := make([]*registryEntry, 0, len(account.Positions)+len(watch))
@@ -206,10 +253,13 @@ func interactiveResearchEntries(registry identityRegistry, account accounts.Acco
 		seen[entry.Symbol] = entry.SecurityID
 	}
 	for _, binding := range watch {
-		if id, present := seen[binding.Symbol]; present && id == binding.SecurityID {
-			continue
+		if id, present := seen[binding.Symbol]; present {
+			if id == binding.SecurityID {
+				continue
+			}
+			return nil, fmt.Errorf("watched and held identities disagree for %s", binding.Symbol)
 		}
-		entry := registry.lookup(binding, cutoff)
+		entry := registry.lookup(ResearchSecurityBinding{Symbol: binding.Symbol, SecurityID: binding.SecurityID}, cutoff)
 		if entry == nil {
 			return nil, fmt.Errorf("no unambiguous active identity for watched security %s", binding.Symbol)
 		}

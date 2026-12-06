@@ -149,6 +149,30 @@ def test_stable_binding_projects_only_proven_observations_and_known_macro(tmp_pa
     assert same_records.sha256 != snapshot.sha256
 
 
+def test_historical_sec_disclosures_require_exact_issuer_security_and_receipt(tmp_path):
+    registration = registry()
+    registration["entries"][0]["record_providers"].append("sec-edgar")
+    issuer = {"cik": "0000320000", "security_id": "issuer-new"}
+    manifest = archive(
+        tmp_path,
+        listing("new-list", "issuer-new", "listed"),
+        observation("earlier-filing", "filing", "sec-edgar", issuer, at=OLD),
+        observation("earlier-news", "news", "sec-edgar", issuer, at=OLD),
+        observation("before-binding", "bar", "fixture-market", issuer, at=OLD),
+        observation("wrong-issuer", "filing", "sec-edgar", issuer | {"cik": "0000320001"}, at=OLD),
+        observation("no-security", "filing", "sec-edgar", {"cik": "0000320000"}, at=OLD),
+        observation("wrong-security", "news", "sec-edgar", issuer | {"security_id": "issuer-old"}, at=OLD),
+        observation(
+            "not-yet-received", "filing", "sec-edgar", issuer, at=OLD,
+            received="2026-11-18T16:00:01Z",
+        ),
+    )
+    snapshot = load_identity_snapshot(
+        tmp_path, manifest, pin(tmp_path, "registry.json", registration), CUTOFF, [NEW_SECURITY],
+    )
+    assert {row.record_id for row in snapshot.records} == {"new-list", "earlier-filing", "earlier-news"}
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [

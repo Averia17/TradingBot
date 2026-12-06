@@ -10,6 +10,7 @@ from importlib.metadata import version
 from pathlib import Path
 from threading import Event, Lock
 from typing import Annotated, Literal, get_args
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage
@@ -28,6 +29,7 @@ from tradingbot.contracts import (
     StrategyProfile,
 )
 from tradingbot.llm_usage import LLMCall
+from tradingbot.operations import https_read_status
 from tradingbot.prepared_analysis import build_prepared_reports, check_prepared_completion_size
 from tradingbot.research import create_decisions
 from tradingbot.research_job import Identifier, IdentityResearchJob
@@ -133,6 +135,27 @@ def _chatgpt_auth_file() -> Path:
     if not path.is_file():
         raise ValueError("TradingAgents ChatGPT sign-in is missing. Run tradingbot provider-login.")
     return path
+
+
+def provider_readiness(config: ProviderConfig) -> dict[str, str]:
+    if config.llm_provider == "chatgpt":
+        try:
+            _chatgpt_auth_file()
+            local = "ok"
+        except ValueError:
+            local = "sign_in_required"
+        return {
+            "chatgpt_auth_file": local,
+            "chatgpt_auth_api": https_read_status("auth.openai.com", "/.well-known/jwks.json"),
+        }
+    try:
+        key = _openai_api_key()
+    except ValueError:
+        key = ""
+    model = quote(config.deep_think_llm, safe="")
+    return {"openai_model_api": (
+        https_read_status("api.openai.com", "/v1/models/" + model, key) if key else "missing_credentials"
+    )}
 
 
 def _provider_response(result: dict) -> LLMResult:

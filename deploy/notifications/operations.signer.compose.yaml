@@ -1,0 +1,35 @@
+services:
+  operations-signer-probe:
+    image: tradingbot-operations-signer:local
+    build:
+      context: ../../services/venue-quotes
+      target: jupiter-autotrade
+      args:
+        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
+    command: [--serve-signer-health]
+    environment:
+      TRADINGBOT_JUPITER_HEALTH_LISTEN: '0.0.0.0:8087'
+      TRADINGBOT_JUPITER_AUTOTRADE_CONFIG: /run/tradingbot/settings.json
+    volumes:
+      - type: bind
+        source: ${TRADINGBOT_OPERATIONS_SIGNER_SETTINGS_FILE:?}
+        target: /run/tradingbot/settings.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TRADINGBOT_OPERATIONS_SIGNER_IDENTITY_FILE:?}
+        target: /run/tradingbot/signer-key
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [operations, signer-network]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+networks:
+  signer-network:
+    name: ${TRADINGBOT_OPERATIONS_SIGNER_NETWORK:-tradingbot-prod_jupiter-egress}
+    external: true

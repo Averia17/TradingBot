@@ -17,12 +17,6 @@ import (
 )
 
 const (
-	// The issuer lists these exact Solana mints for the two instruments.
-	// https://assets.backed.fi/products/nvidia-xstock
-	// https://assets.backed.fi/products/tesla-xstock
-	XStockNVDAMint = "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"
-	XStockTSLAMint = "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB"
-
 	xStockDecimals      = 8
 	xStockMintTLVOffset = 166 // Base mint, zero padding, then the Mint account type.
 	xStockMaxMintBytes  = 4096
@@ -438,12 +432,5 @@ func zeroXStockBytes(data []byte) bool {
 }
 
 func xStockSymbol(mint string) string {
-	switch mint {
-	case XStockNVDAMint:
-		return "NVDAx"
-	case XStockTSLAMint:
-		return "TSLAx"
-	default:
-		return ""
-	}
+	return xStockSymbols[mint]
 }

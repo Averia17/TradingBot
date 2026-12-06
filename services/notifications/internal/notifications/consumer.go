@@ -33,7 +33,7 @@ func Consume(ctx context.Context, brokers []string, topic, group string, send fu
 		kafka.Close()
 	}()
 
-	slog.Info("polling Kafka for trade notifications", "topic", topic, "group", group)
+	slog.Info("polling Kafka for notifications", "topic", topic, "group", group)
 	for ctx.Err() == nil {
 		if err := pollAndDeliver(ctx, kafka, send); err != nil {
 			return err
@@ -49,7 +49,7 @@ func pollAndDeliver(ctx context.Context, kafka *kgo.Client, send func(context.Co
 		return nil
 	}
 	if err := fetches.Err(); err != nil {
-		return fmt.Errorf("fetch trade notification: %w", err)
+		return fmt.Errorf("fetch notification: %w", err)
 	}
 	records := fetches.RecordIter()
 	if records.Done() {
@@ -61,25 +61,28 @@ func pollAndDeliver(ctx context.Context, kafka *kgo.Client, send func(context.Co
 		return fmt.Errorf("Kafka record %s[%d]@%d: %w", record.Topic, record.Partition, record.Offset, err)
 	}
 	if string(record.Key) != id {
-		return fmt.Errorf("Kafka record %s[%d]@%d key does not match the fill ID", record.Topic, record.Partition, record.Offset)
+		return fmt.Errorf("Kafka record %s[%d]@%d key does not match the event ID", record.Topic, record.Partition, record.Offset)
 	}
 	if err := send(ctx, message); err != nil {
-		return fmt.Errorf("send trade %s from Kafka record %s[%d]@%d: %w", id, record.Topic, record.Partition, record.Offset, err)
+		return fmt.Errorf("send event %s from Kafka record %s[%d]@%d: %w", id, record.Topic, record.Partition, record.Offset, err)
 	}
 
 	// Finish the offset commit even if shutdown arrives after Telegram accepted the message.
 	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 	defer cancel()
 	if err := kafka.CommitRecords(commit, record); err != nil {
-		return fmt.Errorf("Telegram accepted trade %s but Kafka record %s[%d]@%d was not confirmed committed: %w",
+		return fmt.Errorf("Telegram accepted event %s but Kafka record %s[%d]@%d was not confirmed committed: %w",
 			id, record.Topic, record.Partition, record.Offset, err)
 	}
-	slog.Info("trade notification delivered", "fill_id", id, "topic", record.Topic,
+	slog.Info("notification delivered", "event_id", id, "topic", record.Topic,
 		"partition", record.Partition, "offset", record.Offset)
 	return nil
 }
 
 func decodeMessage(record *kgo.Record) (id, message string, err error) {
+	if record.Topic == AlertTopic {
+		return decodeAlert(record.Value)
+	}
 	if record.Topic == fill_event.PaperTopic {
 		event, err := fill_event.DecodePaper(record.Value)
 		if err != nil {

@@ -92,6 +92,31 @@ func TestAutotradeCommand_Disabled(t *testing.T) {
 	})
 }
 
+func TestAutotradeCommand_RootEnvironment(t *testing.T) {
+	binary := buildCommand(t, "jupiter-autotrade")
+	root := t.TempDir()
+	module := filepath.Join(root, "services", "venue-quotes")
+	if err := os.MkdirAll(module, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".env"), []byte("TRADINGBOT_ENV=invalid-fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := command(t, t.Context(), binary, nil, "--tick")
+	cmd.Dir = module
+	if output, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(output), "TRADINGBOT_ENV must be dev or prod") {
+		t.Fatalf("expected the repository .env setting, got %v, output=%s", err, output)
+	}
+	cmd = command(t, t.Context(), binary, []string{"TRADINGBOT_ENV=dev"}, "--tick")
+	cmd.Dir = module
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("process settings should take precedence: %v, output=%s", err, output)
+	}
+}
+
 func TestReservationBridgeCommand_InvalidListen(t *testing.T) {
 	binary := buildCommand(t, "jupiter-reservation-bridge")
 	for _, tt := range []struct{ name, mode, address, errorText string }{

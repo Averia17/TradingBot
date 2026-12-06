@@ -16,8 +16,11 @@ type RefreshJob struct {
 
 type RefreshInput struct {
 	CreateJob
-	MarketAsOf time.Time
+	MarketAsOf        time.Time
+	WatchlistRevision int64
 }
+
+var ErrWatchlistRefreshPending = errors.New("a refresh for a previous watchlist is still active")
 
 type PortfolioRefreshReceipt struct {
 	Job        Job
@@ -58,16 +61,28 @@ func (s *Store) StartPortfolioRefresh(ctx context.Context, accountID, registrySH
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return RefreshJob{}, err
 	}
+	var revision int64
+	if err := tx.QueryRow(ctx, `SELECT revision FROM research_portfolio_watchlists WHERE account_id=$1 FOR SHARE`,
+		accountID).Scan(&revision); err != nil {
+		return RefreshJob{}, err
+	}
 	var snapshotAt, marketAsOf time.Time
-	err = tx.QueryRow(ctx, `SELECT j.id::text, j.status, p.snapshot_at, p.market_as_of
+	var activeRevision int64
+	err = tx.QueryRow(ctx, `SELECT j.id::text, j.status, p.snapshot_at, p.market_as_of, p.watchlist_revision
 		FROM research_portfolio_refresh p JOIN research_jobs j ON j.id=p.job_id
 		WHERE p.account_id=$1 AND j.identity_registry_sha256=$2 AND j.status IN ('queued','leased')
 			AND p.snapshot_at > clock_timestamp() - make_interval(secs => $3)
 		ORDER BY p.snapshot_at DESC, j.id DESC LIMIT 1`, accountID, registrySHA, maxSnapshotAge.Seconds()).
-		Scan(&job.JobID, &job.Status, &snapshotAt, &marketAsOf)
+		Scan(&job.JobID, &job.Status, &snapshotAt, &marketAsOf, &activeRevision)
+	if err == nil && activeRevision != revision {
+		return RefreshJob{}, ErrWatchlistRefreshPending
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		if input == nil {
 			return RefreshJob{}, ErrNotFound
+		}
+		if input.WatchlistRevision != revision {
+			return RefreshJob{}, ErrConflict
 		}
 		job, snapshotAt, err = insertPortfolioRefreshJob(ctx, tx, *input, registrySHA, maxSnapshotAge)
 		marketAsOf = input.MarketAsOf
@@ -75,8 +90,8 @@ func (s *Store) StartPortfolioRefresh(ctx context.Context, accountID, registrySH
 	if err != nil {
 		return RefreshJob{}, err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO research_portfolio_refresh (account_id, request_id, job_id, snapshot_at, market_as_of)
-		VALUES ($1,$2,$3,$4,$5)`, accountID, requestID, job.JobID, snapshotAt, marketAsOf); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO research_portfolio_refresh (account_id, request_id, job_id, snapshot_at, market_as_of, watchlist_revision)
+		VALUES ($1,$2,$3,$4,$5,$6)`, accountID, requestID, job.JobID, snapshotAt, marketAsOf, revision); err != nil {
 		return RefreshJob{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

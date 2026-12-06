@@ -4,9 +4,11 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -29,6 +31,7 @@ type executionSwap struct {
 	blockhash       string
 	input, output   int
 	accountCount    int
+	lookupTable     solana.PublicKey
 }
 
 func newExecutionSwap(t *testing.T, direct bool) executionSwap {
@@ -66,10 +69,12 @@ func newExecutionSwap(t *testing.T, direct bool) executionSwap {
 	}
 	accounts := solana.AccountMetaSlice{solana.Meta(input).WRITE(), solana.Meta(output).WRITE()}
 	options := []solana.TransactionOption{solana.TransactionPayer(owner)}
+	var lookupTable solana.PublicKey
 	if direct {
-		lookupAddress, table := solana.NewWallet().PublicKey(), solana.NewWallet().PublicKey()
+		lookupAddress := solana.NewWallet().PublicKey()
+		lookupTable = solana.NewWallet().PublicKey()
 		accounts = append(accounts, solana.Meta(lookupAddress))
-		options = append(options, solana.TransactionAddressTables(map[solana.PublicKey]solana.PublicKeySlice{table: {lookupAddress}}))
+		options = append(options, solana.TransactionAddressTables(map[solana.PublicKey]solana.PublicKeySlice{lookupTable: {lookupAddress}}))
 		expectation.LoadedAddresses = &solana_balance.SettlementLoadedAddresses{
 			Writable: []string{}, Readonly: []string{lookupAddress.String()},
 		}
@@ -97,9 +102,13 @@ func newExecutionSwap(t *testing.T, direct bool) executionSwap {
 	approval.SignedTransactionSHA256 = hex.EncodeToString(digest[:])
 	expectation.SignedTransactionSHA256 = approval.SignedTransactionSHA256
 	approval.Settlement = expectation
+	accountCount := len(tx.Message.AccountKeys)
+	if direct {
+		accountCount += len(expectation.LoadedAddresses.Readonly)
+	}
 	return executionSwap{
 		approval: approval, public: pub, private: private, wire: base64.StdEncoding.EncodeToString(raw),
-		signature: tx.Signatures[0].String(), blockhash: blockhash.String(), accountCount: len(tx.Message.AccountKeys),
+		signature: tx.Signatures[0].String(), blockhash: blockhash.String(), accountCount: accountCount, lookupTable: lookupTable,
 		input: slices.Index(tx.Message.AccountKeys, input), output: slices.Index(tx.Message.AccountKeys, output),
 	}
 }
@@ -167,6 +176,15 @@ func (swap executionSwap) rpcResponse(t *testing.T, finalized *atomic.Bool, fail
 			return `{"context":{"slot":45},"value":[null]}`
 		case method == "getTransaction" && len(params) == 2 && string(params[0]) == fmt.Sprintf("%q", swap.signature):
 			return swap.settlementResult(t, failed)
+		case method == "getMultipleAccounts" && !swap.lookupTable.IsZero() && len(params) == 2 &&
+			string(params[0]) == fmt.Sprintf("[%q]", swap.lookupTable):
+			var account [56 + 32]byte
+			binary.LittleEndian.PutUint32(account[:4], 1)
+			binary.LittleEndian.PutUint64(account[4:12], math.MaxUint64)
+			address := key(swap.approval.Settlement.LoadedAddresses.Readonly[0])
+			copy(account[56:], address[:])
+			return fmt.Sprintf(`{"context":{"slot":45},"value":[{"owner":%q,"lamports":1,"executable":false,"data":[%q,"base64"]}]}`,
+				solana.AddressLookupTableProgramID, base64.StdEncoding.EncodeToString(account[:]))
 		case method == "sendTransaction" && send != nil && len(params) == 2 && string(params[0]) == fmt.Sprintf("%q", swap.wire):
 			return send()
 		}
@@ -177,10 +195,10 @@ func (swap executionSwap) rpcResponse(t *testing.T, finalized *atomic.Bool, fail
 
 func (swap executionSwap) settlementResult(t *testing.T, failed bool) string {
 	t.Helper()
-	token := func(index int, mint, amount string) map[string]any {
+	token := func(index int, mint, program string, decimals uint8, amount string) map[string]any {
 		return map[string]any{
-			"accountIndex": index, "owner": swap.approval.Owner, "mint": mint, "programId": tokenProgram,
-			"uiTokenAmount": map[string]any{"amount": amount, "decimals": 6},
+			"accountIndex": index, "owner": swap.approval.Owner, "mint": mint, "programId": program,
+			"uiTokenAmount": map[string]any{"amount": amount, "decimals": decimals},
 		}
 	}
 	lamports := func(payer uint64) []uint64 {
@@ -188,19 +206,27 @@ func (swap executionSwap) settlementResult(t *testing.T, failed bool) string {
 		values[0], values[swap.input], values[swap.output] = payer, 2_039_280, 2_039_280
 		return values
 	}
-	preTokens := []any{token(swap.input, usdcMint, largestAmount), token(swap.output, usdtMint, "100")}
-	postTokens := []any{token(swap.input, usdcMint, "18446744073709551595"), token(swap.output, usdtMint, "125")}
+	expected := swap.approval.Settlement
+	outputProgram := tokenProgram
+	if expected.LoadedAddresses != nil {
+		outputProgram = solana.Token2022ProgramID.String()
+	}
+	preTokens := []any{token(swap.input, usdcMint, tokenProgram, 6, largestAmount), token(swap.output, expected.OutputMint, outputProgram, expected.OutputDecimals, "100")}
+	postTokens := []any{token(swap.input, usdcMint, tokenProgram, 6, "18446744073709551595"), token(swap.output, expected.OutputMint, outputProgram, expected.OutputDecimals, "125")}
 	txError := json.RawMessage("null")
 	if failed {
 		txError, postTokens = json.RawMessage(instructionFailure), preTokens
 	}
+	meta := map[string]any{
+		"err": txError, "fee": 5000,
+		"preBalances": lamports(1_000_000), "postBalances": lamports(995_000),
+		"preTokenBalances": preTokens, "postTokenBalances": postTokens,
+	}
+	if expected.LoadedAddresses != nil {
+		meta["loadedAddresses"] = expected.LoadedAddresses
+	}
 	raw, err := json.Marshal(map[string]any{
-		"slot": 44, "version": 0, "transaction": []string{swap.wire, "base64"},
-		"meta": map[string]any{
-			"err": txError, "fee": 5000,
-			"preBalances": lamports(1_000_000), "postBalances": lamports(995_000),
-			"preTokenBalances": preTokens, "postTokenBalances": postTokens,
-		},
+		"slot": 44, "version": 0, "transaction": []string{swap.wire, "base64"}, "meta": meta,
 	})
 	if err != nil {
 		t.Errorf("serialize settlement RPC response: %v", err)

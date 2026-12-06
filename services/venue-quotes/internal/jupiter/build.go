@@ -33,7 +33,7 @@ const (
 
 var (
 	buildAggregatorProgram = solana.MustPublicKeyFromBase58("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4")
-	buildCLMMProgram       = solana.MustPublicKeyFromBase58("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK")
+	buildCLMMProgram       = solana.MustPublicKeyFromBase58(solana_balance.RaydiumCLMMProgram)
 )
 
 type buildRPC interface {
@@ -42,19 +42,61 @@ type buildRPC interface {
 	FeeForMessage(context.Context, string) (uint64, error)
 }
 
-// BuildMarket compiles an unsigned candidate for the one approved NVDAx pool.
+// BuildMarket compiles an unsigned candidate for one configured xStock pool.
 // A caller must separately check it against the signed owner profile before
 // exposing the message to a wallet or sending it to the executor.
 type BuildMarket struct {
-	client *Client
-	rpc    buildRPC
+	client      *Client
+	rpc         buildRPC
+	assetMint   string
+	pool        string
+	maxAccounts uint8
 }
 
 func NewBuildMarket(client *Client, rpc *solana_balance.Client) (*BuildMarket, error) {
-	if client == nil || client.apiKey == "" || rpc == nil {
+	return NewBuildMarketForXStock(client, rpc, solana_balance.XStockNVDAMint, nvdaxBuildPool, 0)
+}
+
+// NewBuildMarketForXStock pins the market to one xStock and one Raydium pool.
+// The signed verifier separately approves and checks the actual instruction.
+func NewBuildMarketForXStock(client *Client, rpc *solana_balance.Client, mint, pool string, maxAccounts uint8) (*BuildMarket, error) {
+	poolKey, err := solana.PublicKeyFromBase58(pool)
+	if client == nil || client.apiKey == "" || rpc == nil || !solana_balance.IsXStockMint(mint) || err != nil || poolKey.IsZero() || maxAccounts > 64 {
 		return nil, ErrInvalidRequest
 	}
-	return &BuildMarket{client: client, rpc: rpc}, nil
+	return &BuildMarket{client: client, rpc: rpc, assetMint: mint, pool: pool, maxAccounts: maxAccounts}, nil
+}
+
+// BuildMarkets selects independently pinned direct pools for the two swap sides.
+type BuildMarkets struct {
+	buy, sell *BuildMarket
+}
+
+func NewBuildMarkets(client *Client, rpc *solana_balance.Client, mint, buyPool, sellPool string, buyMaxAccounts, sellMaxAccounts uint8) (BuildMarkets, error) {
+	if mint == solana_balance.XStockNVDAMint && buyPool == "" && sellPool == "" && buyMaxAccounts == 0 && sellMaxAccounts == 0 {
+		market, err := NewBuildMarket(client, rpc)
+		return BuildMarkets{buy: market, sell: market}, err
+	}
+	buy, err := NewBuildMarketForXStock(client, rpc, mint, buyPool, buyMaxAccounts)
+	if err != nil {
+		return BuildMarkets{}, err
+	}
+	sell, err := NewBuildMarketForXStock(client, rpc, mint, sellPool, sellMaxAccounts)
+	if err != nil {
+		return BuildMarkets{}, err
+	}
+	return BuildMarkets{buy: buy, sell: sell}, nil
+}
+
+func (markets BuildMarkets) PrepareSwap(ctx context.Context, owner string, request SwapRequest) (PreparedSwap, error) {
+	switch request.Side {
+	case "BUY":
+		return markets.buy.PrepareSwap(ctx, owner, request)
+	case "SELL":
+		return markets.sell.PrepareSwap(ctx, owner, request)
+	default:
+		return PreparedSwap{}, ErrInvalidRequest
+	}
 }
 
 type buildAccount struct {
@@ -116,11 +158,11 @@ func (market *BuildMarket) PrepareSwap(ctx context.Context, owner string, reques
 	inAmount, validIn := quotes.PositiveAmount(request.InAmount)
 	minimum, validMinimum := quotes.PositiveAmount(request.MinOutAmount)
 	if err != nil || payer.IsZero() || !payer.IsOnCurve() || !validIn || !validMinimum ||
-		request.AssetMint != solana_balance.XStockNVDAMint || request.SlippageBPS >= buildBasisPoints {
+		request.AssetMint != market.assetMint || request.SlippageBPS >= buildBasisPoints {
 		return PreparedSwap{}, ErrInvalidRequest
 	}
 	input := buildToken{mint: solana.MustPublicKeyFromBase58(nativeUSDC), program: solana.TokenProgramID}
-	output := buildToken{mint: solana.MustPublicKeyFromBase58(solana_balance.XStockNVDAMint), program: solana.Token2022ProgramID}
+	output := buildToken{mint: solana.MustPublicKeyFromBase58(market.assetMint), program: solana.Token2022ProgramID}
 	switch request.Side {
 	case "BUY":
 	case "SELL":
@@ -139,29 +181,33 @@ func (market *BuildMarket) PrepareSwap(ctx context.Context, owner string, reques
 		"taker": {owner}, "slippageBps": {strconv.FormatUint(uint64(request.SlippageBPS), 10)},
 		"transactionVersion": {"0"}, "mode": {"fast"}, "dexes": {buildCLMMLabel}, "wrapAndUnwrapSol": {"false"},
 	}
+	if market.maxAccounts != 0 {
+		params.Set("maxAccounts", strconv.FormatUint(uint64(market.maxAccounts), 10))
+		params.Del("mode")
+	}
 	var response buildResponse
 	requestedAt, observedAt, err := market.client.fetchJSON(ctx, buildPath, params, &response)
 	if err != nil {
 		return PreparedSwap{}, err
 	}
-	outAmount, floor, err := response.validateQuote(input, output, request)
+	outAmount, floor, err := response.validateQuote(input, output, request, market.pool)
 	if err != nil {
 		return PreparedSwap{}, err
 	}
 	if floor < minimum {
 		return PreparedSwap{}, ErrMinimumOutput
 	}
-	instructions, priorityFee, err := response.instructions(payer, input, output, request, inAmount, outAmount)
+	instructions, priorityFee, err := response.instructions(payer, input, output, request, inAmount, outAmount, market.pool)
 	if err != nil {
 		return PreparedSwap{}, err
 	}
 	lookup, err := market.lookup(ctx, response.AddressesByLookupTableAddress)
 	if err != nil {
-		return PreparedSwap{}, err
+		return PreparedSwap{}, fmt.Errorf("resolve finalized lookup table: %w", err)
 	}
 	blockhash, height, err := market.rpc.LatestBlockhash(ctx)
 	if err != nil {
-		return PreparedSwap{}, err
+		return PreparedSwap{}, fmt.Errorf("read finalized blockhash: %w", err)
 	}
 	transaction, err := solana.NewTransaction(instructions, blockhash,
 		solana.TransactionPayer(payer), solana.TransactionAddressTables(lookup))
@@ -180,7 +226,7 @@ func (market *BuildMarket) PrepareSwap(ctx context.Context, owner string, reques
 	}
 	fee, err := market.rpc.FeeForMessage(ctx, base64.StdEncoding.EncodeToString(message))
 	if err != nil {
-		return PreparedSwap{}, err
+		return PreparedSwap{}, fmt.Errorf("read Solana transaction fee: %w", err)
 	}
 	if priorityFee > math.MaxUint64-buildBaseFeeLamports || fee != buildBaseFeeLamports+priorityFee {
 		return PreparedSwap{}, fmt.Errorf("Jupiter Build fee disagrees with Solana RPC: %w", quotes.ErrUnavailable)
@@ -197,14 +243,14 @@ func (market *BuildMarket) PrepareSwap(ctx context.Context, owner string, reques
 	}, nil
 }
 
-func (response buildResponse) validateQuote(input, output buildToken, request SwapRequest) (uint64, uint64, error) {
+func (response buildResponse) validateQuote(input, output buildToken, request SwapRequest, pool string) (uint64, uint64, error) {
 	if response.InputMint != input.mint.String() || response.OutputMint != output.mint.String() ||
 		response.InAmount != request.InAmount || response.SwapMode != "ExactIn" ||
 		response.SlippageBPS == nil || *response.SlippageBPS != request.SlippageBPS ||
 		response.TransactionVersion == nil || *response.TransactionVersion != 0 ||
 		len(response.RoutePlan) != 1 || response.RoutePlan[0].BPS != buildBasisPoints ||
 		response.RoutePlan[0].SwapInfo != (buildSwapInfo{
-			AMMKey: nvdaxBuildPool, Label: buildCLMMLabel, InputMint: response.InputMint,
+			AMMKey: pool, Label: buildCLMMLabel, InputMint: response.InputMint,
 			OutputMint: response.OutputMint, InAmount: response.InAmount, OutAmount: response.OutAmount,
 		}) {
 		return 0, 0, fmt.Errorf("Jupiter Build did not return the pinned exact-in route: %w", quotes.ErrUnavailable)
@@ -226,7 +272,7 @@ func (response buildResponse) validateQuote(input, output buildToken, request Sw
 }
 
 func (response buildResponse) instructions(payer solana.PublicKey, input, output buildToken,
-	request SwapRequest, inAmount, outAmount uint64,
+	request SwapRequest, inAmount, outAmount uint64, pool string,
 ) ([]solana.Instruction, uint64, error) {
 	if response.CleanupInstruction != nil || response.TipInstruction != nil || len(response.OtherInstructions) != 0 ||
 		len(response.ComputeBudgetInstructions) != 1 || !validBuildSetup(response.SetupInstructions, payer, input, output) {
@@ -251,7 +297,7 @@ func (response buildResponse) instructions(payer solana.PublicKey, input, output
 		}
 		priorityFee++
 	}
-	swap, err := response.SwapInstruction.swap(payer, input, output, inAmount, outAmount, request.SlippageBPS)
+	swap, err := response.SwapInstruction.swap(payer, input, output, inAmount, outAmount, request.SlippageBPS, pool)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -301,7 +347,7 @@ func buildInstructionData(instruction buildInstruction, length int) ([]byte, boo
 }
 
 func (instruction buildInstruction) swap(payer solana.PublicKey, input, output buildToken,
-	inAmount, outAmount uint64, slippage uint16,
+	inAmount, outAmount uint64, slippage uint16, pool string,
 ) (solana.Instruction, error) {
 	invalid := fmt.Errorf("invalid Raydium CLMM RouteV2 candidate: %w", quotes.ErrUnavailable)
 	data, ok := buildInstructionData(instruction, 39)
@@ -327,7 +373,7 @@ func (instruction buildInstruction) swap(payer solana.PublicKey, input, output b
 		!slices.Equal(instruction.Accounts[1:1+len(prefix)], prefix) ||
 		instruction.Accounts[9] != (buildAccount{buildAggregatorProgram.String(), false, false}) ||
 		instruction.Accounts[10] != (buildAccount{buildCLMMProgram.String(), false, false}) ||
-		instruction.Accounts[13] != (buildAccount{nvdaxBuildPool, false, true}) {
+		instruction.Accounts[13] != (buildAccount{pool, false, true}) {
 		return nil, invalid
 	}
 	accounts := make(solana.AccountMetaSlice, len(instruction.Accounts))

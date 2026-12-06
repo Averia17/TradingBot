@@ -33,6 +33,11 @@ func startCommands(t *testing.T, bot *notifications.Telegram, analytics, researc
 			t.Fatal(err)
 		}
 	}
+	return runCommands(t, commands)
+}
+
+func runCommands(t *testing.T, commands *notifications.PortfolioCommands) context.Context {
+	t.Helper()
 	ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
 	done := make(chan struct{})
 	go func() {

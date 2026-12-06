@@ -24,6 +24,12 @@ import (
 // NewHandler exposes the public paper contract, the private worker calls and
 // the optional isolated delivery endpoints of the account store.
 func NewHandler(store *accounts.Store, token string, outbox http.Handler) http.Handler {
+	return NewHandlerWithAlerts(store, token, outbox, nil)
+}
+
+func NewHandlerWithAlerts(store *accounts.Store, token string, outbox http.Handler,
+	report func(context.Context, string, string),
+) http.Handler {
 	mux := http.NewServeMux()
 	paper := trading_api.NewHandler(time.Hour, time.Now, nil)
 	if store != nil {
@@ -51,11 +57,11 @@ func NewHandler(store *accounts.Store, token string, outbox http.Handler) http.H
 	if outbox != nil {
 		mux.Handle(internalPath+"outbox/", outbox)
 	}
-	mux.Handle(internalPath, privateAccountHandler(store, token))
-	return mux
+	mux.Handle(internalPath, privateAccountHandler(store, token, report))
+	return trading_api.ObserveErrors(mux, report)
 }
 
-func privateAccountHandler(store *accounts.Store, token string) http.Handler {
+func privateAccountHandler(store *accounts.Store, token string, report func(context.Context, string, string)) http.Handler {
 	routes := http.NewServeMux()
 	if store != nil {
 		routes.HandleFunc("POST "+internalPath+"reserve", jsonOperation(contract.PaperHTTPReservation, func(ctx context.Context, input accounts.ReservationRequest) (orderWrite, error) {
@@ -113,7 +119,12 @@ func privateAccountHandler(store *accounts.Store, token string) http.Handler {
 			writeResult(w, activity, err)
 		})
 		routes.HandleFunc("POST "+internalPath+"risk-refusals", jsonOperation(contract.PaperHTTPRiskRefusal, func(ctx context.Context, in riskRefusal) (struct{}, error) {
-			return struct{}{}, store.RecordRiskRefusal(ctx, in.domain())
+			refusal := in.domain()
+			err := store.RecordRiskRefusal(ctx, refusal)
+			if err == nil && report != nil {
+				report(ctx, "paper_risk_"+string(refusal.Reason), refusal.JobID)
+			}
+			return struct{}{}, err
 		}))
 	}
 	guard := tokenGuard(token)

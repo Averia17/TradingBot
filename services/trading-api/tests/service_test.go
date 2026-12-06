@@ -218,8 +218,20 @@ func startService(t *testing.T, cfg serviceConfig) endpoint {
 
 func startPortfolioRefresh(t *testing.T) endpoint {
 	t.Helper()
+	return portfolioRefreshFixture(t, false)()
+}
+
+func portfolioRefreshFixture(t *testing.T, held bool) func() endpoint {
+	t.Helper()
 	owner := startAccounts(t, database(t))
 	createAccount(t, owner, "1000")
+	if held {
+		order := reserveOrder(t, owner, buyOrder())
+		owner.request(t, http.MethodPost, accountPath+"/orders/"+order.OrderID+"/resolve", accounts.ResolutionRequest{
+			AccountID: accountID, OrderID: order.OrderID, EventID: testID(21), Outcome: "partially_filled",
+			QuantityRaw: "1", GrossUSD: "3.33333330", FeeUSD: "0.00000001", ObservedAt: order.CreatedAt,
+		}, 200)
+	}
 	root := t.TempDir()
 	at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	write := func(name string, value object) string {
@@ -230,32 +242,53 @@ func startPortfolioRefresh(t *testing.T) endpoint {
 		}
 		return fmt.Sprintf("%x", sha256.Sum256(raw))
 	}
-	registrySHA := write("registry.json", object{"schema_version": "0.1", "universe_provider": "fixture",
-		"entries": []object{{"symbol": "NVDA", "security_id": "nvidia", "effective_at": at,
-			"available_at": at, "record_providers": []string{"fixture"}}}})
+	var entries, records []object
+	for _, target := range [][2]string{{"NVDA", "nvidia"}, {"AAPL", "apple"}, {"TSLA", "tesla"}, {"MSFT", "microsoft"}, {"AMD", "amd"}} {
+		entries = append(entries, object{"symbol": target[0], "security_id": target[1], "effective_at": at,
+			"available_at": at, "record_providers": []string{"fixture"}})
+		if target[0] == "NVDA" {
+			entries[len(entries)-1]["instrument"] = buyOrder().Instrument
+		}
+		addRecord := func(kind string, payload object) {
+			records = append(records, object{"kind": kind, "symbol": target[0], "provider": "fixture", "record_id": kind,
+				"revision": 1, "event_time": at, "available_at": at, "ingested_at": at,
+				"payload": payload})
+		}
+		addRecord("listing", object{"security_id": target[1], "effective_at": at, "status": "listed", "source_sha256": strings.Repeat("b", 64)})
+		if target[0] != "MSFT" {
+			addRecord("bar", object{"security_id": target[1], "close": "100"})
+		}
+		if target[0] != "AMD" {
+			addRecord("filing", object{"security_id": target[1]})
+			addRecord("news", object{"security_id": target[1]})
+		}
+	}
+	registrySHA := write("registry.json", object{"schema_version": "0.1", "universe_provider": "fixture", "entries": entries})
 	marketSHA := write("market.json", object{"schema_version": "0.1", "source_mode": "local_archive",
-		"records": []object{{"kind": "bar", "symbol": "NVDA", "provider": "fixture", "record_id": "close",
-			"revision": 1, "event_time": at, "available_at": at, "ingested_at": at,
-			"payload": object{"security_id": "nvidia", "close": "100"}}}})
+		"records": records})
 	policy := paper_risk.Policy{Version: "fixture-v1", MaxOrderUSD: "100", MinFreeCashUSD: "20",
 		MaxPositionBPS: 2500, MaxGroupBPS: 5000, MaxGrossBPS: 8000, MaxFeeBPS: 30, MaxMarkAgeSeconds: 120,
 		Instruments: []paper_risk.InstrumentRule{{Instrument: buyOrder().Instrument, Symbol: "NVDA", Group: "tech"}}}
 	write("current.json", object{
-		"schema_version": "0.1", "policy": policy, "marks": []object{}, "max_market_age_hours": 1,
+		"schema_version": "0.1", "policy": policy, "max_market_age_hours": 1,
+		"marks":         []paper_risk.Mark{{Instrument: buyOrder().Instrument, PriceUSD: "100", At: at, AvailableAt: at}},
 		"data_manifest": object{"ref": "market.json", "sha256": marketSHA},
 	})
 	token := strings.Repeat("a", 64)
-	api := startTradingAPI(t,
-		"TRADINGBOT_DATABASE_URL="+database(t), "TRADINGBOT_ACCOUNTS_URL="+owner.url,
-		"TRADINGBOT_PAPER_INTERNAL_TOKEN="+accountToken,
-		"TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN="+strings.Repeat("b", 64),
-		"TRADINGBOT_RESEARCH_WORKER_TOKEN="+strings.Repeat("c", 64),
-		"TRADINGBOT_TELEGRAM_RESEARCH_ACCOUNT_ID="+accountID, "TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST=NVDA=nvidia",
-		"TRADINGBOT_TELEGRAM_RESEARCH_ARCHIVE_ROOT="+root, "TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF=current.json",
-		"TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN="+token,
+	env := []string{
+		"TRADINGBOT_DATABASE_URL=" + database(t), "TRADINGBOT_ACCOUNTS_URL=" + owner.url,
+		"TRADINGBOT_PAPER_INTERNAL_TOKEN=" + accountToken,
+		"TRADINGBOT_JUPITER_AUTOTRADE_RESEARCH_TOKEN=" + strings.Repeat("b", 64),
+		"TRADINGBOT_RESEARCH_WORKER_TOKEN=" + strings.Repeat("c", 64),
+		"TRADINGBOT_TELEGRAM_RESEARCH_ACCOUNT_ID=" + accountID, "TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST=NVDA=nvidia",
+		"TRADINGBOT_TELEGRAM_RESEARCH_ARCHIVE_ROOT=" + root, "TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF=current.json",
+		"TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN=" + token,
 		"TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF=registry.json",
-		"TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256="+registrySHA,
-	)
-	api.token = token
-	return api
+		"TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256=" + registrySHA,
+	}
+	return func() endpoint {
+		api := startTradingAPI(t, env...)
+		api.token = token
+		return api
+	}
 }

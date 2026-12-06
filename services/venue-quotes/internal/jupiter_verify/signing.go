@@ -31,11 +31,11 @@ func VerifyForSigning(ctx context.Context, checker SigningPreflight, prepared ju
 	var verified VerifiedSwap
 	var err error
 	if policy.NVDAxCLMM != nil {
-		chain, supported := checker.(nvdaSigningChain)
+		chain, supported := checker.(xStockSigningChain)
 		if !supported {
-			return VerifiedSwap{}, errors.New("NVDAx signing requires lookup-table and Token-2022 state reads")
+			return VerifiedSwap{}, errors.New("xStock signing requires lookup-table and Token-2022 state reads")
 		}
-		verified, err = verifyNVDAxForSigning(ctx, chain, prepared, policy, now)
+		verified, err = verifyXStockForSigning(ctx, chain, prepared, policy, now)
 	} else {
 		verified, err = Verify(prepared, policy, now)
 	}

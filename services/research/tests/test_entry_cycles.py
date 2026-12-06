@@ -512,7 +512,7 @@ def test_command_schedules_two_occurrences_and_replays_them_on_postgres(tmp_path
     account_id = str(uuid4())
     plan["account_id"] = account_id
     port, env, trading_api, paper_apply = entry_services
-    api = [trading_api, "-listen", f"127.0.0.1:{port}"]
+    api = [trading_api, "-listen", f"127.0.0.1:{port}", "--allow-unauthenticated-loopback"]
     with process(api, env) as startup:
         wait_for_resource(port, "/readyz", startup)
         status, _ = request(

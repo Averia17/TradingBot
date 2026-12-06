@@ -68,13 +68,15 @@ func EvaluateComputeBudget(message solana.Message, caps ComputeBudgetCaps) (Comp
 	}
 	units := binary.LittleEndian.Uint32(limit.Data[1:])
 	microPrice := binary.LittleEndian.Uint64(price.Data[1:])
-	if units == 0 || units > protocolMaximumComputeUnits || units > caps.MaximumUnits ||
-		microPrice > caps.MaximumMicroLamportsPerUnit {
-		return ComputeBudget{}, errors.New("compute unit limit or price outside trusted caps")
+	if units == 0 || units > protocolMaximumComputeUnits || units > caps.MaximumUnits {
+		return ComputeBudget{}, errors.New("compute unit limit outside trusted cap")
+	}
+	if microPrice > caps.MaximumMicroLamportsPerUnit {
+		return ComputeBudget{}, ErrExecutionFeeLimit
 	}
 	fee, valid := exactPriorityFee(units, microPrice)
 	if !valid || fee > caps.MaximumPriorityFeeLamports {
-		return ComputeBudget{}, errors.New("priority fee outside trusted cap")
+		return ComputeBudget{}, ErrExecutionFeeLimit
 	}
 	return ComputeBudget{Units: units, MicroLamportsPerUnit: microPrice, PriorityFeeLamports: fee}, nil
 }

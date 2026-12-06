@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Jupiter v2 trading control HTTP payloads",
+  "$defs": {
+    "mode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manual", "live", "revision"],
+      "properties": {
+        "manual": {"type": "boolean"},
+        "live": {"type": "boolean"},
+        "revision": {"type": "integer", "minimum": 1}
+      }
+    },
+    "setMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {"enabled": {"type": "boolean"}}
+    },
+    "decideReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approve"],
+      "properties": {"approve": {"type": "boolean"}}
+    },
+    "reviews": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["review", "result"],
+      "properties": {
+        "review": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/review"}]},
+        "result": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/result"}]}
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status"],
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "status": {"enum": ["price_limit_not_met", "candidate_rejected", "pending", "settled", "failed", "unavailable"]}
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "side", "asset", "symbol", "in_amount", "out_amount", "fee_lamports"],
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "side": {"enum": ["BUY", "SELL"]},
+        "asset": {"type": "string", "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"},
+        "symbol": {"type": "string", "pattern": "^[A-Z][A-Z.]{0,9}x$"},
+        "in_amount": {"$ref": "#/$defs/positiveIntegerString"},
+        "out_amount": {"$ref": "#/$defs/positiveIntegerString"},
+        "fee_lamports": {"$ref": "#/$defs/positiveIntegerString"}
+      }
+    },
+    "positiveIntegerString": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"}
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/mode"},
+    {"$ref": "#/$defs/setMode"},
+    {"$ref": "#/$defs/decideReview"},
+    {"$ref": "#/$defs/reviews"}
+  ]
+}

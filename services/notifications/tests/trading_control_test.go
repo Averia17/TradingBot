@@ -1,0 +1,114 @@
+package tests
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"tradingbot/notifications/internal/notifications"
+)
+
+func TestTradingControlCommandsAndOwnerApproval(t *testing.T) {
+	const id = "62251901-c771-4317-bc46-8fa72bdd36d4"
+	const sellID = "4316de23-e638-4d7f-ac16-a3d8d8a93620"
+	token := strings.Repeat("c", 64)
+	var confirmed, modeChanges atomic.Int32
+	var manual atomic.Bool
+	manual.Store(true)
+	control := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v2/trading-control/reviews":
+			reviewID, side, input, output := id, "BUY", "10000000", "23456789"
+			result := "null"
+			if confirmed.Load() > 0 {
+				reviewID, side, input, output = sellID, "SELL", "23456789", "10000000"
+				result = fmt.Sprintf(`{"id":%q,"status":"price_limit_not_met"}`, id)
+			}
+			fmt.Fprintf(w, `{"review":{"id":%q,"side":%q,"asset":"Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh","symbol":"NVDAx","in_amount":%q,"out_amount":%q,"fee_lamports":"5020"},"result":%s}`,
+				reviewID, side, input, output, result)
+		case "PUT /v2/trading-control/mode/manual":
+			var body struct{ Enabled bool }
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Enabled {
+				t.Error("expected manual mode to be turned off")
+			}
+			modeChanges.Add(1)
+			manual.Store(false)
+			fallthrough
+		case "GET /v2/trading-control/mode":
+			fmt.Fprintf(w, `{"manual":%t,"live":true,"revision":1}`, manual.Load())
+		case "POST /v2/trading-control/reviews/" + id:
+			var body struct{ Approve bool }
+			if json.NewDecoder(r.Body).Decode(&body) != nil || !body.Approve {
+				t.Error("expected approval for the exact review")
+			}
+			confirmed.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected control request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	bot, stub := telegramCommands(t)
+	wrongChat, err := notifications.NewPortfolioCommands(bot, "", strconv.Itoa(ownerID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := control.URL + "/v2/trading-control/"
+	if wrongChat.ConfigureTradingControl(target, token) == nil {
+		t.Fatal("enabled trades outside the owner's private chat")
+	}
+	commands, err := notifications.NewPortfolioCommands(bot, "", strconv.FormatInt(chatID, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commands.ConfigureTradingControl(target, token); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	stopped := make(chan struct{})
+	defer func() { cancel(); <-stopped }()
+	go func() { defer close(stopped); commands.Run(ctx) }()
+	notice := reply(t, ctx, stub)
+	if !strings.Contains(notice.Text, "10 USDC → минимум 0.23456789 NVDAx") ||
+		!strings.Contains(notice.Text, "по этой цене или дешевле") || !strings.Contains(notice.Text, "проверит текущую цену") ||
+		!strings.Contains(notice.Text, "0.00000502 SOL") || strings.Contains(notice.Text, "Котировка до") {
+		t.Fatalf("incorrect price or fee in notice: %q", notice.Text)
+	}
+	approve := findButton(t, notice, "Подтвердить")
+	_ = findButton(t, notice, "Отклонить")
+	stub.click(1, ownerID, approve)
+	stub.command(2, ownerID, "/trade manual off")
+	stub.command(3, chatID, "/trade status")
+	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "Manual ON · Live ON") || !strings.Contains(got, "Ручное подтверждение") {
+		t.Fatalf("manual priority missing: %q", got)
+	}
+	if confirmed.Load() != 0 || modeChanges.Load() != 0 {
+		t.Fatal("non-owner changed trading state")
+	}
+	stub.click(4, chatID, approve)
+	sell := reply(t, ctx, stub)
+	if !strings.Contains(sell.Text, "0.23456789 NVDAx → минимум 10 USDC") ||
+		!strings.Contains(sell.Text, "по этой цене или дороже") || findButton(t, sell, "Подтвердить") != "trade:approve:"+sellID {
+		t.Fatalf("incorrect price protection in SELL notice: %q", sell.Text)
+	}
+	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "Текущая цена хуже подтверждённой. Сделка не отправлена.") {
+		t.Fatalf("missing price check result: %q", got)
+	}
+	stub.command(5, chatID, "/trade manual off")
+	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "Manual OFF · Live ON") || !strings.Contains(got, "Автоматические покупки и продажи") {
+		t.Fatalf("switch to automatic mode missing: %q", got)
+	}
+	if confirmed.Load() != 1 || modeChanges.Load() != 1 || stub.clicks.Load() != 1 {
+		t.Fatal("owner actions did not reach trading control exactly once")
+	}
+}

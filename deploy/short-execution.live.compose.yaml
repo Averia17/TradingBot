@@ -4,12 +4,10 @@ services:
       TRADINGBOT_SHORTS_CONFIG_FILE: /run/secrets/short_execution_config
       TRADINGBOT_SHORTS_TOKEN_FILE: /run/secrets/short_execution_token
       TRADINGBOT_SHORTS_DATABASE_URL_FILE: /run/secrets/short_execution_db
-      TRADINGBOT_SHORTS_RPC_URL_FILE: /run/secrets/short_execution_rpc
     secrets:
       - short_execution_config
       - short_execution_token
       - short_execution_db
-      - short_execution_rpc
 
 secrets:
   short_execution_config:
@@ -18,5 +16,3 @@ secrets:
     file: ${TRADINGBOT_SHORTS_TOKEN_FILE:?}
   short_execution_db:
     file: ${TRADINGBOT_SHORTS_DATABASE_URL_FILE:?}
-  short_execution_rpc:
-    file: ${TRADINGBOT_SHORTS_RPC_URL_FILE:?}

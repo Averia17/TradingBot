@@ -17,7 +17,7 @@ func evaluate(source *jupiter_autotrade.ResearchSource, market *jupiter.Client,
 		if err != nil {
 			return jupiter_autotrade.Signal{}, errors.New("USDC USD mark unavailable")
 		}
-		nvda, err := rawNVDAxMark(ctx, market, usdc, false)
+		nvda, err := rawXStockMark(ctx, market, config.AssetMint(), usdc, false)
 		now := time.Now().UTC()
 		if err != nil || !currentPrice(usdc, jupiter_autotrade.USDCMint, 6, wallet.SOLSlot, now) {
 			return jupiter_autotrade.Signal{}, errors.New("fresh USD marks for the wallet are unavailable")

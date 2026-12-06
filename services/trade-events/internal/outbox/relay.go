@@ -86,9 +86,9 @@ func (r *relay) publish(ctx context.Context, taskID int64, id, key string, paylo
 	defer cancel()
 	record := &kgo.Record{Topic: r.topic, Key: []byte(key), Value: payload}
 	if err := r.producer.ProduceSync(ctx, record).FirstErr(); err != nil {
-		return pgqueue.Retry(fmt.Errorf("publish fill %s to Kafka: %w", id, err))
+		return pgqueue.Retry(fmt.Errorf("publish event %s to Kafka: %w", id, err))
 	}
-	slog.Info("fill event acknowledged by Kafka", "event_id", id, "task_id", taskID,
+	slog.Info("event acknowledged by Kafka", "event_id", id, "task_id", taskID,
 		"topic", r.topic, "partition", record.Partition, "offset", record.Offset)
 	return pgqueue.Done()
 }

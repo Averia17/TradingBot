@@ -1,0 +1,20 @@
+services:
+  notifications:
+    environment:
+      TRADINGBOT_TELEGRAM_TRADE_CONTROL_URL: http://jupiter-reservation-bridge:18087/v2/trading-control/
+      TRADINGBOT_JUPITER_TRADE_CONTROL_TOKEN_FILE: /run/secrets/jupiter_trade_control_token
+    secrets:
+      - source: jupiter_trade_control_token
+        uid: '65532'
+        gid: '65532'
+        mode: 0400
+    networks: [reservation-ingress]
+
+secrets:
+  jupiter_trade_control_token:
+    file: ${TRADINGBOT_PROD_TRADE_CONTROL_TOKEN_FILE:?}
+
+networks:
+  reservation-ingress:
+    external: true
+    name: ${TRADINGBOT_RESERVATION_INGRESS_NETWORK:-tradingbot-prod_reservation-ingress}

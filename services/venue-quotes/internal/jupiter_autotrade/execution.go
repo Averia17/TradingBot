@@ -45,6 +45,7 @@ type executionService interface {
 type Execution struct {
 	*SettlementReconciler
 	policy      jupiter_signing.OwnerPolicy
+	scope       []string
 	buy         jupiter_verify.RoutePolicy
 	sell        jupiter_verify.RoutePolicy
 	market      executionMarket
@@ -61,10 +62,11 @@ var _ TradeExecutor = (*Execution)(nil)
 func NewExecution(policy jupiter_signing.OwnerPolicy, buy, sell jupiter_verify.RoutePolicy,
 	market executionMarket, chain executionChain, accounts *jupiter_signing.PostgresReservations,
 	signer executionSigner, executor *jupiter_execution.Service, approvalKey ed25519.PublicKey,
-	checkCost func(context.Context, Trade, jupiter.PreparedSwap) error,
+	checkCost func(context.Context, Trade, jupiter.PreparedSwap) error, scope ...string,
 ) (*Execution, error) {
 	if !policy.AllowsAutomation() || !validExecutionRoute(buy, policy.Owner(), true) ||
-		!validExecutionRoute(sell, policy.Owner(), false) ||
+		!validExecutionRoute(sell, policy.Owner(), false) || buy.OutputMint != sell.InputMint ||
+		(len(scope) > 0 && !slices.Contains(scope, buy.OutputMint)) || (len(scope) == 0 && buy.OutputMint != NVDAxMint) ||
 		market == nil || chain == nil || accounts == nil || signer == nil || executor == nil || checkCost == nil {
 		return nil, errors.New("automatic execution requires a signed opt-in, direct buy/sell routes and isolated execution services")
 	}
@@ -78,7 +80,7 @@ func NewExecution(policy jupiter_signing.OwnerPolicy, buy, sell jupiter_verify.R
 	}
 	return &Execution{
 		SettlementReconciler: reconciler,
-		policy:               policy, buy: cloneExecutionRoute(buy), sell: cloneExecutionRoute(sell),
+		policy:               policy, buy: cloneExecutionRoute(buy), sell: cloneExecutionRoute(sell), scope: slices.Clone(scope),
 		market: market, chain: chain, accounts: accounts, signer: signer, executor: executor, approvalKey: key, checkCost: checkCost,
 	}, nil
 }
@@ -91,9 +93,11 @@ func validExecutionRoute(route jupiter_verify.RoutePolicy, owner string, buy boo
 		return false
 	}
 	if buy {
-		return route.InputMint == USDCMint && route.InputDecimals == 6 && route.OutputMint == NVDAxMint && route.OutputDecimals == 8
+		return route.InputMint == USDCMint && route.InputDecimals == 6 && solana_balance.IsXStockMint(route.OutputMint) && route.OutputDecimals == 8 &&
+			(route.OutputMint == NVDAxMint || route.NVDAxCLMM.Pool != "")
 	}
-	return route.InputMint == NVDAxMint && route.InputDecimals == 8 && route.OutputMint == USDCMint && route.OutputDecimals == 6
+	return solana_balance.IsXStockMint(route.InputMint) && route.InputDecimals == 8 && route.OutputMint == USDCMint &&
+		route.OutputDecimals == 6 && (route.InputMint == NVDAxMint || route.NVDAxCLMM.Pool != "")
 }
 
 func cloneExecutionRoute(route jupiter_verify.RoutePolicy) jupiter_verify.RoutePolicy {
@@ -111,13 +115,31 @@ func cloneExecutionRoute(route jupiter_verify.RoutePolicy) jupiter_verify.RouteP
 // Prepare checks the independent route policy, reserves funds and requests an
 // exact signature. The caller must persist the signature before submission.
 func (e *Execution) Prepare(ctx context.Context, trade Trade) (jupiter_execution.Request, error) {
-	request, reservation, verified, slot, err := e.prepareReservation(ctx, trade)
+	return e.prepare(ctx, trade, nil)
+}
+
+func (e *Execution) QuoteForReview(ctx context.Context, trade Trade) (jupiter.PreparedSwap, error) {
+	request, _, _, _, err := e.prepareReservation(ctx, trade, nil, true)
+	return request.Prepared, err
+}
+
+func (e *Execution) PrepareApproved(ctx context.Context, review Review) (jupiter_execution.Request, error) {
+	if !review.Limit.valid() || review.Limit.Asset != e.buy.OutputMint {
+		return jupiter_execution.Request{}, fmt.Errorf("%w: approved asset has no matching route", ErrTradeRejected)
+	}
+	return e.prepare(ctx, review.Trade, &review.Limit)
+}
+
+func (e *Execution) prepare(ctx context.Context, trade Trade, approved *PriceLimit) (jupiter_execution.Request, error) {
+	ctx, cancel := context.WithDeadline(ctx, trade.ExpiresAt)
+	defer cancel()
+	request, reservation, verified, slot, err := e.prepareReservation(ctx, trade, approved, false)
 	if err != nil {
 		return jupiter_execution.Request{}, err
 	}
 	if err := e.accounts.ReserveSwap(ctx, reservation, slot); err != nil {
 		if errors.Is(err, jupiter_signing.ErrInsufficientReservationFunds) {
-			return jupiter_execution.Request{}, fmt.Errorf("%w: wallet cannot reserve the input and fee", ErrTradeRejected)
+			return jupiter_execution.Request{}, fmt.Errorf("%w: %w", ErrTradeRejected, ErrReservationFunds)
 		}
 		return jupiter_execution.Request{}, errors.New("automatic trade reservation outcome needs reconciliation")
 	}
@@ -134,7 +156,7 @@ func (e *Execution) Prepare(ctx context.Context, trade Trade) (jupiter_execution
 	return signed, nil
 }
 
-func (e *Execution) prepareReservation(ctx context.Context, trade Trade) (
+func (e *Execution) prepareReservation(ctx context.Context, trade Trade, approved *PriceLimit, forReview bool) (
 	jupiter_signing.Request, jupiter_signing.Reservation, jupiter_verify.VerifiedSwap, uint64, error,
 ) {
 	var request jupiter_signing.Request
@@ -161,41 +183,78 @@ func (e *Execution) prepareReservation(ctx context.Context, trade Trade) (
 	if err != nil {
 		return rejected("signed policy refused the requested trade")
 	}
+	if approved != nil {
+		ownerFloor, _ := quotes.PositiveAmount(approved.MinOut)
+		policyFloor, _ := quotes.PositiveAmount(floor)
+		if ownerFloor > policyFloor {
+			floor = approved.MinOut
+		}
+	}
+	strict := forReview || approved != nil
 	route.MaximumSlippageBPS = min(route.MaximumSlippageBPS, jupiter.LiveSlippageLimitBPS)
+	if strict {
+		route.MaximumSlippageBPS = 0
+	}
 	ctx, cancel := context.WithDeadline(ctx, route.ExpiresAt)
 	defer cancel()
 	prepared, err := e.market.PrepareSwap(ctx, trade.Owner, jupiter.SwapRequest{
-		Side: trade.Side, AssetMint: NVDAxMint,
+		Side: trade.Side, AssetMint: e.buy.OutputMint,
 		InAmount: trade.RawAmount, MinOutAmount: floor, SlippageBPS: route.MaximumSlippageBPS,
 	})
+	if approved != nil && errors.Is(err, jupiter.ErrMinimumOutput) {
+		return request, reservation, verified, 0, fmt.Errorf("%w: %w", ErrTradeRejected, ErrReviewPrice)
+	}
 	if err != nil || prepared.Side != trade.Side {
 		return rejected("no usable quote from the approved Jupiter route")
+	}
+	if strict && !fixedPrice(trade, prepared) {
+		return rejected("manual approval requires an exact quoted minimum output")
+	}
+	if approved != nil {
+		out, _ := quotes.PositiveAmount(prepared.MinOutAmount)
+		required, _ := quotes.PositiveAmount(floor)
+		if out < required {
+			return request, reservation, verified, 0, fmt.Errorf("%w: %w", ErrTradeRejected, ErrReviewPrice)
+		}
 	}
 	route.InputAmount, route.MinimumOutputAmount = trade.RawAmount, floor
 	verified, err = jupiter_verify.VerifyForSigning(ctx, e.chain, prepared, route)
 	if err != nil {
+		if errors.Is(err, jupiter_verify.ErrExecutionFeeLimit) {
+			return request, reservation, verified, 0, fmt.Errorf("%w: %w", ErrTradeRejected, err)
+		}
 		return rejected("independent transaction preflight rejected the quote")
 	}
-	if e.checkCost(ctx, trade, prepared) != nil {
-		return rejected("execution cost could not be verified within the research limit")
+	if strict {
+		// The signer independently enforces the minimum from the fresh quote.
+		route.MinimumOutputAmount = prepared.MinOutAmount
+	}
+	if err := e.checkCost(ctx, trade, prepared); err != nil {
+		if !errors.Is(err, ErrExecutionCostLimit) {
+			err = ErrExecutionCostUnavailable
+		}
+		return request, reservation, verified, 0, fmt.Errorf("%w: %w", ErrTradeRejected, err)
 	}
 	snapshot, err := e.chain.Balances(ctx, true)
 	if err != nil {
 		return rejected("could not refresh the finalized wallet before reservation")
 	}
 	wallet, err := WalletFromSnapshot(snapshot)
+	if len(e.scope) > 0 {
+		wallet, err = SelectWallet(snapshot, e.scope, trade.Slot)
+	}
 	fee, validFee := quotes.PositiveAmount(route.MaximumFeeLamports)
 	// Runner distinguishes full SELL and REDUCE, both encoded as SELL at the venue.
 	fits := fitsWallet("BUY", amount, wallet)
 	if trade.Side == "SELL" {
 		fits = amount <= wallet.NVDAx
 	}
-	if err != nil || wallet.Owner != trade.Owner || wallet.SnapshotSHA256 != trade.WalletSHA256 ||
+	if err != nil || wallet.Owner != trade.Owner || wallet.AssetMint != e.buy.OutputMint || wallet.SnapshotSHA256 != trade.WalletSHA256 ||
 		!fits || !validFee || wallet.SOL < fee {
 		return rejected("wallet changed or lacks funds for the trade and maximum fee")
 	}
 	hash, err := jupiter_signing.PreparedSHA256(prepared)
-	if err != nil || e.accounts.ImportWalletSnapshot(ctx, snapshot) != nil {
+	if err != nil || (!forReview && e.accounts.ImportWalletSnapshot(ctx, snapshot) != nil) {
 		return rejected("could not bind the candidate to a finalized wallet snapshot")
 	}
 	request = jupiter_signing.Request{IntentID: trade.IntentID, ReservationID: trade.ReservationID, Prepared: prepared}

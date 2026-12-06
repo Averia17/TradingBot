@@ -24,10 +24,19 @@ func main() {
 	paperLedgerDirect := flag.Bool("paper-ledger-direct", false, "publish paper fills from Accounts directly to Kafka after draining any queued paper fills")
 	paperAccount := flag.Bool("paper-account", false, "relay authoritative paper account events and publish account heads")
 	replayAccount := flag.String("replay-paper-account", "", "republish the retained source events of one paper account and exit")
+	alertListen := flag.String("alerts-listen", "", "listen for operational alerts and relay their outbox to Kafka")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *requeue, *paperLedger, *paperLedgerDirect, *paperAccount, *replayAccount); err != nil && ctx.Err() == nil {
+	var err error
+	if *alertListen == "" {
+		err = run(ctx, *requeue, *paperLedger, *paperLedgerDirect, *paperAccount, *replayAccount)
+	} else if *requeue != 0 || *paperLedger || *paperLedgerDirect || *paperAccount || *replayAccount != "" {
+		err = errors.New("operations outbox and trade relay modes are mutually exclusive")
+	} else {
+		err = runAlerts(ctx, *alertListen)
+	}
+	if err != nil && ctx.Err() == nil {
 		slog.Error("trade events stopped", "error", err)
 		os.Exit(1)
 	}
@@ -99,6 +108,8 @@ func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, pap
 	}
 	if paperLedgerDirect {
 		cancel()
+		stopHealth := startRelayHealth(nil, producer, kafkaConfig.Topic, paperSource)
+		defer stopHealth()
 		slog.Info("direct paper fill relay started", "topic", kafkaConfig.Topic)
 		return outbox.RelayPaperFillsDirect(ctx, producer, paperSource)
 	}
@@ -107,6 +118,8 @@ func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, pap
 		return err
 	}
 	defer queue.Close()
+	stopHealth := startRelayHealth(queue, producer, kafkaConfig.Topic, paperSource)
+	defer stopHealth()
 	slog.Info("trade relay started", "topic", kafkaConfig.Topic)
 	if paperAccount {
 		return queue.RelayPaperAccounts(ctx, producer, paperSource, headInterval)

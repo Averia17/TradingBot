@@ -3,11 +3,8 @@ services:
     environment:
       TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN_FILE: /run/secrets/research_refresh_token
     secrets:
-      - source: research_refresh_token
-        uid: '65532'
-        gid: '65532'
-        mode: 0400
+      - research_refresh_token
 
 secrets:
   research_refresh_token:
-    environment: TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN
+    file: ${TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_SECRET_FILE:?set the path to the research refresh token file}

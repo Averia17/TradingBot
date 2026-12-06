@@ -34,23 +34,23 @@ type Candidate struct {
 }
 
 type Decision struct {
-	Version           string         `json:"schema_version"`
-	Mode              string         `json:"execution_mode"`
-	Source            string         `json:"source_mode"`
-	StudyHash         string         `json:"study_sha256"`
-	ThesesHash        string         `json:"theses_sha256"`
-	AccountSnapshotID string         `json:"account_snapshot_id"`
-	PolicyVersion     string         `json:"policy_version"`
-	AsOf              time.Time      `json:"as_of"`
-	Horizon           int            `json:"horizon_hours"`
-	AlphaMeasured     bool           `json:"alpha_measured"`
-	Action            string         `json:"action"`
-	Reason            string         `json:"reason"`
-	Selected          *Candidate     `json:"selected"`
-	SelectedThesis    *Thesis        `json:"selected_thesis"`
-	UnleveredBaseline *Candidate     `json:"best_unlevered_candidate"`
-	Candidates        []Candidate    `json:"candidates"`
-	PhoenixInputs     *PhoenixInputs `json:"phoenix_inputs,omitempty"`
+	Version           string             `json:"schema_version"`
+	Mode              string             `json:"execution_mode"`
+	Source            string             `json:"source_mode"`
+	StudyHash         string             `json:"study_sha256"`
+	ThesesHash        string             `json:"theses_sha256"`
+	AccountSnapshotID string             `json:"account_snapshot_id"`
+	PolicyVersion     string             `json:"policy_version"`
+	AsOf              time.Time          `json:"as_of"`
+	Horizon           int                `json:"horizon_hours"`
+	AlphaMeasured     bool               `json:"alpha_measured"`
+	Action            string             `json:"action"`
+	Reason            string             `json:"reason"`
+	Selected          *Candidate         `json:"selected"`
+	SelectedThesis    *Thesis            `json:"selected_thesis"`
+	UnleveredBaseline *Candidate         `json:"best_unlevered_candidate"`
+	Candidates        []Candidate        `json:"candidates"`
+	HyperliquidInputs *HyperliquidInputs `json:"hyperliquid_inputs,omitempty"`
 }
 
 func (s Study) Decide(rawTheses []byte) (Decision, error) {
@@ -59,11 +59,11 @@ func (s Study) Decide(rawTheses []byte) (Decision, error) {
 		return Decision{}, err
 	}
 	result := Decision{
-		Version: "0.1", Mode: "research", Source: s.Source,
+		Version: s.Version, Mode: "research", Source: s.Source,
 		StudyHash: s.digest, ThesesHash: digest(rawTheses), AccountSnapshotID: s.Account.SnapshotID,
 		PolicyVersion: s.Policy.Version, AsOf: s.AsOf, Horizon: s.Horizon,
 		Action: "NO_TRADE", Reason: "no_eligible_candidate", Candidates: []Candidate{},
-		PhoenixInputs: s.PhoenixInputs,
+		HyperliquidInputs: s.HyperliquidInputs,
 	}
 	if s.Account.HasPendingOrders || s.Account.HasOpenPerps {
 		result.Reason = "account_requires_lifecycle_reconciliation"
@@ -235,7 +235,7 @@ func (s Study) openPerp(sec security, size size, thesis Thesis, side string, str
 	c.RequiredCapitalUSD = usd(required, true)
 	c.MarginHeadroomUSD = usd(headroom, false)
 	liquidationRejection := ""
-	if side == "PERP_SHORT" && quote.PhoenixLiquidation != nil {
+	if side == "PERP_SHORT" && quote.HyperliquidLiquidation != nil {
 		c.Liquidation, liquidationRejection = quote.estimateShortLiquidation(c.notional, leverage, stressCost, stress)
 	}
 	switch {

@@ -1,0 +1,266 @@
+package notifications
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const tradingHelp = "/trade status — статус торговли\n/trade manual on|off — ручное подтверждение\n/trade live on|off — автоматическая торговля"
+
+var (
+	tradeTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._~+/-]{32,256}=*$`)
+	tradeReviewID     = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+	tradeAssetMint    = regexp.MustCompile(`^[1-9A-HJ-NP-Za-km-z]{32,44}$`)
+	tradeAssetSymbol  = regexp.MustCompile(`^[A-Z][A-Z.]{0,9}x$`)
+	errTradeConflict  = errors.New("trading control conflict")
+	errTradeControl   = errors.New("Jupiter trading control unavailable")
+)
+
+type tradeControlClient struct {
+	base  string
+	token string
+	http  *http.Client
+}
+
+type tradingMode struct {
+	Manual   bool  `json:"manual"`
+	Live     bool  `json:"live"`
+	Revision int64 `json:"revision"`
+}
+
+type tradeReview struct {
+	ID          string `json:"id"`
+	Side        string `json:"side"`
+	Asset       string `json:"asset"`
+	Symbol      string `json:"symbol"`
+	InAmount    string `json:"in_amount"`
+	OutAmount   string `json:"out_amount"`
+	FeeLamports string `json:"fee_lamports"`
+}
+
+type tradeResult struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+func (c *PortfolioCommands) ConfigureTradingControl(address, token string) error {
+	target, err := url.Parse(address)
+	if err != nil || target.Hostname() == "" || target.User != nil || target.RawQuery != "" ||
+		target.ForceQuery || target.Fragment != "" || target.EscapedPath() != "/v2/trading-control/" ||
+		(target.Scheme != "https" && target.Scheme != "http") {
+		return errors.New("invalid Telegram trading control URL")
+	}
+	if c.telegram.chatID != c.ownerID {
+		return errors.New("trading approvals require the owner's private Telegram chat")
+	}
+	if len(token) > 256 || !tradeTokenPattern.MatchString(token) {
+		return errors.New("invalid Telegram trading control credential")
+	}
+	c.trading = &tradeControlClient{base: target.String(), token: token, http: &http.Client{
+		Timeout:       4 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	return nil
+}
+
+func (c *tradeControlClient) request(ctx context.Context, method, path string, input, output any) error {
+	var body io.Reader
+	if input != nil {
+		raw, err := json.Marshal(input)
+		if err != nil {
+			return errTradeControl
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	if err != nil {
+		return errTradeControl
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	response, err := c.http.Do(req)
+	if err != nil {
+		return errTradeControl
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusConflict {
+		return errTradeConflict
+	}
+	if output == nil && response.StatusCode == http.StatusNoContent {
+		return nil
+	}
+	if output == nil || response.StatusCode != http.StatusOK {
+		return errTradeControl
+	}
+	decoder := json.NewDecoder(io.LimitReader(response.Body, 4097))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(output) != nil || decoder.Decode(new(any)) != io.EOF {
+		return errTradeControl
+	}
+	return nil
+}
+
+func (c *PortfolioCommands) handleTradingCommand(ctx context.Context, args []string) error {
+	var mode tradingMode
+	var err error
+	switch {
+	case len(args) == 0 || (len(args) == 1 && args[0] == "status"):
+		err = c.trading.request(ctx, http.MethodGet, "mode", nil, &mode)
+	case len(args) == 2 && (args[0] == "manual" || args[0] == "live") && (args[1] == "on" || args[1] == "off"):
+		input := struct {
+			Enabled bool `json:"enabled"`
+		}{args[1] == "on"}
+		err = c.trading.request(ctx, http.MethodPut, "mode/"+args[0], input, &mode)
+	default:
+		return c.telegram.Send(ctx, tradingHelp)
+	}
+	if errors.Is(err, errTradeConflict) {
+		return c.telegram.Send(ctx, "Обрабатывается сделка. Повторите команду через несколько секунд.")
+	}
+	if err != nil || mode.Revision <= 0 {
+		return c.telegram.Send(ctx, "Управление торговлей Jupiter сейчас недоступно.")
+	}
+	state := "Пауза"
+	if mode.Manual {
+		state = "Ручное подтверждение покупок и продаж"
+	} else if mode.Live {
+		state = "Автоматические покупки и продажи"
+	}
+	flag := func(enabled bool) string {
+		if enabled {
+			return "ON"
+		}
+		return "OFF"
+	}
+	return c.telegram.Send(ctx, fmt.Sprintf("Jupiter · %s\nManual %s · Live %s", state, flag(mode.Manual), flag(mode.Live)))
+}
+
+func (c *PortfolioCommands) handleTradingCallback(ctx context.Context, callback, data string) error {
+	action, id, found := strings.Cut(strings.TrimPrefix(data, "trade:"), ":")
+	if !found || (action != "approve" && action != "decline") || !tradeReviewID.MatchString(id) {
+		return nil
+	}
+	input := struct {
+		Approve bool `json:"approve"`
+	}{action == "approve"}
+	err := c.trading.request(ctx, http.MethodPost, "reviews/"+id, input, nil)
+	if errors.Is(err, errTradeConflict) {
+		return c.answerCallback(ctx, callback, "Заявка недоступна или уже обработана.")
+	}
+	if err != nil {
+		return c.answerCallback(ctx, callback, "Ответ не подтверждён. Можно повторить нажатие.")
+	}
+	result := "Сделка отклонена."
+	if input.Approve {
+		result = "Подтверждение принято. Проверяю текущую цену перед отправкой."
+	}
+	return c.answerCallback(ctx, callback, result)
+}
+
+func (c *PortfolioCommands) pollTradeReviews(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	var sentID, sentResultID string
+	var failed bool
+	for {
+		var data struct {
+			Review *tradeReview `json:"review"`
+			Result *tradeResult `json:"result"`
+		}
+		err := c.trading.request(ctx, http.MethodGet, "reviews", nil, &data)
+		if review := data.Review; err == nil && review != nil && review.ID != sentID {
+			err = c.sendTradeReview(ctx, *review)
+			if err == nil {
+				sentID = review.ID
+			}
+		}
+		if result := data.Result; err == nil && result != nil && result.ID != sentResultID {
+			err = c.sendTradeResult(ctx, *result)
+			if err == nil {
+				sentResultID = result.ID
+			}
+		}
+		if err != nil && !failed && ctx.Err() == nil {
+			slog.Warn("Telegram trading approvals unavailable", "error", err)
+		}
+		failed = err != nil
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *PortfolioCommands) sendTradeReview(ctx context.Context, review tradeReview) error {
+	in, inErr := strconv.ParseUint(review.InAmount, 10, 64)
+	out, outErr := strconv.ParseUint(review.OutAmount, 10, 64)
+	fee, feeErr := strconv.ParseUint(review.FeeLamports, 10, 64)
+	if inErr != nil || outErr != nil || feeErr != nil || in == 0 || out == 0 ||
+		!tradeReviewID.MatchString(review.ID) || !tradeAssetMint.MatchString(review.Asset) || !tradeAssetSymbol.MatchString(review.Symbol) {
+		return errTradeControl
+	}
+	side, from, to := "Покупка", "USDC", review.Symbol
+	priceLimit := "Покупка по этой цене или дешевле."
+	input, output := tradeDecimal(in, 6), tradeDecimal(out, 8)
+	if review.Side == "SELL" {
+		side, from, to = "Продажа", review.Symbol, "USDC"
+		priceLimit = "Продажа по этой цене или дороже."
+		input, output = tradeDecimal(in, 8), tradeDecimal(out, 6)
+	} else if review.Side != "BUY" {
+		return errTradeControl
+	}
+	message := fmt.Sprintf("Jupiter · %s %s\n%s %s → минимум %s %s\n%s\nПри подтверждении бот проверит текущую цену.\nСетевая комиссия на момент предложения %s SOL\nMint %s",
+		side, review.Symbol, input, from, output, to, priceLimit, tradeDecimal(fee, 9), review.Asset)
+	keyboard := &telegramKeyboard{Rows: [][]telegramButton{{
+		{Text: "Подтвердить", CallbackData: "trade:approve:" + review.ID},
+		{Text: "Отклонить", CallbackData: "trade:decline:" + review.ID},
+	}}}
+	return c.telegram.sendMessage(ctx, message, keyboard)
+}
+
+func (c *PortfolioCommands) sendTradeResult(ctx context.Context, result tradeResult) error {
+	var message string
+	switch result.Status {
+	case "price_limit_not_met":
+		message = "Текущая цена хуже подтверждённой. Сделка не отправлена."
+	case "candidate_rejected":
+		message = "Сделка не прошла проверки и не была отправлена."
+	case "settled":
+		message = "Сделка исполнена и подтверждена в Solana."
+	case "failed":
+		message = "Транзакция завершилась без обмена."
+	case "pending":
+		message = "Результат отправки уточняется по Solana."
+	case "unavailable":
+		message = "Отправка по заявке не подтверждена."
+	default:
+		return errTradeControl
+	}
+	if !tradeReviewID.MatchString(result.ID) {
+		return errTradeControl
+	}
+	return c.telegram.Send(ctx, "Jupiter · "+message+"\nЗаявка "+result.ID)
+}
+
+func tradeDecimal(raw uint64, scale int) string {
+	digits := strconv.FormatUint(raw, 10)
+	if len(digits) <= scale {
+		digits = strings.Repeat("0", scale+1-len(digits)) + digits
+	}
+	cut := len(digits) - scale
+	return strings.TrimSuffix(strings.TrimRight(digits[:cut]+"."+digits[cut:], "0"), ".")
+}

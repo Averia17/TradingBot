@@ -36,7 +36,8 @@ var (
 	attemptIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	scopePattern     = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,192}$`)
 	digestPattern    = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	signaturePattern = regexp.MustCompile(`^[1-9A-HJ-NP-Za-km-z]{64,88}$`)
+	signaturePattern = regexp.MustCompile(`^([1-9A-HJ-NP-Za-km-z]{64,88}|[0-9a-f]{64})$`)
+	orderIDPattern   = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 )
 
 type Draft struct {
@@ -52,13 +53,14 @@ type Entry struct {
 	Status     Status          `json:"status"`
 	SignedHash string          `json:"signed_hash,omitempty"`
 	Signature  string          `json:"signature,omitempty"`
+	OrderID    string          `json:"venue_order_id,omitempty"`
 	Evidence   json.RawMessage `json:"evidence,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
 	UpdatedAt  time.Time       `json:"updated_at"`
 }
 
 const columns = `id, scope, intent_hash, prepared, expires_at, status,
-	coalesce(signed_hash, ''), coalesce(signature, ''), evidence, created_at, updated_at`
+	coalesce(signed_hash, ''), coalesce(signature, ''), coalesce(venue_order_id, ''), evidence, created_at, updated_at`
 
 func (s *Store) Get(ctx context.Context, id string) (Entry, error) {
 	if !attemptIDPattern.MatchString(id) {
@@ -143,7 +145,7 @@ func scanEntry(row pgx.Row) (Entry, error) {
 	var entry Entry
 	var prepared, evidence []byte
 	err := row.Scan(&entry.ID, &entry.Scope, &entry.IntentHash, &prepared, &entry.ExpiresAt, &entry.Status,
-		&entry.SignedHash, &entry.Signature, &evidence, &entry.CreatedAt, &entry.UpdatedAt)
+		&entry.SignedHash, &entry.Signature, &entry.OrderID, &evidence, &entry.CreatedAt, &entry.UpdatedAt)
 	if err != nil {
 		return Entry{}, err
 	}

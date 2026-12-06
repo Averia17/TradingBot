@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 )
 
-var errResearchArchive = errors.New("owner-pinned archive or NVDA identity is missing, invalid or stale")
+var errResearchArchive = errors.New("owner-pinned archive or xStock identity is missing, invalid or stale")
 
 type researchRegistryEntry struct {
 	researchSecurityBinding
@@ -71,7 +71,7 @@ func researchArchiveValidity(config ResearchConfig, cutoff time.Time) (time.Time
 		Revision int
 	}]bool{}
 	for _, row := range archive.Records {
-		if row.Kind != "bar" || row.Symbol != researchSymbol || !slices.Contains(entry.Providers, row.Provider) || row.IngestedAt.After(cutoff) {
+		if row.Kind != "bar" || row.Symbol != entry.Symbol || !slices.Contains(entry.Providers, row.Provider) || row.IngestedAt.After(cutoff) {
 			continue
 		}
 		if !researchIDPattern.MatchString(row.ID) || row.Revision < 1 || row.EventTime.IsZero() ||
@@ -138,6 +138,7 @@ func readResearchRegistry(root *os.Root, config ResearchConfig, cutoff time.Time
 		return researchRegistryEntry{}, errResearchArchive
 	}
 	var match researchRegistryEntry
+	symbol := config.symbol()
 	for _, entry := range registry.Entries {
 		if entry.AvailableAt.After(cutoff) || entry.EffectiveAt.After(cutoff) {
 			continue
@@ -145,11 +146,11 @@ func readResearchRegistry(root *os.Root, config ResearchConfig, cutoff time.Time
 		if entry.Instrument != nil && entry.Instrument.ID == config.InstrumentID && entry.SecurityID != config.SecurityID {
 			return researchRegistryEntry{}, errResearchArchive
 		}
-		if (entry.Symbol != researchSymbol && entry.SecurityID != config.SecurityID) ||
+		if (entry.Symbol != symbol && entry.SecurityID != config.SecurityID) ||
 			(entry.ExpiresAt != nil && !cutoff.Before(*entry.ExpiresAt)) {
 			continue
 		}
-		if match.Symbol != "" || entry.Symbol != researchSymbol || entry.SecurityID != config.SecurityID ||
+		if match.Symbol != "" || entry.Symbol != symbol || entry.SecurityID != config.SecurityID ||
 			entry.AvailableAt.IsZero() || entry.EffectiveAt.IsZero() || len(entry.Providers) == 0 ||
 			entry.Instrument == nil || entry.Instrument.ID != config.InstrumentID || entry.Instrument.Decimals == nil ||
 			*entry.Instrument.Decimals != 8 || !researchIDPattern.MatchString(entry.Instrument.Version) {

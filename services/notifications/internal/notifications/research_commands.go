@@ -142,7 +142,7 @@ func (r researchReport) valid() bool {
 }
 
 func researchOpenButton() telegramButton {
-	return telegramButton{"Аналитика TradingAgents", researchOpenCallback}
+	return telegramButton{Text: "Аналитика TradingAgents", CallbackData: researchOpenCallback}
 }
 
 func (c *PortfolioCommands) sendResearch(ctx context.Context) error {
@@ -219,7 +219,7 @@ func (c *PortfolioCommands) findResearch(key string) cachedResearch {
 
 func (c *PortfolioCommands) sendResearchPage(ctx context.Context, page int, report cachedResearch) error {
 	navigation := func(label string, index int) telegramButton {
-		return telegramButton{label, fmt.Sprintf("research:%s:%d", report.key, index)}
+		return telegramButton{Text: label, CallbackData: fmt.Sprintf("research:%s:%d", report.key, index)}
 	}
 	var nav []telegramButton
 	if page > 0 {
@@ -234,7 +234,7 @@ func (c *PortfolioCommands) sendResearchPage(ctx context.Context, page int, repo
 	}
 	heading := "Сохранённый отчёт TradingAgents"
 	if report.jobID == "" {
-		rows = append(rows, []telegramButton{{"Открыть последний отчёт", researchOpenCallback}})
+		rows = append(rows, []telegramButton{{Text: "Открыть последний отчёт", CallbackData: researchOpenCallback}})
 	} else {
 		heading = "Новый отчёт TradingAgents"
 	}

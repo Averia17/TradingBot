@@ -53,7 +53,8 @@ func (t *Telegram) Send(ctx context.Context, message string) error {
 
 type telegramButton struct {
 	Text         string `json:"text"`
-	CallbackData string `json:"callback_data"`
+	CallbackData string `json:"callback_data,omitempty"`
+	URL          string `json:"url,omitempty"`
 }
 
 type telegramKeyboard struct {

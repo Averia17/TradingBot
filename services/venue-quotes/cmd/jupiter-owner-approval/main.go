@@ -22,8 +22,11 @@ import (
 	"time"
 
 	solana "github.com/solana-foundation/solana-go/v2"
+	"tradingbot/venue-quotes/internal/jupiter_autotrade"
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
+	"tradingbot/venue-quotes/internal/jupiter_verify"
+	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 const policyLimit = 16 << 10
@@ -45,6 +48,8 @@ func main() {
 	output := flag.String("signature", "", "new file for the detached Base64 signature")
 	buy := flag.String("buy-profile", "", "optional BUY profile SHA-256")
 	sell := flag.String("sell-profile", "", "optional SELL profile SHA-256")
+	portfolio := flag.String("portfolio-settings", "", "optional settings file to identify the exact signed routes")
+	manual := flag.Bool("manual", false, "review an owner policy for individually signed Phantom swaps")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -52,7 +57,7 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := run(ctx, *policyPath, *authority, *output, *buy, *sell); err != nil {
+	if err := run(ctx, *policyPath, *authority, *output, *buy, *sell, *portfolio, *manual); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -73,7 +78,7 @@ type review struct {
 	MessageBase64 string
 }
 
-func readPolicy(path string, now time.Time) ([]byte, jupiter_signing.OwnerPolicyDocument, error) {
+func readPolicy(path string, now time.Time, manual bool) ([]byte, jupiter_signing.OwnerPolicyDocument, error) {
 	var document jupiter_signing.OwnerPolicyDocument
 	file, err := os.Open(path)
 	if err != nil {
@@ -92,13 +97,58 @@ func readPolicy(path string, now time.Time) ([]byte, jupiter_signing.OwnerPolicy
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return nil, document, errors.New("owner policy is not canonical JSON")
 	}
-	if document.SchemaVersion != "3" || jupiter_signing.ValidateOwnerPolicyDocument(document, now) != nil {
-		return nil, document, errors.New("expected an active automation owner policy v3 draft with a lifetime budget")
+	if (manual && document.SchemaVersion != "1") || (!manual && document.SchemaVersion != "3" && document.SchemaVersion != "4") ||
+		jupiter_signing.ValidateOwnerPolicyDocument(document, now) != nil {
+		return nil, document, errors.New("expected an active owner policy for the selected signing mode")
 	}
 	return raw, document, nil
 }
 
-func run(ctx context.Context, policyPath, authority, output, buy, sell string) error {
+func portfolioRouteLabels(path string, policy jupiter_signing.OwnerPolicyDocument) (map[string]string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("could not open portfolio settings")
+	}
+	defer file.Close()
+	const limit = 256 << 10
+	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
+	var settings struct {
+		Version string `json:"schema_version"`
+		Assets  []struct {
+			Buy  jupiter_verify.RoutePolicy `json:"buy"`
+			Sell jupiter_verify.RoutePolicy `json:"sell"`
+		} `json:"assets"`
+	}
+	if err != nil || len(raw) > limit || json.Unmarshal(raw, &settings) != nil || settings.Version != "2" ||
+		len(settings.Assets) == 0 || len(settings.Assets)*2 != len(policy.Routes) {
+		return nil, errors.New("portfolio settings must cover every owner policy route")
+	}
+	labels := make(map[string]string, len(policy.Routes))
+	for _, asset := range settings.Assets {
+		mint := asset.Buy.OutputMint
+		symbol := solana_balance.XStockSymbol(mint)
+		if symbol == "" || asset.Buy.Owner != policy.Owner || asset.Sell.Owner != policy.Owner ||
+			asset.Sell.InputMint != mint || asset.Buy.InputMint != jupiter_autotrade.USDCMint ||
+			asset.Buy.InputMint != asset.Sell.OutputMint {
+			return nil, errors.New("portfolio route is not an exact USDC and admitted xStock pair")
+		}
+		buy, buyErr := jupiter_signing.RouteProfileSHA256(asset.Buy)
+		sell, sellErr := jupiter_signing.RouteProfileSHA256(asset.Sell)
+		if buyErr != nil || sellErr != nil {
+			return nil, errors.New("could not fingerprint portfolio routes")
+		}
+		labels[buy] = "BUY · USDC → " + symbol
+		labels[sell] = "SELL · " + symbol + " → USDC"
+	}
+	for _, route := range policy.Routes {
+		if labels[route.ProfileSHA256] == "" {
+			return nil, errors.New("portfolio route fingerprint does not match the owner policy")
+		}
+	}
+	return labels, nil
+}
+
+func run(ctx context.Context, policyPath, authority, output, buy, sell, portfolio string, manual bool) error {
 	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("signature output must be a new file")
 	}
@@ -111,21 +161,28 @@ func run(ctx context.Context, policyPath, authority, output, buy, sell string) e
 	if err != nil {
 		return errors.New("invalid pinned Phantom signing key")
 	}
-	canonical, policy, err := readPolicy(policyPath, time.Now())
+	canonical, policy, err := readPolicy(policyPath, time.Now(), manual)
 	if err != nil {
 		return err
 	}
-	if authority == policy.Owner {
+	if !manual && authority == policy.Owner {
 		return errors.New("policy authority must be distinct from the trading wallet")
 	}
 	message := jupiter_signing.OwnerPolicyMessage(canonical)
 	data := review{Authority: authority, Wallet: policy.Owner, ExpiresAt: policy.ExpiresAt.UTC().Format(time.RFC3339Nano), Budget: policy.AutomationBudget,
 		Message: string(message), MessageBase64: base64.StdEncoding.EncodeToString(message)}
-	if (buy == "") != (sell == "") || (buy != "" && buy == sell) {
+	if (buy == "") != (sell == "") || (buy != "" && (buy == sell || portfolio != "")) {
 		return errors.New("BUY and SELL labels require two distinct profile hashes")
 	}
+	var labels map[string]string
+	if portfolio != "" {
+		labels, err = portfolioRouteLabels(portfolio, policy)
+		if err != nil {
+			return err
+		}
+	}
 	for _, route := range policy.Routes {
-		var label string
+		label := labels[route.ProfileSHA256]
 		switch route.ProfileSHA256 {
 		case buy:
 			label = "BUY · USDC → NVDAx"

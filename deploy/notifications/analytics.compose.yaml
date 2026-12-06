@@ -64,6 +64,7 @@ services:
       TRADINGBOT_KAFKA_BROKERS: kafka:9092
       TRADINGBOT_TRADE_TOPIC: tradingbot.portfolio.account.paper.v1
       TRADINGBOT_PAPER_ACCOUNT_HEAD_INTERVAL: ${TRADINGBOT_PAPER_ACCOUNT_HEAD_INTERVAL:-20s}
+      TRADINGBOT_TRADE_EVENTS_HEALTH_LISTEN: '0.0.0.0:8086'
     depends_on:
       postgres:
         condition: service_healthy

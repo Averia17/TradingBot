@@ -15,6 +15,7 @@ import (
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/jupiter_autotrade"
 	"tradingbot/venue-quotes/internal/jupiter_execution"
+	"tradingbot/venue-quotes/internal/jupiter_route_inspection"
 	"tradingbot/venue-quotes/internal/jupiter_signer_runtime"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
 	"tradingbot/venue-quotes/internal/secret_file"
@@ -22,7 +23,6 @@ import (
 )
 
 const (
-	enableEnv        = "TRADINGBOT_JUPITER_AUTOTRADE_ENABLED"
 	configEnv        = "TRADINGBOT_JUPITER_AUTOTRADE_CONFIG"
 	accountDBEnv     = "TRADINGBOT_JUPITER_RESERVATION_DATABASE_URL"
 	executionDBEnv   = "TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL"
@@ -40,6 +40,12 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string) error {
+	if len(args) > 0 && args[0] == "--inspect-build-route" {
+		if len(args) != 5 && len(args) != 6 {
+			return usageError()
+		}
+		return jupiter_route_inspection.Run(ctx, args[1:], getenv, os.Stdout)
+	}
 	if len(args) != 1 {
 		return usageError()
 	}
@@ -47,6 +53,8 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 	switch command {
 	case "--health":
 		return scheduleHealth()
+	case "--serve-signer-health":
+		return serveSignerHealth(ctx, getenv)
 	case "--tick", "--check", "--migrate", "--reconcile", "--serve":
 	default:
 		return usageError()
@@ -64,15 +72,17 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 	}
 	if getenv(jupiter_signing.WalletSeedEnv) != "" || getenv(jupiter_signing.ApprovalSeedEnv) != "" ||
 		getenv("TRADINGBOT_JUPITER_WALLET_KMS_KEY_ARN") != "" || getenv("TRADINGBOT_JUPITER_APPROVAL_KMS_KEY_ARN") != "" ||
-		getenv("TRADINGBOT_JUPITER_LOCAL_VAULT_DIR") != "" {
+		jupiter_signer_runtime.HasCDPCredentials(getenv) {
 		return errors.New("autotrade scheduler cannot receive wallet or approval signing configuration")
 	}
-	if command == "--tick" && getenv(enableEnv) != "true" {
+	defaults, err := jupiter_autotrade.InitialTradeMode(getenv)
+	if err != nil {
+		return err
+	}
+	if command == "--tick" && !defaults.Manual && !defaults.Live &&
+		getenv(accountDBEnv) == "" && getenv(accountDBEnv+"_FILE") == "" {
 		slog.Info("scheduled Jupiter trading disabled")
 		return nil
-	}
-	if command == "--serve" && getenv(enableEnv) != "true" {
-		return errors.New("scheduled Jupiter trading requires TRADINGBOT_JUPITER_AUTOTRADE_ENABLED=true")
 	}
 	accountDSN, err := secret_file.DatabaseURL(getenv, accountDBEnv)
 	if err != nil {
@@ -85,30 +95,43 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 	if !separateDatabases(accountDSN, executionDSN) {
 		return errors.New("separate live reservation and submission databases are required")
 	}
+	report := alertReporter(func(context.Context, string, string) {})
+	if command != "--migrate" && command != "--check" {
+		report, err = loadAlertReporter(getenv)
+		if err != nil {
+			// A notification configuration error must not disable reconciliation.
+			slog.Error("operations alert reporter unavailable", "error", err)
+			report = func(context.Context, string, string) {}
+		}
+	}
 	switch command {
 	case "--migrate":
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		return jupiter_autotrade.MigratePostgres(ctx, accountDSN)
 	case "--reconcile":
-		return reconcile(ctx, getenv, accountDSN, executionDSN)
+		return reconcile(ctx, getenv, accountDSN, executionDSN, report)
 	case "--serve":
-		return serveSchedule(ctx, getenv, accountDSN, executionDSN)
+		return serveSchedule(ctx, getenv, accountDSN, executionDSN, report)
 	}
-	return tickOnce(ctx, getenv, accountDSN, executionDSN, command == "--check")
+	err = tickOnce(ctx, getenv, accountDSN, executionDSN, command == "--check", report)
+	if err != nil && command == "--tick" {
+		report(ctx, "tick_failed", alertSlot(time.Now()))
+	}
+	return err
 }
 
 func usageError() error {
-	return errors.New("usage: jupiter-autotrade --serve | --health | --tick | --check | --migrate | --reconcile")
+	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS]")
 }
 
-func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool) error {
+func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, report alertReporter) error {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Minute)
 	defer cancel()
-	return scheduled(ctx, getenv, accountDSN, executionDSN, checkOnly)
+	return scheduled(ctx, getenv, accountDSN, executionDSN, checkOnly, nil, report)
 }
 
-func scheduled(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool) error {
+func scheduled(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, approved *jupiter_autotrade.Review, report alertReporter) error {
 	policy, err := jupiter_signer_runtime.ReadOwnerPolicy(getenv)
 	if err != nil || !policy.AllowsAutomation() {
 		return errors.New("an active owner-signed automation policy is required")
@@ -116,9 +139,35 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if wallet := getenv("TRADINGBOT_JUPITER_WALLET"); wallet != "" && wallet != policy.Owner() {
 		return errors.New("configured Jupiter wallet disagrees with the owner-signed policy")
 	}
+	journal, err := jupiter_autotrade.OpenPostgres(ctx, accountDSN)
+	if err != nil {
+		return err
+	}
+	defer journal.Close()
+	var control *jupiter_autotrade.Control
+	if !checkOnly {
+		control, err = openTradeControl(ctx, journal, getenv, policy.Owner())
+		if err != nil {
+			return err
+		}
+		mode, err := control.Mode(ctx)
+		if err != nil {
+			return err
+		}
+		if !mode.Manual && (!mode.Live || approved != nil) {
+			return reconcile(ctx, getenv, accountDSN, executionDSN, report)
+		}
+	}
 	config, err := readConfig(getenv(configEnv), policy.Owner())
 	if err != nil {
 		return err
+	}
+	if config.SchemaVersion == "2" {
+		for _, profile := range config.Profiles {
+			if !policy.AllowsAutomationRoute(profile.Buy) || !policy.AllowsAutomationRoute(profile.Sell) {
+				return errors.New("an asset does not have two owner-signed and budgeted routes")
+			}
+		}
 	}
 	apiKey, err := secret_file.Value(getenv, jupiter.APIKeyEnv)
 	if err != nil {
@@ -138,10 +187,6 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	defer chain.CloseIdleConnections()
 	market := jupiter.New(apiKey)
 	defer market.CloseIdleConnections()
-	build, err := jupiter.NewBuildMarket(market, chain)
-	if err != nil {
-		return err
-	}
 	researchToken, err := secret_file.Value(getenv, researchTokenEnv)
 	if err != nil {
 		return err
@@ -153,14 +198,11 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
-	if err := source.CheckAccess(ctx); err != nil {
-		return err
+	if approved == nil {
+		if err := source.CheckAccess(ctx); err != nil {
+			return err
+		}
 	}
-	journal, err := jupiter_autotrade.OpenPostgres(ctx, accountDSN)
-	if err != nil {
-		return err
-	}
-	defer journal.Close()
 	accounts, err := jupiter_signing.OpenPostgresReservations(ctx, accountDSN, policy.Owner())
 	if err != nil {
 		return errors.New("reservation database unavailable")
@@ -175,7 +217,7 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return errors.New("signer approval public key unavailable")
 	}
-	signer, err := configuredSigner(config, getenv(jupiter.EnvironmentEnv) == "prod")
+	signer, err := configuredSigner(config)
 	if err != nil {
 		return err
 	}
@@ -183,32 +225,85 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
-	executor, err := jupiter_autotrade.NewExecution(policy, config.Buy, config.Sell, build, chain, accounts, signer, sender, approval, priceCostCheck(market, chain))
-	if err != nil {
-		return err
+	slot := time.Now().UTC().Truncate(time.Hour)
+	if approved != nil {
+		slot = approved.Trade.Slot
 	}
-	readWallet := func(ctx context.Context) (jupiter_autotrade.Wallet, error) {
-		return jupiter_autotrade.ReadWallet(ctx, chain)
+	scope := config.portfolioMints()
+	selector := func(ctx context.Context) (jupiter_autotrade.Wallet, error) {
+		if len(scope) == 0 {
+			return jupiter_autotrade.ReadWallet(ctx, chain)
+		}
+		snapshot, err := chain.Balances(ctx, true)
+		if err != nil {
+			return jupiter_autotrade.Wallet{}, err
+		}
+		return jupiter_autotrade.SelectWallet(snapshot, scope, slot)
 	}
 	if checkOnly {
-		if err := readMarketReference(config.Research.ArchiveRoot, config.MarketInputRef, &config.Research); err != nil {
-			return err
-		}
-		if err := jupiter_autotrade.ValidateResearchConfig(config.Research, time.Now().UTC()); err != nil {
-			return err
+		for _, profile := range config.Profiles {
+			if err := readMarketReference(config.ArchiveRoot, config.MarketInputRef, &profile.Research); err != nil {
+				return err
+			}
+			if err := jupiter_autotrade.ValidateResearchConfig(profile.Research, time.Now().UTC()); err != nil {
+				return err
+			}
 		}
 		if err := signer.Check(ctx); err != nil {
 			return err
 		}
-		wallet, err := readWallet(ctx)
+		wallet, err := selector(ctx)
 		if err != nil || wallet.SOL == 0 || (wallet.USDC == 0 && wallet.NVDAx == 0) {
 			return errors.New("the trading wallet needs finalized canonical accounts and funds")
 		}
 		slog.Info("autotrade local configuration and finalized wallet checked", "owner", wallet.Owner)
 		return nil
 	}
+	attempt, pending, err := journal.Pending(ctx, policy.Owner())
+	if err != nil {
+		return err
+	}
+	if pending {
+		reconciler, err := jupiter_autotrade.NewSettlementReconciler(policy.Owner(), chain, accounts, sender)
+		if err != nil {
+			return err
+		}
+		status, err := jupiter_autotrade.ReconcileAttempt(ctx, journal, reconciler.Reconcile, attempt)
+		if status == jupiter_autotrade.OutcomeFailed {
+			report(ctx, "execution_failed", attempt.IntentID)
+		}
+		return err
+	}
+	wallet, err := selector(ctx)
+	if errors.Is(err, jupiter_autotrade.ErrWalletNotReady) {
+		slog.Info("scheduled Jupiter trading occurrence", "utc_slot", slot, "status", "unfunded_or_uninitialized")
+		report(ctx, "wallet_unfunded_or_uninitialized", alertSlot(slot))
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	profile, err := config.profileForMint(wallet.AssetMint)
+	if err != nil {
+		return err
+	}
+	build, err := buildForAsset(market, chain, profile)
+	if err != nil {
+		return err
+	}
+	executor, err := jupiter_autotrade.NewExecution(policy, profile.Buy, profile.Sell, build, chain, accounts, signer, sender, approval, priceCostCheck(market, chain), scope...)
+	if err != nil {
+		return err
+	}
+	readWallet := func(ctx context.Context) (jupiter_autotrade.Wallet, error) {
+		fresh, err := selector(ctx)
+		if err == nil && fresh.AssetMint != wallet.AssetMint {
+			return jupiter_autotrade.Wallet{}, jupiter_autotrade.ErrWalletNotReady
+		}
+		return fresh, err
+	}
 	evaluateWallet := func(ctx context.Context, slot time.Time, wallet jupiter_autotrade.Wallet) (jupiter_autotrade.Signal, error) {
-		research := config.Research
+		research := profile.Research
 		if err := readMarketReference(research.ArchiveRoot, config.MarketInputRef, &research); err != nil {
 			return jupiter_autotrade.Signal{}, err
 		}
@@ -218,13 +313,35 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
-	slot := time.Now().UTC().Truncate(time.Hour)
+	runner.ReportFailures(report)
+	if err := runner.EnableControl(control); err != nil {
+		return err
+	}
+	if approved != nil {
+		status, err := runner.DispatchApproved(ctx, approved.ID)
+		if errors.Is(err, jupiter_autotrade.ErrReviewUnavailable) || errors.Is(err, jupiter_autotrade.ErrStoreConflict) {
+			return nil
+		}
+		slog.Info("owner-approved Jupiter occurrence", "utc_slot", slot, "status", status)
+		return err
+	}
 	status, err := runner.Tick(ctx, slot)
 	slog.Info("scheduled Jupiter trading occurrence", "utc_slot", slot, "status", status)
+	if err != nil && status != "pending" || status == "unfunded_or_uninitialized" || status == "action_unsupported" {
+		report(ctx, status, alertSlot(slot))
+	}
 	return err
 }
 
-func reconcile(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string) error {
+func openTradeControl(ctx context.Context, journal *jupiter_autotrade.Postgres, getenv func(string) string, owner string) (*jupiter_autotrade.Control, error) {
+	mode, err := jupiter_autotrade.InitialTradeMode(getenv)
+	if err != nil {
+		return nil, err
+	}
+	return journal.OpenControl(ctx, owner, mode)
+}
+
+func reconcile(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, report alertReporter) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	config, err := readConfig(getenv(configEnv), "")
@@ -242,6 +359,7 @@ func reconcile(ctx context.Context, getenv func(string) string, accountDSN, exec
 	}
 	if attempt.Signature == "" {
 		slog.Warn("autotrade pending without a confirmed signature", "intent_id", attempt.IntentID)
+		report(ctx, "submission_unknown", attempt.IntentID)
 		return nil
 	}
 	rpcURL, err := secret_file.Value(getenv, rpcEnv)
@@ -273,6 +391,9 @@ func reconcile(ctx context.Context, getenv func(string) string, accountDSN, exec
 	}
 	status, err := jupiter_autotrade.ReconcileAttempt(ctx, journal, settlements.Reconcile, attempt)
 	slog.Info("autotrade reconciliation", "intent_id", attempt.IntentID, "status", status)
+	if status == jupiter_autotrade.OutcomeFailed {
+		report(ctx, "execution_failed", attempt.IntentID)
+	}
 	return err
 }
 

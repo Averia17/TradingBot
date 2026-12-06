@@ -40,21 +40,23 @@ func (s *Store) Begin(ctx context.Context, id, signedHash, signature string) (En
 }
 
 // Record saves an observation from submission without releasing the account.
-func (s *Store) Record(ctx context.Context, id, signature string, status Status) (Entry, error) {
+func (s *Store) Record(ctx context.Context, id, signature string, status Status, orderID string) (Entry, error) {
 	if !attemptIDPattern.MatchString(id) || !signaturePattern.MatchString(signature) ||
-		(status != Submitted && status != Unknown) {
+		(status != Submitted && status != Unknown) ||
+		(status == Submitted && !orderIDPattern.MatchString(orderID)) || (status == Unknown && orderID != "") {
 		return Entry{}, ErrInvalid
 	}
 	return s.transition(ctx, id, func(tx pgx.Tx, current Entry) (Entry, error) {
-		if current.Signature != signature {
+		if current.Signature != signature || (orderID != "" && current.OrderID != "" && current.OrderID != orderID) {
 			return Entry{}, ErrConflict
 		}
 		// A later transport error cannot downgrade an acknowledged submission or finality.
 		if current.Status == status || current.Status == Submitted || current.Status == Finalized || current.Status == Failed {
 			return current, nil
 		}
-		return scanEntry(tx.QueryRow(ctx, `UPDATE short_execution_attempts SET status = $2, updated_at = clock_timestamp()
-			WHERE id = $1 RETURNING `+columns, id, status))
+		return scanEntry(tx.QueryRow(ctx, `UPDATE short_execution_attempts
+			SET status = $2, venue_order_id = NULLIF($3, ''), updated_at = clock_timestamp()
+			WHERE id = $1 RETURNING `+columns, id, status, orderID))
 	})
 }
 

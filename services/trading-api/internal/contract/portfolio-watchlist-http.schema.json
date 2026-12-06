@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Private portfolio research watchlist HTTP v1",
+  "$defs": {
+    "Symbol": {"type": "string", "pattern": "^[A-Z][A-Z0-9.-]{0,15}$"},
+    "Security": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["symbol", "security_id"],
+      "properties": {
+        "symbol": {"$ref": "#/$defs/Symbol"},
+        "security_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"}
+      }
+    },
+    "Change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "request_id", "action", "symbol"],
+      "properties": {
+        "schema_version": {"const": "1.0"},
+        "request_id": {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+        "action": {"enum": ["add", "remove"]},
+        "symbol": {"$ref": "#/$defs/Symbol"}
+      }
+    },
+    "Collection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "watchlist_revision", "account_version", "input_ref", "identity_registry", "securities"],
+      "properties": {
+        "schema_version": {"const": "1.0"},
+        "watchlist_revision": {"type": "integer", "minimum": 0},
+        "account_version": {"type": "integer", "minimum": 1},
+        "input_ref": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$"},
+        "identity_registry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ref", "sha256"],
+          "properties": {
+            "ref": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,511}$"},
+            "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        },
+        "securities": {"type": "array", "maxItems": 30, "items": {"$ref": "#/$defs/Security"}}
+      }
+    },
+    "Reply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "status", "revision", "securities"],
+      "properties": {
+        "schema_version": {"const": "1.0"},
+        "status": {"enum": ["ready", "available", "added", "removed", "unchanged", "replayed"]},
+        "revision": {"type": "integer", "minimum": 0},
+        "securities": {"type": "array", "maxItems": 30, "items": {"$ref": "#/$defs/Security"}},
+        "more": {"const": true, "description": "More catalog entries match the prefix filter."}
+      }
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/Change"},
+    {"$ref": "#/$defs/Reply"},
+    {"$ref": "#/$defs/Collection"}
+  ]
+}

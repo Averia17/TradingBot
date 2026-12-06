@@ -15,7 +15,7 @@
     "venue": {"$ref": "#/$defs/Identifier"},
     "action": {"enum": ["OPEN_SHORT", "CLOSE_SHORT"]},
     "symbol": {"type": "string", "pattern": "^[A-Z][A-Z0-9.\\-]{0,15}$"},
-    "market_id": {"$ref": "#/$defs/Identifier"},
+    "market_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$"},
     "quantity": {"$ref": "#/$defs/PositiveAmount"},
     "limit_price_usd": {"$ref": "#/$defs/PositiveAmount"},
     "collateral_usdc": {"$ref": "#/$defs/Amount"},

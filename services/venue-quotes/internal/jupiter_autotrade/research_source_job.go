@@ -16,7 +16,6 @@ import (
 )
 
 const (
-	researchSymbol       = "NVDA"
 	ResearchInstrumentID = "solana:" + solana_balance.XStockNVDAMint
 	researchJobVersion   = "0.3"
 	researchStrategy     = "swing_3d_v1"
@@ -50,8 +49,21 @@ type ResearchConfig struct {
 	MaxArchiveAge    time.Duration
 }
 
+// AssetMint resolves the exact registered Solana instrument in the research binding.
+func (config ResearchConfig) AssetMint() string {
+	mint, ok := strings.CutPrefix(config.InstrumentID, "solana:")
+	if !ok || !solana_balance.IsXStockMint(mint) {
+		return ""
+	}
+	return mint
+}
+
+func (config ResearchConfig) symbol() string {
+	return strings.TrimSuffix(solana_balance.XStockSymbol(config.AssetMint()), "x")
+}
+
 // ResearchSnapshot is the exact trading wallet state frozen for a scheduled
-// job. MarkUSD prices 10^8 raw NVDAx units, without ScaledUI normalization.
+// job. MarkUSD prices 10^8 raw xStock units, without ScaledUI normalization.
 type ResearchSnapshot struct {
 	Owner          string
 	SnapshotSHA256 string
@@ -132,6 +144,7 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 	if err != nil {
 		return ResearchJob{}, err
 	}
+	symbol := config.symbol()
 
 	cash := formatResearchDecimal(new(big.Rat).Mul(researchRawUnits(balance.USDC, 6), stableRate), 8)
 	positions := []researchPosition{}
@@ -144,7 +157,7 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 		if markUSD == "" {
 			return ResearchJob{}, errResearchInput
 		}
-		positions = append(positions, researchPosition{researchSymbol, config.InstrumentID, formatResearchDecimal(quantity, 8), markUSD})
+		positions = append(positions, researchPosition{symbol, config.InstrumentID, formatResearchDecimal(quantity, 8), markUSD})
 	}
 	if !researchWireDecimal.MatchString(cash) {
 		return ResearchJob{}, errResearchInput
@@ -159,9 +172,9 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 				AsOf: asOf, Currency: "USD", CashAsset: "USDC", Cash: cash,
 				ReservedCash: "0", MaxPositionPct: config.MaxPositionPct, Positions: positions,
 			},
-			RequestedSymbols: []string{researchSymbol}, DataManifest: config.DataManifest,
+			RequestedSymbols: []string{symbol}, DataManifest: config.DataManifest,
 			PolicyVersion: config.PolicyVersion, MaxLLMCalls: 1, IdentityRegistry: config.IdentityRegistry,
-			Bindings: []researchSecurityBinding{{researchSymbol, config.SecurityID}},
+			Bindings: []researchSecurityBinding{{symbol, config.SecurityID}},
 		},
 	}
 	job.ID = job.occurrenceID()
@@ -171,7 +184,7 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 	return job, nil
 }
 
-// ValidateResearchConfig verifies the owner-published archive and exact NVDAx
+// ValidateResearchConfig verifies the owner-published archive and exact xStock
 // identity without reading the wallet, queuing a job or contacting a model.
 func ValidateResearchConfig(config ResearchConfig, cutoff time.Time) error {
 	_, err := validateResearchConfig(config, cutoff.UTC())
@@ -182,7 +195,7 @@ func validateResearchConfig(config ResearchConfig, cutoff time.Time) (time.Time,
 	maxPosition, positionValid := parseResearchAmount(config.MaxPositionPct)
 	if cutoff.IsZero() || !positionValid || maxPosition.Sign() <= 0 || maxPosition.Cmp(big.NewRat(1, 1)) > 0 ||
 		!filepath.IsAbs(config.ArchiveRoot) || config.MaxArchiveAge <= 0 || config.MaxMarkAge <= 0 ||
-		config.InstrumentID != ResearchInstrumentID || !researchIDPattern.MatchString(config.SecurityID) ||
+		config.AssetMint() == "" || !researchIDPattern.MatchString(config.SecurityID) ||
 		!researchIDPattern.MatchString(config.PolicyVersion) || !config.DataManifest.valid() ||
 		!config.IdentityRegistry.valid() || config.DataManifest.Ref == config.IdentityRegistry.Ref {
 		return time.Time{}, errResearchInput

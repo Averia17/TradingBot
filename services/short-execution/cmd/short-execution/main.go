@@ -15,8 +15,9 @@ import (
 	"time"
 
 	"tradingbot/short-execution/internal/execution"
+	"tradingbot/short-execution/internal/hyperliquid"
+	"tradingbot/short-execution/internal/hyperliquid_adapter"
 	"tradingbot/short-execution/internal/journal"
-	"tradingbot/short-execution/internal/phoenix_adapter"
 )
 
 func main() {
@@ -56,7 +57,7 @@ func run(ctx context.Context, address string) error {
 		}
 		defer store.Close()
 	}
-	handler, err := execution.Handler(enabled, token, adapter, store)
+	handler, err := execution.HandlerWithAlerts(enabled, token, adapter, store, alertReporter())
 	if err != nil {
 		return err
 	}
@@ -100,11 +101,7 @@ func shortsEnabled(value string) (bool, error) {
 }
 
 func loadLive(ctx context.Context) (execution.Adapter, *journal.Store, string, error) {
-	var config struct {
-		Adapter            string                 `json:"adapter"`
-		AutomationApproved bool                   `json:"venue_automation_approved"`
-		Phoenix            phoenix_adapter.Config `json:"phoenix"`
-	}
+	var config hyperliquid_adapter.LiveConfig
 	raw, err := readFile("TRADINGBOT_SHORTS_CONFIG_FILE", 64<<10)
 	if err != nil || execution.Decode(raw, &config) != nil || !config.AutomationApproved {
 		return nil, nil, "", errors.New("live shorts require an owner configuration with verified venue approval")
@@ -117,19 +114,12 @@ func loadLive(ctx context.Context) (execution.Adapter, *journal.Store, string, e
 	if err != nil {
 		return nil, nil, "", err
 	}
-	var adapter execution.Adapter
-	switch config.Adapter {
-	case "phoenix":
-		rpc, err := readFile("TRADINGBOT_SHORTS_RPC_URL_FILE", 4096)
-		if err != nil {
-			return nil, nil, "", err
-		}
-		adapter, err = phoenix_adapter.New(ctx, config.Phoenix, string(rpc))
-		if err != nil {
-			return nil, nil, "", errors.New("Phoenix adapter startup refused")
-		}
-	default:
+	if config.Adapter != hyperliquid_adapter.Venue {
 		return nil, nil, "", errors.New("unsupported live short adapter")
+	}
+	adapter, err := hyperliquid_adapter.New(ctx, config.Hyperliquid, hyperliquid.New())
+	if err != nil {
+		return nil, nil, "", err
 	}
 	store, err := journal.Open(ctx, string(dsn))
 	if err != nil {

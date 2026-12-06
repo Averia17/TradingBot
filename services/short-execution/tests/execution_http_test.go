@@ -23,7 +23,10 @@ import (
 	"tradingbot/short-execution/internal/journal"
 )
 
-const shortHTTPToken = "fixture-short-execution-token-2026"
+const (
+	shortHTTPToken = "fixture-short-execution-token-2026"
+	shortOrderID   = "243887364101"
+)
 
 func TestShortExecutionDisabled(t *testing.T) {
 	if handler, err := execution.Handler(true, shortHTTPToken, nil, &journal.Store{}); err == nil || handler != nil {
@@ -96,7 +99,7 @@ func TestShortExecutionDurableHTTP(t *testing.T) {
 
 	const signed = "signed-transaction-1"
 	unknown := decodeShortHTTP[journal.Entry](t, shortSubmit(t, server, idPath, signed, http.StatusAccepted))
-	if unknown.Status != journal.Unknown || unknown.Signature != strings.Repeat("2", 88) ||
+	if unknown.Status != journal.Unknown || unknown.Signature != strings.Repeat("2a", 32) || unknown.OrderID != "" ||
 		unknown.SignedHash != execution.Digest([]byte(signed)) ||
 		venue.rechecked.Load() != 1 || venue.broadcast.Load() != 1 {
 		t.Fatalf("submission timeout lost the durable attempt: %+v", unknown)
@@ -112,40 +115,28 @@ func TestShortExecutionDurableHTTP(t *testing.T) {
 	requireShortError(t, shortHTTPRequest(t, server, http.MethodPost, base,
 		shortHTTPToken, shortJSON(t, second), http.StatusConflict), "intent_conflict")
 
-	for _, stage := range []int32{0, 1} {
-		venue.finality.Store(stage)
-		pending := decodeShortHTTP[journal.Entry](t, shortHTTPRequest(t, server, http.MethodPost, idPath+"/reconcile",
-			shortHTTPToken, nil, http.StatusAccepted))
-		if pending.Status != journal.Unknown || len(pending.Evidence) != 0 {
-			t.Fatalf("attempt reached terminal state without final fill evidence: %+v", pending)
-		}
+	venueAfterRestart := &testShortVenue{}
+	restarted := startShortHTTP(t, true, venueAfterRestart, openShortStore(t, dsn))
+	venueAfterRestart.finality.Store(2)
+	pending := decodeShortHTTP[journal.Entry](t, shortHTTPRequest(t, restarted, http.MethodPost, idPath+"/reconcile",
+		shortHTTPToken, nil, http.StatusAccepted))
+	if pending.Status != journal.Unknown || pending.OrderID != "" || len(pending.Evidence) != 0 {
+		t.Fatalf("attempt reached terminal state without a venue order ID: %+v", pending)
 	}
-	venue.finality.Store(2)
-	final := decodeShortHTTP[journal.Entry](t, shortHTTPRequest(t, server, http.MethodPost, idPath+"/reconcile",
-		shortHTTPToken, nil, http.StatusOK))
-	evidence := decodeShortHTTP[execution.Reconciliation](t, final.Evidence)
-	if final.Status != journal.Finalized || evidence.Signature != unknown.Signature ||
-		!evidence.Finalized || evidence.Failed || len(evidence.Fills) != 1 ||
-		evidence.Fills[0] != (execution.Fill{ID: "fill-1", Quantity: "1", PriceUSD: "152.9", FeeUSDC: "0.05"}) {
-		t.Fatalf("unexpected final execution evidence: %+v", final)
-	}
-	restarted := startShortHTTP(t, true, &testShortVenue{}, openShortStore(t, dsn))
 	loaded := decodeShortHTTP[journal.Entry](t, shortHTTPRequest(t, restarted, http.MethodGet, idPath, shortHTTPToken, nil, http.StatusOK))
-	if loaded.Status != journal.Finalized || !bytes.Equal(loaded.Evidence, final.Evidence) ||
-		loaded.Signature != unknown.Signature {
-		t.Fatalf("final attempt did not survive service restart: %+v", loaded)
+	if loaded.Status != journal.Unknown || loaded.OrderID != "" || loaded.SignedHash != unknown.SignedHash ||
+		loaded.Signature != unknown.Signature || venueAfterRestart.broadcast.Load() != 0 {
+		t.Fatalf("unknown attempt did not survive service restart: %+v", loaded)
 	}
-	ready := decodeShortHTTP[journal.Entry](t, shortHTTPRequest(t, restarted, http.MethodPost, base,
-		shortHTTPToken, shortJSON(t, second), http.StatusCreated))
-	if ready.ID != second.ID || ready.Status != journal.Prepared {
-		t.Fatalf("scope was not released after final reconciliation: %+v", ready)
-	}
+	requireShortError(t, shortHTTPRequest(t, restarted, http.MethodPost, base,
+		shortHTTPToken, shortJSON(t, second), http.StatusConflict), "intent_conflict")
 }
 
-func TestShortExecutionRecheckRefused(t *testing.T) {
+func TestShortExecutionAcknowledgedOrderHTTP(t *testing.T) {
+	dsn := shortDatabase(t)
 	venue := &testShortVenue{}
 	venue.refuseRecheck.Store(true)
-	server := startShortHTTP(t, true, venue, openShortStore(t, shortDatabase(t)))
+	server := startShortHTTP(t, true, venue, openShortStore(t, dsn))
 	intent := testOpenShort()
 	body := shortJSON(t, intent)
 	shortHTTPRequest(t, server, http.MethodPost, "/v1/shorts", shortHTTPToken, body, http.StatusCreated)
@@ -158,15 +149,51 @@ func TestShortExecutionRecheckRefused(t *testing.T) {
 	}
 	venue.refuseRecheck.Store(false)
 	submitted := decodeShortHTTP[journal.Entry](t, shortSubmit(t, server, path, "signed-transaction-1", http.StatusAccepted))
-	if submitted.Status != journal.Submitted || submitted.Signature != strings.Repeat("2", 88) ||
+	if submitted.Status != journal.Submitted || submitted.Signature != strings.Repeat("2a", 32) ||
+		submitted.OrderID != shortOrderID ||
 		venue.rechecked.Load() != 2 || venue.broadcast.Load() != 1 {
 		t.Fatalf("successful recheck did not send the signed attempt: %+v", submitted)
+	}
+
+	venueAfterRestart := &testShortVenue{}
+	restarted := startShortHTTP(t, true, venueAfterRestart, openShortStore(t, dsn))
+	loaded := decodeShortHTTP[journal.Entry](t, shortHTTPRequest(t, restarted, http.MethodGet, path, shortHTTPToken, nil, http.StatusOK))
+	if loaded.Status != journal.Submitted || loaded.OrderID != shortOrderID || loaded.Signature != submitted.Signature {
+		t.Fatalf("venue order ID did not survive service restart: %+v", loaded)
+	}
+	replayed := decodeShortHTTP[journal.Entry](t, shortSubmit(t, restarted, path, "signed-transaction-1", http.StatusOK))
+	if replayed.Status != journal.Submitted || replayed.OrderID != shortOrderID || venueAfterRestart.broadcast.Load() != 0 {
+		t.Fatalf("replayed acknowledgement triggered another broadcast: %+v", replayed)
+	}
+	for _, stage := range []int32{0, 1} {
+		venueAfterRestart.finality.Store(stage)
+		pending := decodeShortHTTP[journal.Entry](t, shortHTTPRequest(t, restarted, http.MethodPost, path+"/reconcile",
+			shortHTTPToken, nil, http.StatusAccepted))
+		if pending.Status != journal.Submitted || pending.OrderID != shortOrderID || len(pending.Evidence) != 0 {
+			t.Fatalf("attempt reached terminal state without final fill evidence: %+v", pending)
+		}
+	}
+	venueAfterRestart.finality.Store(2)
+	final := decodeShortHTTP[journal.Entry](t, shortHTTPRequest(t, restarted, http.MethodPost, path+"/reconcile",
+		shortHTTPToken, nil, http.StatusOK))
+	evidence := decodeShortHTTP[execution.Reconciliation](t, final.Evidence)
+	if final.Status != journal.Finalized || final.OrderID != shortOrderID || evidence.Signature != submitted.Signature ||
+		!evidence.Finalized || evidence.Failed || len(evidence.Fills) != 1 ||
+		evidence.Fills[0] != (execution.Fill{ID: "fill-1", Quantity: "1", PriceUSD: "152.9", FeeUSDC: "0.05"}) {
+		t.Fatalf("unexpected final execution evidence: %+v", final)
+	}
+	second := intent
+	second.ID = "intent-2"
+	ready := decodeShortHTTP[journal.Entry](t, shortHTTPRequest(t, restarted, http.MethodPost, "/v1/shorts",
+		shortHTTPToken, shortJSON(t, second), http.StatusCreated))
+	if ready.ID != second.ID || ready.Status != journal.Prepared {
+		t.Fatalf("scope was not released after final reconciliation: %+v", ready)
 	}
 }
 
 func testOpenShort() execution.Intent {
 	return execution.Intent{
-		Version: execution.Version, Mode: "live", ID: "intent-1", Venue: "phoenix",
+		Version: execution.Version, Mode: "live", ID: "intent-1", Venue: "test-venue",
 		Action: execution.OpenShort, Symbol: "NVDA", MarketID: "market-nvda-fixture",
 		Quantity: "1", LimitPriceUSD: "152.9", CollateralUSDC: "150", Leverage: 1,
 		ResearchSHA256: strings.Repeat("a", 64),
@@ -184,8 +211,8 @@ type testShortVenue struct {
 	refuseRecheck atomic.Bool
 }
 
-func (*testShortVenue) Venue() string { return "phoenix" }
-func (*testShortVenue) Scope() string { return "fixture.phoenix.isolated" }
+func (*testShortVenue) Venue() string { return "test-venue" }
+func (*testShortVenue) Scope() string { return "fixture.isolated" }
 
 func (v *testShortVenue) calls() int32 {
 	return v.prepared.Load() + v.rechecked.Load() + v.broadcast.Load() + v.reconciled.Load()
@@ -204,9 +231,9 @@ func (*testShortVenue) VerifySigned(_ execution.Prepared, input string) (executi
 	var signature string
 	switch input {
 	case "signed-transaction-1":
-		signature = strings.Repeat("2", 88)
+		signature = strings.Repeat("2a", 32)
 	case "signed-transaction-2":
-		signature = strings.Repeat("3", 88)
+		signature = strings.Repeat("3a", 32)
 	default:
 		return execution.Signed{}, errors.New("unverified fixture signature")
 	}
@@ -222,16 +249,22 @@ func (v *testShortVenue) Recheck(context.Context, execution.Prepared) error {
 	return nil
 }
 
-func (v *testShortVenue) Broadcast(context.Context, execution.Signed) error {
+func (v *testShortVenue) Broadcast(context.Context, execution.Signed) (execution.Submission, error) {
 	v.broadcast.Add(1)
 	if v.timeout.Load() {
-		return context.DeadlineExceeded
+		return execution.Submission{}, context.DeadlineExceeded
 	}
-	return nil
+	return execution.Submission{OrderID: shortOrderID}, nil
 }
 
-func (v *testShortVenue) Reconcile(_ context.Context, _ execution.Prepared, signature string) (execution.Reconciliation, error) {
+func (v *testShortVenue) Reconcile(_ context.Context, _ execution.Prepared, signature, orderID string) (execution.Reconciliation, error) {
 	v.reconciled.Add(1)
+	if orderID == "" {
+		return execution.Reconciliation{Signature: signature}, nil
+	}
+	if orderID != shortOrderID {
+		return execution.Reconciliation{}, errors.New("unexpected fixture venue order ID")
+	}
 	finality := v.finality.Load()
 	result := execution.Reconciliation{Signature: signature, Finalized: finality > 0}
 	if finality == 2 {

@@ -63,28 +63,32 @@ def test_equity_theses_recommends_short(tmp_path, model_server, equity_route):
 
 @pytest.mark.parametrize(
     "available_collateral,leverage,posted_collateral,liquidation_mark,distance_bps",
-    [("800", 1, "500", "189.64", 8964), ("300", 2, "250", "142.02", 4202)],
+    [("800", 1, "500", "189.64761904", 8964), ("300", 2, "250", "142.02857142", 4202)],
     ids=["full_collateral", "lower_leverage_needs_more_collateral"],
 )
-def test_equity_theses_recommends_phoenix_short_with_liquidation(
+def test_equity_theses_recommends_hyperliquid_short_with_liquidation(
     tmp_path, model_server, equity_route,
     available_collateral, leverage, posted_collateral, liquidation_mark, distance_bps,
 ):
     observed = json.loads((TESTDATA / "equity-route-study.json").read_bytes())
+    observed["schema_version"] = "0.2"
     observed["account"]["perp_collateral_usd"] = available_collateral
     security = observed["securities"][0]
     security["sizes"] = security["sizes"][:1]
     security["sizes"][0]["spot"] = None
     perp = security["sizes"][0]["perp"]
-    perp["observation"]["market_id"] = "phoenix-nvda"
-    perp["phoenix_liquidation"] = {
-        "entry_price_usd": "100", "mark_price_usd": "100", "price_tick_usd": "0.01",
-        "maintenance_factor_bps": 5000,
+    perp["observation"]["market_id"] = "xyz:NVDA"
+    perp["long"] = None
+    perp["hyperliquid_liquidation"] = {
+        "entry_price_usd": "100", "mark_price_usd": "100", "quantity": "5",
+        "size_decimals": 3,
     }
     observed["normalization_input_sha256"] = "d" * 64
-    observed["phoenix_inputs"] = {
+    observed["hyperliquid_inputs"] = {
         "market_observation_sha256": perp["observation"]["observation_sha256"],
-        "account_source": "owner_supplied_phoenix_account",
+        "market_observed_at": perp["observation"]["observed_at"],
+        "market_available_at": perp["observation"]["available_at"],
+        "account_source": "owner_supplied_phantom_account",
         "account_snapshot_sha256": "e" * 64,
         "account_observed_at": "2026-11-18T14:34:50Z",
     }
@@ -98,13 +102,16 @@ def test_equity_theses_recommends_phoenix_short_with_liquidation(
     assert summary["llm_calls"] == len(requests) == 1
     signal = summary["short_signal"]
     assert signal["action"] == "OPEN_SHORT"
-    assert signal["market_id"] == "phoenix-nvda"
+    assert signal["schema_version"] == "0.2"
+    assert signal["market_id"] == "xyz:NVDA"
     assert signal["leverage"] == leverage
-    assert signal["phoenix_inputs"] == observed["phoenix_inputs"]
+    assert signal["hyperliquid_inputs"] == observed["hyperliquid_inputs"]
     assert signal["liquidation"] == {
-        "model": "phoenix_isolated_usdc_v1",
+        "model": "hyperliquid_isolated_usdc_v1",
         "entry_price_usd": "100",
         "mark_price_usd": "100",
+        "quantity": "5",
+        "size_decimals": 3,
         "estimated_liquidation_mark_usd": liquidation_mark,
         "posted_collateral_usdc": posted_collateral,
         "stress_cost_usdc": "4.35",
@@ -159,9 +166,11 @@ def test_equity_short_signal_schema(tmp_path):
     assert schema["properties"]["expected_price_return_bps"]["exclusiveMaximum"] == 0
     assert schema["properties"]["notional_usd"]["type"] == "string"
     liquidation = schema["$defs"]["ShortLiquidation"]
-    assert liquidation["properties"]["model"]["const"] == "phoenix_isolated_usdc_v1"
+    assert liquidation["properties"]["model"]["const"] == "hyperliquid_isolated_usdc_v1"
     assert liquidation["properties"]["estimated_liquidation_mark_usd"]["type"] == "string"
     assert "liquidation" not in schema["required"]
+    assert schema["if"]["properties"]["schema_version"]["const"] == "0.2"
+    assert schema["then"]["required"] == ["liquidation", "hyperliquid_inputs"]
 
 
 @pytest.mark.parametrize(

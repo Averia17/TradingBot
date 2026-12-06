@@ -1,12 +1,15 @@
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 import pytest
 from service import cli
 
 from tradingbot import publish_research_market as publisher
-from tradingbot.security_identity import SecurityBinding, load_identity_snapshot
+from tradingbot import research_disclosures
+from tradingbot.security_identity import RegistryEntry, SecurityBinding, load_identity_snapshot
 from tradingbot.snapshots import ArchiveRecord, ArchiveReference
 
 NOW = datetime(2026, 12, 1, 21, 0, tzinfo=UTC)
@@ -150,6 +153,65 @@ def test_publish_success(source, monkeypatch):
     assert publish(path, registry).stdout == result.stdout
 
 
+def test_publish_merges_disclosures_without_retimestamping_replay(source, monkeypatch):
+    path, _, registry, _, _ = source
+    raw_registry = json.loads((path.parent / registry.ref).read_bytes())
+    raw_registry["entries"][0]["sec_cik"] = "0001045810"
+    raw_registry["entries"][0]["record_providers"].append("sec-edgar")
+    registry = dump(path.parent / registry.ref, raw_registry)
+    monkeypatch.setattr(publisher, "capture_market", lambda symbol: observations(NOW))
+    issuer = {"security_id": BINDING.security_id, "cik": "0001045810"}
+    published_at = NOW - timedelta(days=30)
+    filing = ArchiveRecord.model_validate(record("filing", "sec-edgar", "sec-quarter", published_at, issuer))
+    news = ArchiveRecord.model_validate(record("news", "sec-edgar", "sec-event", published_at, issuer))
+
+    def disclosures(root, entries):
+        assert root == path.parent and [entry.sec_cik for entry in entries] == ["0001045810"]
+        return (filing, news)
+
+    first = publisher.publish_market(path, registry, [BINDING], collect_sec=disclosures)
+    second = publisher.publish_market(path, registry, [BINDING], collect_sec=disclosures)
+    assert first == second
+    snapshot = load_identity_snapshot(path.parent, first, registry, NOW, [BINDING])
+    assert filing in snapshot.records and news in snapshot.records
+
+
+def test_sec_refresh_reuses_same_issuer_and_collects_new_subscriptions(tmp_path, monkeypatch):
+    executable = tmp_path / "capture"
+    executable.touch()
+    contact = tmp_path / "sec-contact.txt"
+    contact.write_text("Test collector admin@example.test", encoding="ascii")
+    now = datetime.now(UTC)
+    entries = [
+        RegistryEntry(
+            symbol=symbol, security_id=f"issuer-{symbol}", sec_cik=cik,
+            record_providers=("sec-edgar",), available_at=now, effective_at=now,
+        )
+        for symbol, cik in (("NVDA", "0001045810"), ("AMZN", "0001018724"))
+    ]
+    requests = []
+
+    def run(args, **_kwargs):
+        selected = args[args.index("--symbols") + 1].split(",")
+        requests.append(selected)
+        path = tmp_path / args[args.index("--out") + 1]
+        records = [
+            record(
+                "filing", "sec-edgar", "quarter", now, {"cik": entry.sec_cik},
+            ) | {"symbol": entry.symbol}
+            for entry in entries if entry.symbol in selected
+        ]
+        dump(path, {"schema_version": "0.1", "source_mode": "local_archive", "records": records})
+
+    monkeypatch.setattr(research_disclosures.subprocess, "run", run)
+    first = research_disclosures.collect_disclosures(tmp_path, executable, contact, entries[:1])
+    expanded = research_disclosures.collect_disclosures(tmp_path, executable, contact, entries)
+    replay = research_disclosures.collect_disclosures(tmp_path, executable, contact, entries)
+    assert requests == [["NVDA"], ["AMZN"]]
+    assert expanded == replay and first == expanded[:1]
+    assert {item.payload["security_id"] for item in expanded} == {"issuer-NVDA", "issuer-AMZN"}
+
+
 def test_publish_stale_capture_err(source, monkeypatch):
     path, _, registry, _, _ = source
     raw = path.read_bytes()
@@ -180,3 +242,53 @@ def test_publish_descriptor_changed_err(source, monkeypatch):
     assert b"descriptor changed" in result.stderr
 
     assert json.loads(path.read_bytes()) == edited
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_publish_uses_trading_api_collection(source, monkeypatch, changed):
+    path, original, registry, _, _ = source
+    requested = []
+    reads = []
+    token = path.with_name("token.txt")
+    token.write_text("a" * 64, encoding="ascii")
+
+    class CollectionEndpoint(BaseHTTPRequestHandler):
+        def do_GET(self):
+            reads.append((self.path, self.headers.get("Authorization")))
+            raw = json.dumps({
+                "schema_version": "1.0", "account_version": 1,
+                "watchlist_revision": len(reads) if changed else 1,
+                "input_ref": path.name, "identity_registry": registry.model_dump(mode="json"),
+                "securities": [BINDING.model_dump(mode="json")],
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(raw)
+
+    def capture(symbol):
+        requested.append(symbol)
+        return observations(NOW - timedelta(seconds=15))
+
+    monkeypatch.setattr(publisher, "capture_market", capture)
+    with ThreadingHTTPServer(("127.0.0.1", 0), CollectionEndpoint) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            result = cli(
+                path.parent, "--archive-root", path.parent, "--watchlist-api",
+                f"http://127.0.0.1:{server.server_port}", "--watchlist-token-file", token,
+                entrypoint=publisher.main,
+            )
+        finally:
+            server.shutdown()
+            worker.join()
+    assert requested == ["NVDA"]
+    assert reads == [("/v1/research/portfolio-watchlist/collection", "Bearer " + "a" * 64)] * 2
+    if changed:
+        assert result.returncode == 2
+        assert b"collection scope changed" in result.stderr
+        assert json.loads(path.read_bytes()) == original
+    else:
+        assert result.returncode == 0, result.stderr.decode()
+        assert json.loads(path.read_bytes())["data_manifest"]["sha256"] != original["data_manifest"]["sha256"]

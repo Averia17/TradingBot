@@ -65,6 +65,8 @@ services:
     environment:
       <<: *kafka-environment
       TRADINGBOT_NOTIFICATION_GROUP: ${TRADINGBOT_NOTIFICATION_GROUP:-tradingbot-paper-telegram-v1}
+      TRADINGBOT_TELEGRAM_OWNER_USER_ID: ${TRADINGBOT_TELEGRAM_OWNER_USER_ID:-}
+      TRADINGBOT_TELEGRAM_PHANTOM_REVIEW_URL: ${TRADINGBOT_TELEGRAM_PHANTOM_REVIEW_URL:-}
     secrets:
       - source: telegram_bot_token
         uid: '65532'

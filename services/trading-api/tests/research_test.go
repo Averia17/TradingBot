@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -136,6 +137,46 @@ func TestResearchCallBudgetExhausted(t *testing.T) {
 	api.request(t, http.MethodPost, path, permit, http.StatusOK)
 	permit["call_id"] = testID(22)
 	requireError(t, api.request(t, http.MethodPost, path, permit, 422), "budget_exhausted")
+}
+
+func TestResearchCallBudgetOperationalAlert(t *testing.T) {
+	dsn := database(t)
+	token := strings.Repeat("a", 64)
+	deliveries := make(chan map[string]string, 2)
+	outbox := startHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/operations/alerts" ||
+			r.Header.Get("Authorization") != "Bearer "+token {
+			t.Error("invalid operations outbox request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var event map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		deliveries <- event
+		w.WriteHeader(http.StatusAccepted)
+	}), "")
+	api := startTradingAPI(t, "TRADINGBOT_DATABASE_URL="+dsn,
+		"TRADINGBOT_ALERT_URL="+outbox.url+"/v1/operations/alerts", "TRADINGBOT_ALERT_TOKEN="+token)
+	api.request(t, http.MethodPost, jobsPath, researchJob(t, time.Now().UTC().Add(-time.Minute), 1), 201)
+	lease := claim(t, api)
+	path := jobPath + "/authorize-call"
+	permit := object{"worker_id": workerID, "lease_token": lease.Token, "call_id": testID(21)}
+	api.request(t, http.MethodPost, path, permit, http.StatusCreated)
+	permit["call_id"] = testID(22)
+	requireError(t, api.request(t, http.MethodPost, path, permit, 422), "budget_exhausted")
+	select {
+	case event := <-deliveries:
+		if event["schema_version"] != "1" || event["code"] != "budget_exhausted" ||
+			event["source"] != "trading-api" || event["reference"] != jobID || len(event) != 4 {
+			t.Fatalf("unexpected operational alert %+v", event)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Trading API did not report exhausted budget")
+	}
 }
 
 func TestResearchResult(t *testing.T) {

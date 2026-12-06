@@ -174,8 +174,11 @@ services:
       TRADINGBOT_JUPITER_RESERVATION_DATABASE_PASSWORD_FILE: /run/secrets/reservation_db_password
       TRADINGBOT_JUPITER_RESERVATION_LISTEN: '0.0.0.0:18087'
       TRADINGBOT_JUPITER_RESERVATION_TOKEN_FILE: /run/secrets/reservation_token
+      TRADINGBOT_JUPITER_TRADE_CONTROL_TOKEN_FILE: ${TRADINGBOT_PROD_TRADE_CONTROL_TOKEN_FILE:+/run/secrets/jupiter_trade_control_token}
+      TRADINGBOT_JUPITER_MANUAL_CONFIRMATION: ${TRADINGBOT_PROD_JUPITER_MANUAL_CONFIRMATION:-false}
+      TRADINGBOT_JUPITER_AUTOTRADE_ENABLED: ${TRADINGBOT_PROD_JUPITER_AUTOTRADE_ENABLED:-true}
       TRADINGBOT_JUPITER_WALLET: ${TRADINGBOT_PROD_WALLET:?}
-    secrets: [reservation_db_password, reservation_token]
+    secrets: [reservation_db_password, reservation_token, jupiter_trade_control_token]
     depends_on:
       jupiter-journal-migrate:
         condition: service_completed_successfully
@@ -200,7 +203,8 @@ services:
     command: [--serve]
     environment:
       <<: *jupiter-databases
-      TRADINGBOT_JUPITER_AUTOTRADE_ENABLED: 'true'
+      TRADINGBOT_JUPITER_AUTOTRADE_ENABLED: ${TRADINGBOT_PROD_JUPITER_AUTOTRADE_ENABLED:-true}
+      TRADINGBOT_JUPITER_MANUAL_CONFIRMATION: ${TRADINGBOT_PROD_JUPITER_MANUAL_CONFIRMATION:-false}
       TRADINGBOT_JUPITER_AUTOTRADE_CONFIG: /run/tradingbot/settings.json
       TRADINGBOT_JUPITER_API_KEY_FILE: /run/secrets/jupiter_api_key
       TRADINGBOT_SOLANA_RPC_URL_FILE: /run/secrets/solana_rpc_url
@@ -263,6 +267,8 @@ secrets:
     file: ${TRADINGBOT_PROD_SCHEDULER_TOKEN_FILE:?}
   reservation_token:
     file: ${TRADINGBOT_PROD_RESERVATION_TOKEN_FILE:?}
+  jupiter_trade_control_token:
+    file: ${TRADINGBOT_PROD_TRADE_CONTROL_TOKEN_FILE:-./research/provider-config.json}
   openai_api_key:
     file: ${TRADINGBOT_PROD_OPENAI_API_KEY_FILE:-./research/provider-config.json}
   jupiter_api_key:

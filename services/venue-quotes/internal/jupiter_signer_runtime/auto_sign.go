@@ -11,6 +11,7 @@ import (
 	"tradingbot/venue-quotes/internal/jupiter_reservation_http"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
 	"tradingbot/venue-quotes/internal/quotes"
+	"tradingbot/venue-quotes/internal/secret_file"
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
@@ -20,26 +21,36 @@ const (
 	autoUSDC       = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 )
 
-func runAutoSign(ctx context.Context, input io.Reader, output io.Writer, getenv func(string) string, openChain chainFactory, budget *jupiter_signing.LocalBudget) error {
+func runAutoSign(ctx context.Context, input io.Reader, output io.Writer, getenv func(string) string, openChain chainFactory,
+	budget jupiter_signing.BudgetStore,
+) error {
 	policy, err := ReadOwnerPolicy(getenv)
 	if err != nil || !policy.AllowsAutomation() {
 		return errors.New("automatic signing requires an active signed owner policy with automation enabled")
 	}
 	request, err := readRequest(input)
 	if err != nil || !validAutoRequest(request, policy.Owner()) {
-		return errors.New("automatic signer requires an exact direct NVDAx swap")
+		return errors.New("automatic signer requires an exact direct xStock swap")
 	}
-	reservations, err := jupiter_reservation_http.NewClient(getenv(reservationURLEnv), getenv(reservationAuthEnv))
+	token, err := secret_file.Value(getenv, reservationAuthEnv)
+	if err != nil {
+		return err
+	}
+	reservations, err := jupiter_reservation_http.NewClient(getenv(reservationURLEnv), token)
 	if err != nil {
 		return errors.New("invalid automatic signer reservation bridge configuration")
 	}
 	defer reservations.CloseIdleConnections()
-	chain, err := openChain(getenv(rpcURLEnv), policy.Owner())
+	rpcURL, err := secret_file.Value(getenv, rpcURLEnv)
+	if err != nil {
+		return err
+	}
+	chain, err := openChain(rpcURL, policy.Owner())
 	if err != nil {
 		return errors.New("invalid automatic signer Solana RPC configuration")
 	}
 	defer chain.CloseIdleConnections()
-	wallet, approval, err := openLocalKeys(ctx, getenv, policy.Owner())
+	wallet, approval, err := configuredCDPKeys(getenv, policy.Owner())
 	if err != nil {
 		return err
 	}
@@ -62,10 +73,9 @@ func validAutoRequest(request jupiter_signing.Request, owner string) bool {
 	if !jupiter_execution.ValidID(request.IntentID) || !jupiter_execution.ValidID(request.ReservationID) ||
 		prepared.SchemaVersion != "2" || prepared.Owner != owner || prepared.State != "prepared" ||
 		prepared.Network != quotes.SolanaMainnet || prepared.ExecutionTransport != jupiter.SolanaRPCTransport ||
-		prepared.ProviderRequestID != "" || prepared.AssetMint != solana_balance.XStockNVDAMint {
+		prepared.ProviderRequestID != "" || !solana_balance.IsXStockMint(prepared.AssetMint) {
 		return false
 	}
-	nvda := solana_balance.XStockNVDAMint
-	return (prepared.Side == "BUY" && prepared.InputMint == autoUSDC && prepared.OutputMint == nvda) ||
-		(prepared.Side == "SELL" && prepared.InputMint == nvda && prepared.OutputMint == autoUSDC)
+	return (prepared.Side == "BUY" && prepared.InputMint == autoUSDC && prepared.OutputMint == prepared.AssetMint) ||
+		(prepared.Side == "SELL" && prepared.InputMint == prepared.AssetMint && prepared.OutputMint == autoUSDC)
 }
