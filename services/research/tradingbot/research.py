@@ -36,6 +36,17 @@ _SWING_PROFILE = (
     "state why the forward thesis still warrants keeping it, with a concrete next review time or interval "
     "and the evidence or event that would trigger an earlier reassessment."
 )
+_SWING_EARLY_ENTRY = (
+    "\nOwner strategy profile swing_3d_early_entry_v1 additionally permits a BUY "
+    "before a completed-session close or an intraday volume confirmation when the supplied evidence "
+    "shows a concrete early price setup or catalyst. A regular-session last price materially beyond "
+    "a prior-session high or another relevant technical level may qualify if there is plausible "
+    "evidence-based upside and a clear price level or event that would invalidate the entry. "
+    "Explain why the available evidence supports acting now despite the missing confirmation. "
+    "Every non-HOLD needs a positive notional, numerical confidence, a numerical expected gross price "
+    "return over the stated horizon, and cited evidence. If the evidence cannot support those fields, "
+    "return HOLD. Never invent confirmation, costs, or an estimate merely to qualify."
+)
 _ADD_ONLY_CASH_RESERVE = (
     "\nHonor the owner-supplied add_only_cash_reserve limits. The reserve target is the stated basis "
     "points of current snapshot equity. The total BUY notional across this batch may use only "
@@ -44,6 +55,14 @@ _ADD_ONLY_CASH_RESERVE = (
     "the target, only ADD to a position already held in the snapshot may use the remaining reserve. "
     "Existing reservations, proposed purchases or sales, and expected sale proceeds do not unlock "
     "the reserve. These cash limits do not override concentration limits."
+)
+_RUSSIAN_BRIEF = (
+    "\nWrite the thesis and invalidation conditions in Russian. The first element of thesis "
+    "must be a self-contained summary in one concise sentence, preferably at most 180 characters. "
+    "Give the main evidence-based reason for BUY, ADD, SELL, REDUCE, or HOLD. "
+    "For HOLD make it clear whether to keep an existing position or wait before opening one. "
+    "Give any additional evidence in separate thesis elements. Write ticker symbols, action "
+    "enums and evidence IDs as defined by the schema."
 )
 
 
@@ -54,6 +73,7 @@ def create_decisions(
     *,
     strategy_profile: StrategyProfile = None,
     add_only_cash_reserve_bps: AddOnlyCashReserveBPS = None,
+    russian_brief: bool = False,
 ) -> DecisionBatch:
     hashes = {
         f"{symbol}:{field}": hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -99,8 +119,10 @@ def create_decisions(
                 "never hold just to recover entry price. No tools, keys, token selection or execution. "
                 "Use evidence timestamps and coverage as supplied; intraday PIT is not independently verified. "
                 "Real executable quotes are unavailable: do not claim cost-adjusted alpha or fills."
-            ) + (_SWING_PROFILE if strategy_profile == "swing_3d_v1" else "")
-            + (_ADD_ONLY_CASH_RESERVE if cash_limits is not None else ""),
+            ) + (_SWING_PROFILE if strategy_profile is not None else "")
+            + (_SWING_EARLY_ENTRY if strategy_profile == "swing_3d_early_entry_v1" else "")
+            + (_ADD_ONLY_CASH_RESERVE if cash_limits is not None else "")
+            + (_RUSSIAN_BRIEF if russian_brief else ""),
         },
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]

@@ -97,7 +97,7 @@
         "max_llm_calls": {"const": 1},
         "identity_registry": {"$ref": "#/$defs/PinnedLocalReference"},
         "security_bindings": {"$ref": "#/$defs/SecurityBindings"},
-        "strategy_profile": {"const": "swing_3d_v1"},
+        "strategy_profile": {"enum": ["swing_3d_v1", "swing_3d_early_entry_v1"]},
         "add_only_cash_reserve_bps": {"type": "integer", "minimum": 1, "maximum": 9999}
       }
     },

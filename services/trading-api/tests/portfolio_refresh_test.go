@@ -1,9 +1,18 @@
 package tests
 
 import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"fmt"
 	"net/http"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"tradingbot/trading-api/internal/trading_api"
 )
 
@@ -12,8 +21,10 @@ func TestPortfolioRefresh(t *testing.T) {
 	const path = trading_api.PortfolioRefreshPath
 
 	t.Run("invalid_request_id", func(t *testing.T) {
-		reply := api.request(t, http.MethodPost, path, object{"request_id": ""}, 400)
-		requireError(t, reply, "invalid_refresh_request")
+		for _, request := range []object{{}, {"request_id": "not-a-uuid"}, {"request_id": "00000000-0000-0000-0000-000000000000"}} {
+			reply := api.request(t, http.MethodPost, path, request, 400)
+			requireError(t, reply, "invalid_refresh_request")
+		}
 	})
 	t.Run("success", func(t *testing.T) {
 		reply := api.request(t, http.MethodPost, path, object{"request_id": testID(90)}, 202)
@@ -25,4 +36,237 @@ func TestPortfolioRefresh(t *testing.T) {
 			t.Fatalf("refresh status = %q, want queued", job.Status)
 		}
 	})
+}
+
+func TestProductionPortfolioRefreshRunsAtStartupWithoutInterval(t *testing.T) {
+	assertScheduledPortfolioRefresh(t, "TRADINGBOT_ENV=prod")
+}
+
+func TestPaperPortfolioRefreshRunsWhenScheduleEnabled(t *testing.T) {
+	assertScheduledPortfolioRefresh(t, "TRADINGBOT_ENV=dev", "TRADINGBOT_PAPER_RESEARCH_SCHEDULE_ENABLED=true")
+}
+
+func assertScheduledPortfolioRefresh(t *testing.T, settings ...string) {
+	t.Helper()
+	env, createTopic := portfolioDispatchBroker(t)
+	api := portfolioRefreshFixture(t, false, append(env, settings...)...)()
+	requestID := testID(201)
+	// Wait through the worker's public jobs endpoint without submitting a refresh.
+	worker := api
+	worker.token = strings.Repeat("c", 64)
+	collection := api.request(t, http.MethodGet, "/v1/research/portfolio-watchlist/collection", nil, 200)
+	registry := decode[struct {
+		IdentityRegistry struct{ SHA256 string } `json:"identity_registry"`
+	}](t, collection.body)
+	body := encode(t, object{"worker_id": workerID, "claim_id": requestID, "analysis_mode": "prepared_provider",
+		"identity_registry_sha256": registry.IdentityRegistry.SHA256})
+	worker.request(t, http.MethodPost, jobsPath+"/claim", body, http.StatusNoContent)
+	createTopic()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		response, err := worker.do(t.Context(), http.MethodPost, jobsPath+"/claim", "application/json", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.status == http.StatusOK {
+			return
+		}
+		if response.status != http.StatusNoContent || time.Now().After(deadline) {
+			t.Fatalf("no scheduled job at startup: HTTP %d %s", response.status, response.body)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestDevelopmentPortfolioRefreshRequiresManualRequest(t *testing.T) {
+	env, createTopic := portfolioDispatchBroker(t)
+	createTopic()
+	api := portfolioRefreshFixture(t, false, append(env, "TRADINGBOT_ENV=dev")...)()
+	worker := api
+	worker.token = strings.Repeat("c", 64)
+	collection := api.request(t, http.MethodGet, "/v1/research/portfolio-watchlist/collection", nil, 200)
+	registry := decode[struct {
+		IdentityRegistry struct{ SHA256 string } `json:"identity_registry"`
+	}](t, collection.body)
+	claim := claimInput()
+	claim["analysis_mode"] = "prepared_provider"
+	claim["identity_registry_sha256"] = registry.IdentityRegistry.SHA256
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		response, err := worker.do(t.Context(), http.MethodPost, jobsPath+"/claim", "application/json", encode(t, claim))
+		if err != nil || response.status != http.StatusNoContent {
+			t.Fatalf("claim before manual refresh returned HTTP %d: %v", response.status, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	reply := api.request(t, http.MethodPost, trading_api.PortfolioRefreshPath, object{"request_id": testID(90)}, 202)
+	job := decode[struct {
+		ID string `json:"job_id"`
+	}](t, reply.body)
+	if lease := claimPortfolioRefresh(t, worker, claim); lease.JobID != job.ID {
+		t.Fatalf("worker leased %s, want manually requested %s", lease.JobID, job.ID)
+	}
+}
+
+func TestPortfolioRefreshNotifications(t *testing.T) {
+	const path = trading_api.PortfolioRefreshPath
+	const feed = path + "/notifications"
+	env, createTopic := portfolioDispatchBroker(t)
+	createTopic()
+	start := portfolioRefreshFixture(t, false, env...)
+	api := start()
+	unauthenticated := api
+	unauthenticated.token = ""
+	unauthenticated.request(t, http.MethodGet, feed, nil, 401)
+	api.request(t, http.MethodGet, feed, nil, 204)
+
+	type notification struct {
+		Version string `json:"schema_version"`
+		ID      int64  `json:"event_id"`
+		JobID   string `json:"job_id"`
+		Status  string `json:"status"`
+	}
+	request := object{"request_id": testID(90)}
+	job := decode[notification](t, api.request(t, http.MethodPost, path, request, 202).body)
+	api.request(t, http.MethodPost, path, object{"request_id": testID(91)}, 202)
+	api.request(t, http.MethodGet, feed, nil, 204)
+	collection := api.request(t, http.MethodGet, "/v1/research/portfolio-watchlist/collection", nil, 200)
+	registry := decode[struct {
+		IdentityRegistry struct{ SHA256 string } `json:"identity_registry"`
+	}](t, collection.body)
+	worker := api
+	worker.token = strings.Repeat("c", 64)
+	claim := claimInput()
+	claim["analysis_mode"] = "prepared_provider"
+	claim["identity_registry_sha256"] = registry.IdentityRegistry.SHA256
+	var claimed claimedRefresh
+	for range 2 {
+		claimed = claimPortfolioRefresh(t, worker, claim)
+		if claimed.JobID != job.JobID || claimed.Attempt != 1 {
+			t.Fatalf("unexpected lease %+v", claimed.jobLease)
+		}
+	}
+	event := decode[notification](t, api.request(t, http.MethodGet, feed, nil, 200).body)
+	if event.Version != "1.0" || event.ID <= 0 || event.JobID != job.JobID || event.Status != "leased" {
+		t.Fatalf("unexpected start event %+v", event)
+	}
+	completePortfolioRefresh(t, worker, claimed.jobLease, claimed.Request)
+	restarted := start()
+	if replay := decode[notification](t, restarted.request(t, http.MethodGet, feed, nil, 200).body); replay != event {
+		t.Fatalf("pending start after restart = %+v, want %+v", replay, event)
+	}
+	ack := fmt.Sprintf("%s/%d/ack", feed, event.ID)
+	unauthenticated.request(t, http.MethodPost, ack, nil, 401)
+	restarted.request(t, http.MethodPost, ack, nil, 204)
+	restarted.request(t, http.MethodPost, ack, nil, 204)
+	completed := decode[notification](t, restarted.request(t, http.MethodGet, feed, nil, 200).body)
+	if completed.Version != "1.0" || completed.ID <= event.ID || completed.JobID != job.JobID || completed.Status != "completed" {
+		t.Fatalf("unexpected completion event %+v", completed)
+	}
+	report := api.request(t, http.MethodGet, path+"/"+completed.JobID, nil, 200)
+	if !strings.Contains(string(report.body), "NVDA · HOLD") {
+		t.Fatalf("completed job report missing decision: %s", report.body)
+	}
+	restarted.request(t, http.MethodPost, fmt.Sprintf("%s/%d/ack", feed, completed.ID), nil, 204)
+	api.request(t, http.MethodGet, feed, nil, 204)
+}
+
+type claimedRefresh struct {
+	jobLease
+	Request object `json:"request"`
+}
+
+func claimPortfolioRefresh(t *testing.T, worker endpoint, input object) claimedRefresh {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	body := encode(t, input)
+	for {
+		response, err := worker.do(t.Context(), http.MethodPost, jobsPath+"/claim", "application/json", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.status == http.StatusOK {
+			return decode[claimedRefresh](t, response.body)
+		}
+		if response.status != http.StatusNoContent || time.Now().After(deadline) {
+			t.Fatalf("claim portfolio job: HTTP %d %s", response.status, response.body)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func portfolioDispatchBroker(t *testing.T) ([]string, func()) {
+	t.Helper()
+	brokers := os.Getenv("TRADINGBOT_TEST_KAFKA_BROKERS")
+	if brokers == "" {
+		t.Skip("set TRADINGBOT_TEST_KAFKA_BROKERS to run the portfolio dispatch integration")
+	}
+	client, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(brokers, ",")...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	topic := "integration.portfolio-dispatch." + strings.ToLower(rand.Text())
+	return []string{"TRADINGBOT_RESEARCH_KAFKA_BROKERS=" + brokers, "TRADINGBOT_RESEARCH_KAFKA_TOPIC=" + topic}, func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		request := kmsg.NewPtrCreateTopicsRequest()
+		request.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: topic, NumPartitions: 1, ReplicationFactor: 1}}
+		response, err := request.RequestWith(ctx, client)
+		if err != nil || len(response.Topics) != 1 || response.Topics[0].ErrorCode != 0 {
+			t.Fatalf("create portfolio dispatch topic: %+v %v", response, err)
+		}
+	}
+}
+
+func completePortfolioRefresh(t *testing.T, worker endpoint, lease jobLease, request object) {
+	t.Helper()
+	const provider, model = "openai", "fixture-provider"
+	path := jobsPath + "/" + lease.JobID
+	callID := testID(92)
+	worker.request(t, http.MethodPost, path+"/authorize-call",
+		object{"worker_id": workerID, "lease_token": lease.Token, "call_id": callID}, 201)
+	call := object{
+		"run_id": callID, "provider": provider, "model": model, "role": "portfolio_allocator",
+		"status": "completed", "started_at": time.Now().UTC(), "usage_source": "unavailable",
+		"input_tokens": nil, "output_tokens": nil, "cache_read_tokens": nil,
+		"cache_write_tokens": nil, "reasoning_tokens": nil,
+	}
+	worker.request(t, http.MethodPost, path+"/record-call", object{
+		"call_usage_schema_version": "0.2", "worker_id": workerID, "lease_token": lease.Token, "call": call,
+	}, 201)
+
+	now := time.Now().UTC()
+	result := researchResult(t, now, lease.Token)
+	result["result_schema_version"] = "0.4"
+	batch := result["batch"].(object)
+	portfolio := request["portfolio"].(object)
+	batch["portfolio_snapshot_id"], batch["as_of"] = portfolio["snapshot_id"], portfolio["as_of"]
+	reports := map[string]string{
+		"market_report": "Fixture market", "fundamentals_report": "Fixture fundamentals", "news_report": "Fixture news",
+	}
+	result["reports"] = object{"NVDA": reports}
+	hashes := make(map[string]string, len(reports))
+	for field, text := range reports {
+		hashes["NVDA:"+field] = fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+	}
+	batch["evidence_hashes"] = hashes
+	batch["intents"] = batch["intents"].([]any)[1:]
+	result["metadata"] = object{
+		"source_mode": "prepared_archive_research", "alpha_measured": false, "intraday_pit_verified": false,
+		"llm_calls": 1, "input_tokens": 0, "output_tokens": 0, "missing_usage_calls": 1, "usd_cost": nil,
+		"provenance": object{
+			"job_id": lease.JobID, "attempt": lease.Attempt, "policy_version": request["policy_version"],
+			"data_manifest": request["data_manifest"], "identity_registry": request["identity_registry"],
+			"security_bindings": request["security_bindings"], "projected_snapshot_sha256": strings.Repeat("a", 64),
+			"worker_version": "fixture-v1", "upstream_version": "fixture-v1", "upstream_sha": strings.Repeat("b", 40),
+			"config_sha256": strings.Repeat("c", 64), "model_provider": provider, "model_id": model,
+			"archive_source_mode": "local_archive",
+		},
+	}
+	worker.request(t, http.MethodPost, path+"/complete", result, 201)
+	worker.request(t, http.MethodPost, path+"/complete", result, 200)
 }

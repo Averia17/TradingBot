@@ -216,7 +216,7 @@ func researchInputAmount(job ResearchJob, action string, notional *big.Rat) (uin
 			return 0, ErrResearchResultInvalid
 		}
 		raw := researchFloorRaw(new(big.Rat).Quo(notional, usdcUSD), 6)
-		if raw.Sign() <= 0 || !raw.IsUint64() || raw.Uint64() > job.USDC {
+		if raw.Sign() <= 0 || !raw.IsUint64() || raw.Uint64() > job.USDC-job.ReservedUSDC {
 			return 0, ErrResearchResultInvalid
 		}
 		return raw.Uint64(), nil

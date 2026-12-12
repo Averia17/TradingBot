@@ -27,6 +27,8 @@ var errRefreshInputUnavailable = errors.New("portfolio refresh input unavailable
 type portfolioRefreshStore interface {
 	StartPortfolioRefresh(context.Context, string, string, string, *jobs.RefreshInput, time.Duration) (jobs.RefreshJob, error)
 	GetPortfolioRefresh(context.Context, string, string, string) (jobs.Job, jobs.Result, time.Time, error)
+	NextPortfolioNotification(context.Context, string, string) (jobs.PortfolioNotification, error)
+	AckPortfolioNotification(context.Context, string, string, int64) error
 }
 
 // PortfolioRefreshInput is produced from the owner-published archive and
@@ -45,11 +47,12 @@ type PortfolioRefreshInput struct {
 }
 
 type PortfolioRefresher struct {
-	accountID string
-	registry  string
-	maxAge    time.Duration
-	store     portfolioRefreshStore
-	prepare   func(context.Context) (PortfolioRefreshInput, error)
+	accountID   string
+	registry    string
+	archiveRoot string
+	maxAge      time.Duration
+	store       portfolioRefreshStore
+	prepare     func(context.Context) (PortfolioRefreshInput, error)
 }
 
 type portfolioRefreshResponse struct {
@@ -59,13 +62,13 @@ type portfolioRefreshResponse struct {
 	Report        *portfolioResearchReport `json:"report,omitempty"`
 }
 
-func NewPortfolioRefresher(accountID, registry string, maxAge time.Duration, store portfolioRefreshStore,
+func NewPortfolioRefresher(accountID, registry, archiveRoot string, maxAge time.Duration, store portfolioRefreshStore,
 	prepare func(context.Context) (PortfolioRefreshInput, error)) (*PortfolioRefresher, error) {
 	if !jobUUID.MatchString(accountID) || !sha256Hex.MatchString(registry) ||
 		maxAge <= 0 || store == nil || prepare == nil {
 		return nil, errors.New("invalid portfolio research refresh configuration")
 	}
-	return &PortfolioRefresher{accountID, registry, maxAge, store, prepare}, nil
+	return &PortfolioRefresher{accountID, registry, archiveRoot, maxAge, store, prepare}, nil
 }
 
 func (h *PortfolioRefresher) Handler(token string) (http.Handler, error) {
@@ -86,6 +89,8 @@ func (h *PortfolioRefresher) Handler(token string) (http.Handler, error) {
 		h.start(w, r)
 	})
 	mux.HandleFunc("GET "+PortfolioRefreshPath+"/{id}", h.status)
+	mux.HandleFunc("GET "+portfolioNotificationsPath, h.nextNotification)
+	mux.HandleFunc("POST "+portfolioNotificationsPath+"/{event}/ack", h.ackNotification)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare(authorization, []byte(r.Header.Get("Authorization"))) != 1 {
 			writeError(w, http.StatusUnauthorized, "refresh_unauthorized")
@@ -108,7 +113,7 @@ func (h *PortfolioRefresher) start(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		ID string `json:"request_id"`
 	}
-	if contract.Decode(body, nil, &request) != nil || !jobUUID.MatchString(request.ID) {
+	if contract.Decode(body, contract.PortfolioRefreshRequest, &request) != nil {
 		writeError(w, http.StatusBadRequest, "invalid_refresh_request")
 		return
 	}
@@ -215,7 +220,7 @@ func (h *PortfolioRefresher) status(w http.ResponseWriter, r *http.Request) {
 	}
 	response := portfolioRefreshResponse{SchemaVersion: "1.0", Status: job.Status, JobID: job.ID}
 	if job.Status == "completed" {
-		report, err := renderPortfolioRefresh(job, result, mark)
+		report, err := renderPortfolioRefresh(job, result, mark, h.archiveRoot)
 		if err != nil {
 			slog.Warn("portfolio refresh result unavailable", "job_id", job.ID, "error", err)
 			writeError(w, http.StatusServiceUnavailable, "report_unavailable")
@@ -233,7 +238,7 @@ func (h *PortfolioRefresher) status(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Time) (portfolioResearchReport, error) {
+func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Time, archiveRoot string) (portfolioResearchReport, error) {
 	document, err := decodeArchivedResearchResult(job, result)
 	metadata, ok := document.Metadata.(workerResultMetadata)
 	if err != nil || !ok || document.SchemaVersion != providerResultVersion {
@@ -260,7 +265,8 @@ func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Ti
 	analysis := archivedPortfolioResearch{resultDocument: document, metadata: metadata, completedAt: result.CompletedAt}
 	decisions := analysis.portfolioSection()
 	decisions.Title = "Решения по этому анализу"
-	sections := []researchSection{{Title: "Снимок PAPER-портфеля", Text: overview.String()}, decisions}
+	brief := portfolioBrief(analysis.checkedBatch.Intents, readArchivedBrief(archiveRoot, job.ID, result.Payload))
+	sections := []researchSection{brief, {Title: "Снимок PAPER-портфеля", Text: overview.String()}, decisions}
 	for _, symbol := range request.RequestedSymbols {
 		sections = append(sections, analysis.securitySections(symbol)...)
 	}

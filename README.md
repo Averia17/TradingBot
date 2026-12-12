@@ -487,9 +487,19 @@ prod без профиля `live`.
 приложения и поднимает prod с миграциями и проверкой готовности. При каждом
 деплое заново загружаются настройки worker и исполнителя. Данные хранятся
 в именованных томах. `--validate-only` проверяет Compose без сборки и запуска.
-После успешной проверки исполнитель оценивает решение каждый час на
-седьмой минуте UTC и сверяет незавершённое исполнение каждые пять минут,
-начиная со второй минуты часа.
+После успешной проверки исполнитель оценивает решение на седьмой минуте
+каждого открытого часа по календарю базового рынка NYSE Arca. Обычное окно
+идёт с воскресенья 21:00 до пятницы 20:00 по `America/New_York` с паузой
+20:00–21:00 с понедельника по четверг. Планировщик учитывает праздники,
+сокращённые сессии и переход на летнее время. Опубликованные даты в коде
+покрывают 2026–2028 годы. [Расширенные часы NYSE Arca](https://www.nyse.com/trade/equities/extended-hours-trading)
+· [Праздники NYSE](https://www.nyse.com/trade/hours-calendars).
+
+Перед постановкой research-задания исполнитель фиксирует свежий баланс
+кошелька и действующие резервы. Чтение реального кошелька через адаптер и
+команда `--research-portfolio` требуют явного `TRADINGBOT_ENV=prod`.
+Сверка уже отправленных операций работает каждые пять минут, начиная со
+второй минуты часа, включая закрытые сессии.
 
 Тот же пайплайн запускается вручную с основной ветки. По умолчанию выбран
 `build_only`. Для запуска продакшена задайте `TRADINGBOT_PROD_ENV_FILE`
@@ -501,6 +511,14 @@ Runner с меткой `tradingbot-prod` должен иметь Docker Compose 
 [Deploy production](.github/workflows/deploy-production.yml)
 При переносе на отдельную машину перенесите prod-тома и конфигурацию
 вместе с ней. Для нового хоста используется тот же workflow.
+
+#### Автозапуск контейнеров
+
+Docker восстанавливает установленные сервисы с политикой `unless-stopped`
+при старте движка. Примените актуальные Compose-файлы к существующим проектам,
+чтобы политика вступила в силу. Расписание PAPER-анализа поднимается вместе
+с Trading API. Ручное восстановление торгового контура описано в разделе
+[«Остановка и восстановление Jupiter»](#остановка-и-восстановление-jupiter).
 
 #### Режимы торговли Jupiter в Telegram
 
@@ -1487,13 +1505,69 @@ go -C services/trade-events test -mod=readonly -count=1 -v ./tests
 `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF` и `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256`.
 Пути к описанию входов и реестру относительны к корню архива.
 
+Для раннего входа в часовом PAPER-анализе задайте
+`"strategy_profile": "swing_3d_early_entry_v1"` в описании входов
+`TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF`. Этот профиль разрешает `BUY`
+до закрытия сессии или подтверждения внутридневным объёмом, если доступные
+данные дают обоснование для входа и условие отмены. Лимит горизонта для `BUY`
+и `ADD` составляет 72 часа. Сумму paper-заявки проверяет политика счёта.
+Обновите Trading API и research worker перед включением профиля.
+`swing_3d_v1` выбирает обычные правила входа.
+
+Чтобы размер PAPER-покупки ограничивался доступным кэшем, опустите
+`max_order_usd` и `add_only_cash_reserve_bps`, задайте `min_free_cash_usd`
+как `"0"` и выставьте потолки позиции, группы и общей экспозиции в `10000`
+базисных пунктов. Потолок в 100% оставляет проверку финансирования по кэшу.
+Сумма заявки и комиссия должны поместиться в остаток после действующих резервов.
+[Схема политики PAPER](contracts/paper-risk-policy.schema.json).
+
+В production (`TRADINGBOT_ENV=prod`) Trading API ставит анализ в очередь при
+старте и затем в начале каждого часа. Запуски в пределах одного часа используют
+один UUID. Для отдельного PAPER-контура подключите
+[`research-schedule.compose.yaml`](deploy/research/research-schedule.compose.yaml).
+Он включает тот же Go-планировщик через
+`TRADINGBOT_PAPER_RESEARCH_SCHEDULE_ENABLED=true`. Значение `false` выключает
+расписание и сохраняет ручной запуск через `/research`. Для установки нужны
+отдельные токены планировщика и worker из
+[`provider.compose.yaml`](deploy/research/provider.compose.yaml).
+
+Сначала поднимите стек Notifications, чтобы создать Kafka-тему
+`tradingbot.research.portfolio.requested.v1`. Если стек запущен с другим именем
+Compose-проекта, укажите его сеть Kafka в `TRADINGBOT_RESEARCH_KAFKA_NETWORK`
+для стека Trading API. По умолчанию используется `tradingbot-notifications_events`.
+
 ```powershell
+docker compose --env-file .env -f deploy/notifications/compose.yaml -f deploy/notifications/research-report.compose.yaml -f deploy/notifications/research-refresh.compose.yaml up -d --build --wait --force-recreate research-report-gateway notifications
 docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/research/research-refresh.compose.yaml up -d --build --wait trading-api
-docker compose --env-file .env -f deploy/notifications/compose.yaml -f deploy/notifications/research-report.compose.yaml -f deploy/notifications/research-refresh.compose.yaml up -d --build --wait notifications
 ```
 
 Для выполнения `/research` также нужен запущенный research worker с настройкой
 провайдера. [HTTP-контракт списка бумаг](services/trading-api/internal/contract/portfolio-watchlist-http.schema.json).
+
+Запрос запуска требует UUID в поле `request_id`. При повторе запроса используйте
+тот же UUID. Бот привязывает UUID к конкретной команде или нажатию. Trading API
+подтверждает постановку после записи задания и события pgqueue в одной
+транзакции. Kafka consumer подтверждает получение в PostgreSQL, после чего
+worker может взять задание по lease. Повтор доставки возвращает ту же задачу.
+[Контракт запуска и сообщения Kafka](contracts/portfolio-research-dispatch.schema.json).
+
+В начале готового отчёта Telegram показывает решения и по одному короткому
+обоснованию на русском по каждой бумаге. Кнопка «Полный отчёт» открывает
+снимок портфеля, подробные тезисы, данные рынка, отчётность и новости.
+
+Telegram автоматически сообщает о ручном и плановом анализе портфеля и списка
+наблюдения. Первое сообщение приходит, когда worker берёт задание. Второе
+приходит после сохранения результата и содержит краткий анализ с кнопкой
+«Полный отчёт». При ошибке или истечении срока бот сообщает об исходе.
+Подтверждение постановки в очередь остаётся ответом на ручную команду.
+
+Trading API сохраняет события в PostgreSQL вместе с переходами состояния задания.
+Notifications читает их через research-report-gateway с тем же токеном, который
+использует `/research`. После ответа Telegram сервис подтверждает доставку.
+Подтверждённое сообщение может повториться при перезапуске до записи подтверждения
+или при потере ответа Telegram. Обновляйте Trading API, research-report-gateway и
+Notifications вместе. Для новых уведомлений достаточно существующих настроек
+ручного запуска. [HTTP-контракт уведомлений](contracts/portfolio-research-notification.schema.json).
 
 Для обновления архива PAPER используйте режим сборщика с Trading API. Он
 берёт те же привязки тикеров к `security_id`, что и TradingAgents, включая
@@ -1505,9 +1579,29 @@ uv --directory services/research run --offline --frozen python -m tradingbot.pub
 ```
 
 `$archiveRoot` и `$secretFile` задаются абсолютными путями к архиву и тому же
-файлу секрета, который использует Compose. В PAPER-расписании достаточно
-хранить эти пути и адрес API. Изменения списка через Telegram сохраняются в
-PostgreSQL и подхватываются на следующем запуске сборщика.
+файлу секрета, который использует Compose. Для постоянной работы подключите
+[`market-publisher.compose.yaml`](deploy/research/market-publisher.compose.yaml)
+к существующему проекту research поверх `research-refresh.compose.yaml`.
+Контейнер обновляет оба архива при старте и в 55-ю минуту каждого часа UTC.
+PAPER-список берётся из Trading API через внутреннюю сеть Compose. Изменения
+через Telegram подхватываются при следующем сборе.
+
+Помимо архивного каталога `TRADINGBOT_RESEARCH_ARCHIVE_DIR` и секрета
+`TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_SECRET_FILE` укажите следующие параметры.
+
+| Переменная | Значение |
+|---|---|
+| `TRADINGBOT_MARKET_PORTFOLIO_DESCRIPTOR` | Описание production-входов относительно архива |
+| `TRADINGBOT_MARKET_PORTFOLIO_REGISTRY_REF` | Реестр относительно каталога production-описания |
+| `TRADINGBOT_MARKET_PORTFOLIO_REGISTRY_SHA256` | Закреплённый SHA-256 production-реестра |
+| `TRADINGBOT_MARKET_PORTFOLIO_WATCHLIST` | Production-список, пары `SYMBOL=security-id` через запятую |
+| `TRADINGBOT_MARKET_SEC_CONTACT_FILE` | Абсолютный путь к файлу SEC User-Agent |
+
+Добавьте `market-publisher` и `research-worker` к сервисам существующей команды
+Compose `up -d --build --wait`. Используйте `research-schedule.compose.yaml` для
+часовых PAPER-заданий, `provider.compose.yaml` и настроенный провайдер для worker.
+Для сборщика выдайте UID 65532 право записи в общий архив и право чтения двух
+файлов секретов. Автозапуск Go API, сборщика и worker выполняет Docker.
 
 Чтобы по тому же списку регулярно обновлять отчётность и корпоративные
 события SEC EDGAR, добавьте `--sec-capture` с путём к собранному
@@ -1617,6 +1711,20 @@ Trade Events подтверждает приём HTTP `202` после запи�
 `trade-events --requeue-task ID` позволяет восстановить задачу.
 
 ## Ручной research анализ
+
+Чтобы проанализировать торговый кошелёк Coinbase CDP, передайте свежий снимок
+через стандартный ввод. `jupiter-autotrade --research-portfolio` читает
+финализированные остатки настроенного Solana-кошелька через RPC, запрашивает
+действующие резервы у хранилища и переводит USDC в USD по свежей котировке.
+Команда запускается в production с явным `TRADINGBOT_ENV=prod`, настройками
+кошелька и доступом к журналу резервов и котировкам.
+Она возвращает JSON портфеля для исследования. Анализ использует суммы из
+этого снимка и завершится до вызова модели, если снимок отсутствует или устарел.
+Обычный часовой Jupiter-анализ обновляет остаток и резервы при подготовке задания.
+
+```powershell
+jupiter-autotrade --research-portfolio | uv --directory services/research run --frozen tradingbot analyze --portfolio - --symbols NVDA --output runtime/wallet-analysis
+```
 
 Задайте ключ выбранного провайдера в корневом `.env`. С `uv --directory services/research` передайте `--env-file ../../.env` команде `uv run`. [Пример окружения](.env.example). Обновите `snapshot_id` и `as_of` в копии [portfolio-1000.json](services/research/examples/portfolio-1000.json) на действительный snapshot. Цена USDC в примере условно $1.
 

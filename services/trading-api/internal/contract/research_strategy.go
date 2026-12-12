@@ -7,7 +7,10 @@ import (
 
 type ResearchStrategyProfile string
 
-const SwingThreeDayProfile ResearchStrategyProfile = "swing_3d_v1"
+const (
+	SwingThreeDayProfile           ResearchStrategyProfile = "swing_3d_v1"
+	SwingThreeDayEarlyEntryProfile ResearchStrategyProfile = "swing_3d_early_entry_v1"
+)
 
 type AddOnlyCashReserveBPS int
 
@@ -22,17 +25,26 @@ func (bps *AddOnlyCashReserveBPS) UnmarshalJSON(raw []byte) error {
 
 func (p *ResearchStrategyProfile) UnmarshalJSON(raw []byte) error {
 	var name string
-	if json.Unmarshal(raw, &name) != nil || ResearchStrategyProfile(name) != SwingThreeDayProfile {
+	if json.Unmarshal(raw, &name) != nil {
 		return errors.New("unknown research strategy profile")
 	}
-	*p = ResearchStrategyProfile(name)
-	return nil
+	switch profile := ResearchStrategyProfile(name); profile {
+	case SwingThreeDayProfile, SwingThreeDayEarlyEntryProfile:
+		*p = profile
+		return nil
+	default:
+		return errors.New("unknown research strategy profile")
+	}
 }
 
 // AllowsEntries constrains new exposure. A later HOLD can extend a live thesis.
 func (p ResearchStrategyProfile) AllowsEntries(batch Batch) bool {
-	if p != SwingThreeDayProfile {
-		return p == ""
+	switch p {
+	case "":
+		return true
+	case SwingThreeDayProfile, SwingThreeDayEarlyEntryProfile:
+	default:
+		return false
 	}
 	for _, intent := range batch.Intents {
 		if (intent.Action == "BUY" || intent.Action == "ADD") && intent.Horizon.Max > 72 {

@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PAPER risk policy",
+  "$ref": "#/$defs/Policy",
+  "$defs": {
+    "Policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "policy_version",
+        "min_free_cash_usd",
+        "max_position_bps",
+        "max_group_bps",
+        "max_gross_bps",
+        "max_fee_bps",
+        "max_mark_age_seconds",
+        "instruments"
+      ],
+      "properties": {
+        "policy_version": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "max_order_usd": {
+          "$ref": "#/$defs/USD"
+        },
+        "min_free_cash_usd": {
+          "$ref": "#/$defs/USD"
+        },
+        "max_position_bps": {
+          "$ref": "#/$defs/CapBPS"
+        },
+        "max_group_bps": {
+          "$ref": "#/$defs/CapBPS"
+        },
+        "max_gross_bps": {
+          "$ref": "#/$defs/CapBPS"
+        },
+        "max_fee_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "max_execution_cost_bps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000
+        },
+        "max_mark_age_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "max_daily_turnover_usd": {
+          "$ref": "#/$defs/USD"
+        },
+        "block_new_buys_on_unknown": {
+          "type": "boolean"
+        },
+        "instruments": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "instrument",
+              "symbol",
+              "group"
+            ],
+            "properties": {
+              "instrument": {
+                "$ref": "#/$defs/Instrument"
+              },
+              "symbol": {
+                "type": "string",
+                "pattern": "^[A-Z][A-Z0-9.\\-]{0,15}$"
+              },
+              "group": {
+                "$ref": "#/$defs/Identifier"
+              }
+            }
+          }
+        }
+      }
+    },
+    "Identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$"
+    },
+    "CapBPS": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000
+    },
+    "USD": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,29})(?:\\.[0-9]{1,8})?$"
+    },
+    "Instrument": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instrument_id",
+        "registry_version",
+        "decimals"
+      ],
+      "properties": {
+        "instrument_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$"
+        },
+        "registry_version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$"
+        },
+        "decimals": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18
+        }
+      }
+    }
+  }
+}

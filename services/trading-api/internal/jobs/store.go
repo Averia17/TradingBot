@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goware/pgkit/v2"
+	"github.com/goware/pgqueue"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -52,8 +54,15 @@ var portfolioRefreshMigration string
 //go:embed 012_portfolio_watchlist.sql
 var portfolioWatchlistMigration string
 
+//go:embed 013_portfolio_notifications.sql
+var portfolioNotificationsMigration string
+
+//go:embed 014_portfolio_dispatch.sql
+var portfolioDispatchMigration string
+
 type Store struct {
-	pool *pgxpool.Pool
+	pool           *pgxpool.Pool
+	portfolioQueue *pgqueue.Queue
 }
 
 type Job struct {
@@ -97,11 +106,11 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if config.MinConns > config.MaxConns || config.MinIdleConns > config.MaxConns {
 		return nil, errors.New("PostgreSQL minimum pool size exceeds the connection limit")
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, config)
+	db, err := pgkit.ConnectWithPGX("tradingbot-research-jobs", config)
 	if err != nil {
 		return nil, errors.New("configure PostgreSQL connection pool")
 	}
-	store := &Store{pool: pool}
+	store := &Store{pool: db.Conn, portfolioQueue: pgqueue.New(db)}
 	if err := store.migrate(ctx); err != nil {
 		store.Close()
 		return nil, err
@@ -163,11 +172,21 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := tx.QueryRow(ctx, `SELECT coalesce(max(version), 0) FROM research_schema_migrations`).Scan(&version); err != nil {
 		return fmt.Errorf("read research schema version: %w", err)
 	}
+	pgqueueDDL, err := pgqueue.Migrations.ReadFile("migrations/001_create_tasks.sql")
+	if err != nil {
+		return fmt.Errorf("read pgqueue migration: %w", err)
+	}
+	pgqueueUp, _, ok := strings.Cut(string(pgqueueDDL), "-- +goose Down")
+	if !ok {
+		return errors.New("missing pgqueue migration boundary")
+	}
 	migrations := []string{
 		researchJobsMigration, researchLeasesMigration, researchResultsMigration,
 		researchCallBudgetMigration, researchPaperDispatchMigration, researchDailyCallBudgetMigration,
 		researchCalendarMigration, researchCallUsageMigration,
 		researchIdentityRegistryMigration, researchAnalysisModeMigration, portfolioRefreshMigration, portfolioWatchlistMigration,
+		portfolioNotificationsMigration,
+		pgqueueUp + "\n" + portfolioDispatchMigration,
 	}
 	if version < 0 || version > len(migrations) {
 		return fmt.Errorf("unsupported research database schema version %d", version)

@@ -43,7 +43,7 @@ func RefusalReason(err error) (accounts.RiskRefusalReason, bool) {
 
 type Policy struct {
 	Version               string           `json:"policy_version"`
-	MaxOrderUSD           string           `json:"max_order_usd"`
+	MaxOrderUSD           string           `json:"max_order_usd,omitempty"`
 	MinFreeCashUSD        string           `json:"min_free_cash_usd"`
 	MaxPositionBPS        int              `json:"max_position_bps"`
 	MaxGroupBPS           int              `json:"max_group_bps"`
@@ -70,7 +70,8 @@ type Mark struct {
 }
 
 func (p Policy) rules() (map[accounts.Instrument]string, error) {
-	if !idPattern.MatchString(p.Version) || amount(p.MaxOrderUSD) == nil || amount(p.MaxOrderUSD).Sign() <= 0 ||
+	maxOrder := amount(p.MaxOrderUSD)
+	if !idPattern.MatchString(p.Version) || (p.MaxOrderUSD != "" && (maxOrder == nil || maxOrder.Sign() <= 0)) ||
 		amount(p.MinFreeCashUSD) == nil || !validLimit(p.MaxPositionBPS) || !validLimit(p.MaxGroupBPS) ||
 		!validLimit(p.MaxGrossBPS) || !validCostBPS(p.MaxFeeBPS) ||
 		(p.MaxExecutionCostBPS != nil && !validCostBPS(*p.MaxExecutionCostBPS)) ||
@@ -101,6 +102,15 @@ func (p Policy) rules() (map[accounts.Instrument]string, error) {
 func (p Policy) Validate() error {
 	_, err := p.rules()
 	return err
+}
+
+// AllowsOrderNotional applies an owner-specified per-order cap when present.
+func (p Policy) AllowsOrderNotional(notional *big.Rat) bool {
+	if p.MaxOrderUSD == "" {
+		return true
+	}
+	limit := amount(p.MaxOrderUSD)
+	return limit != nil && notional.Cmp(limit) <= 0
 }
 
 func validLimit(bps int) bool   { return bps > 0 && bps <= 10000 }
@@ -158,7 +168,7 @@ func CheckOrder(account accounts.Account, intent paper_sim.Intent, policy Policy
 	}
 	notional := markedValue(units, price, intent.Instrument.Decimals)
 	maxNotional := maxAmount(notional, grossLimit)
-	if maxNotional.Cmp(amount(policy.MaxOrderUSD)) > 0 {
+	if !policy.AllowsOrderNotional(maxNotional) {
 		return limitError{accounts.RiskOrderNotional, "order notional"}
 	}
 	if exceeds(fee, minAmount(notional, grossLimit), policy.MaxFeeBPS) {
@@ -202,6 +212,10 @@ func CheckOrder(account accounts.Account, intent paper_sim.Intent, policy Policy
 		{book.group, policy.MaxGroupBPS, accounts.RiskGroupConcentration, "correlated group concentration"},
 		{book.gross, policy.MaxGrossBPS, accounts.RiskGrossExposure, "portfolio gross exposure"},
 	} {
+		// A 100% ceiling delegates funding to the exact cash check above.
+		if limit.bps == 10000 {
+			continue
+		}
 		if nav.Sign() <= 0 || exceeds(new(big.Rat).Add(limit.exposure, additional), nav, limit.bps) {
 			return limitError{limit.reason, limit.label}
 		}

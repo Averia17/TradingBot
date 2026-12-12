@@ -1,6 +1,7 @@
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -245,7 +246,8 @@ def test_publish_descriptor_changed_err(source, monkeypatch):
 
 
 @pytest.mark.parametrize("changed", [False, True])
-def test_publish_uses_trading_api_collection(source, monkeypatch, changed):
+@pytest.mark.parametrize("compose", [False, True])
+def test_publish_uses_trading_api_collection(source, monkeypatch, changed, compose):
     path, original, registry, _, _ = source
     requested = []
     reads = []
@@ -272,12 +274,21 @@ def test_publish_uses_trading_api_collection(source, monkeypatch, changed):
 
     monkeypatch.setattr(publisher, "capture_market", capture)
     with ThreadingHTTPServer(("127.0.0.1", 0), CollectionEndpoint) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        if compose:
+            origin = "http://trading-api:8080"
+
+            def connect(host, port, *, timeout):
+                assert (host, port) == ("trading-api", 8080)
+                return HTTPConnection("127.0.0.1", server.server_port, timeout=timeout)
+
+            monkeypatch.setattr(publisher, "HTTPConnection", connect)
         worker = Thread(target=server.serve_forever)
         worker.start()
         try:
             result = cli(
                 path.parent, "--archive-root", path.parent, "--watchlist-api",
-                f"http://127.0.0.1:{server.server_port}", "--watchlist-token-file", token,
+                origin, "--watchlist-token-file", token,
                 entrypoint=publisher.main,
             )
         finally:

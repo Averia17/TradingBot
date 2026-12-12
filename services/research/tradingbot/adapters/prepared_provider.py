@@ -295,7 +295,9 @@ def analyze_prepared_provider(
         "max_output_tokens": 1_500 if provider_config.llm_provider == "openai" else 32_000,
     }
     with tracing_context(enabled=False):
-        fingerprint = {"analysis_mode": job.analysis_mode, "config": config}
+        fingerprint = {
+            "analysis_mode": job.analysis_mode, "config": config, "decision_presentation": "ru-brief-v1"
+        }
         if job.strategy_profile is not None:
             fingerprint["strategy_profile"] = job.strategy_profile
         if job.add_only_cash_reserve_bps is not None:
@@ -315,6 +317,7 @@ def analyze_prepared_provider(
             decision = create_decisions(
                 model, reports, job.portfolio, strategy_profile=job.strategy_profile,
                 add_only_cash_reserve_bps=job.add_only_cash_reserve_bps,
+                russian_brief=True,
             )
         budget.require_completed_receipt()
         batch = DecisionBatch.model_validate(

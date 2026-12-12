@@ -1,9 +1,21 @@
 services:
+  portfolio-research-kafka-init:
+    image: confluentinc/cp-kafka:7.4.10@sha256:88c430304d033c4a1f5bb48798461f7aebbf0a492a8116e13cc0a53516eb1749
+    entrypoint: [kafka-topics]
+    command: [--bootstrap-server, 'kafka:9092', --create, --if-not-exists, --topic, tradingbot.research.portfolio.requested.v1, --partitions, '1', --replication-factor, '1']
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks: [events]
+
   notifications:
     environment:
       TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN_FILE: /run/secrets/research_refresh_token
     secrets:
       - research_refresh_token
+    depends_on:
+      portfolio-research-kafka-init:
+        condition: service_completed_successfully
 
 secrets:
   research_refresh_token:

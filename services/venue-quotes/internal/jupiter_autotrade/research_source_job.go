@@ -73,6 +73,7 @@ type ResearchSnapshot struct {
 	Slot           time.Time
 	MarkObservedAt time.Time
 	USDC           uint64
+	ReservedUSDC   uint64
 	NVDAx          uint64
 }
 
@@ -88,6 +89,7 @@ type ResearchJob struct {
 	USDCUSD        string             `json:"usdc_usd"`
 	MarkUSD        string             `json:"nvdax_usd"`
 	USDC           uint64             `json:"usdc_raw,string"`
+	ReservedUSDC   uint64             `json:"reserved_usdc_raw,string,omitempty"`
 	NVDAx          uint64             `json:"nvdax_raw,string"`
 	Request        researchJobRequest `json:"request"`
 }
@@ -136,7 +138,7 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 	mark, markValid := parseResearchPrice(balance.MarkUSD)
 	if !solana_balance.ValidAddress(balance.Owner) || !researchHashPattern.MatchString(balance.SnapshotSHA256) ||
 		asOf.IsZero() || balance.Slot.IsZero() || asOf.Before(balance.Slot) ||
-		!stableValid || !markValid || markAt.IsZero() || markAt.After(asOf) ||
+		!stableValid || !markValid || balance.ReservedUSDC > balance.USDC || markAt.IsZero() || markAt.After(asOf) ||
 		!asOf.Before(markAt.Add(config.MaxMarkAge)) {
 		return ResearchJob{}, errResearchInput
 	}
@@ -146,7 +148,7 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 	}
 	symbol := config.symbol()
 
-	cash := formatResearchDecimal(new(big.Rat).Mul(researchRawUnits(balance.USDC, 6), stableRate), 8)
+	cash, reserved := researchCash(balance.USDC, balance.ReservedUSDC, stableRate)
 	positions := []researchPosition{}
 	if balance.NVDAx > 0 {
 		quantity := researchRawUnits(balance.NVDAx, 8)
@@ -165,12 +167,12 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 	job := ResearchJob{
 		Owner: balance.Owner, SnapshotSHA256: balance.SnapshotSHA256, Slot: balance.Slot.UTC(),
 		ValidUntil: marketUntil.UTC(),
-		USDCUSD:    balance.USDCUSD, MarkUSD: balance.MarkUSD, USDC: balance.USDC, NVDAx: balance.NVDAx,
+		USDCUSD:    balance.USDCUSD, MarkUSD: balance.MarkUSD, USDC: balance.USDC, ReservedUSDC: balance.ReservedUSDC, NVDAx: balance.NVDAx,
 		Request: researchJobRequest{
 			Version: researchJobVersion, AnalysisMode: "prepared_provider", StrategyProfile: researchStrategy,
 			Portfolio: researchPortfolioSnapshot{
 				AsOf: asOf, Currency: "USD", CashAsset: "USDC", Cash: cash,
-				ReservedCash: "0", MaxPositionPct: config.MaxPositionPct, Positions: positions,
+				ReservedCash: reserved, MaxPositionPct: config.MaxPositionPct, Positions: positions,
 			},
 			RequestedSymbols: []string{symbol}, DataManifest: config.DataManifest,
 			PolicyVersion: config.PolicyVersion, MaxLLMCalls: 1, IdentityRegistry: config.IdentityRegistry,
@@ -182,6 +184,16 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 	job.Request.Portfolio.ID = job.snapshotID()
 	job.BindingSHA256 = job.bindingSHA()
 	return job, nil
+}
+
+func researchCash(total, reserved uint64, rate *big.Rat) (string, string) {
+	// Round both total and spendable dollars down. The difference preserves a
+	// conservative spendable limit even when the price has extra precision.
+	gross := researchFloorRaw(new(big.Rat).Mul(researchRawUnits(total, 6), rate), 8)
+	free := researchFloorRaw(new(big.Rat).Mul(researchRawUnits(total-reserved, 6), rate), 8)
+	locked := new(big.Int).Sub(gross, free)
+	return formatResearchDecimal(new(big.Rat).SetFrac(gross, researchPowerTen(8)), 8),
+		formatResearchDecimal(new(big.Rat).SetFrac(locked, researchPowerTen(8)), 8)
 }
 
 // ValidateResearchConfig verifies the owner-published archive and exact xStock

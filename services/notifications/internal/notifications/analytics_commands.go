@@ -35,8 +35,6 @@ type PortfolioCommands struct {
 	nextCache       int
 	researchMu      sync.Mutex
 	researchReports [2]cachedResearch
-	researchWatch   *researchWatch
-	refreshWorkers  sync.WaitGroup
 }
 
 type cachedPortfolio struct {
@@ -94,9 +92,13 @@ type analyticsTelegramUpdate struct {
 // Run holds one long poll for the bot until shutdown. Telegram confirms the
 // previous batch when the next request supplies its offset.
 func (c *PortfolioCommands) Run(ctx context.Context) {
-	defer c.refreshWorkers.Wait()
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	if c.trading != nil {
-		c.refreshWorkers.Go(func() { c.pollTradeReviews(ctx) })
+		workers.Go(func() { c.pollTradeReviews(ctx) })
+	}
+	if c.refreshEnabled() {
+		workers.Go(func() { c.pollResearchNotifications(ctx) })
 	}
 	slog.Info("polling Telegram for owner commands")
 	var offset int64

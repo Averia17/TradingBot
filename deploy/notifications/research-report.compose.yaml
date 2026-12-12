@@ -8,6 +8,7 @@ services:
         target: /etc/nginx/research-report.conf
     networks: [research-commands, research-local-api]
     read_only: true
+    restart: unless-stopped
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

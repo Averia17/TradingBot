@@ -18,6 +18,8 @@ func TestWatchlistCommands(t *testing.T) {
 			t.Error("missing watchlist authorization")
 		}
 		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/research/portfolio-refresh/notifications":
+			w.WriteHeader(http.StatusNoContent)
 		case "GET " + path:
 			fmt.Fprint(w, `{"schema_version":"1.0","status":"ready","revision":0,"securities":[{"symbol":"NVDA","security_id":"nvidia"}]}`)
 		case "GET " + path + "/available":

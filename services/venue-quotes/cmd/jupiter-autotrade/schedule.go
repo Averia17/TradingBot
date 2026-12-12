@@ -38,11 +38,14 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 		reconciliation.Wait()
 	}()
 	reconciliation.Go(func() {
-		runScheduledJob(reconcileCtx, "reconcile", 5*time.Minute, 2*time.Minute, report, func(ctx context.Context) error {
+		nextReconciliation := func(now time.Time) time.Time {
+			return nextScheduledRun(now, 5*time.Minute, 2*time.Minute)
+		}
+		runScheduledJob(reconcileCtx, "reconcile", nextReconciliation, report, func(ctx context.Context) error {
 			return reconcile(ctx, getenv, accountDSN, executionDSN, report)
 		})
 	})
-	for ctx.Err() == nil {
+	for waitForResearchWindow(ctx) {
 		startup, cancel := context.WithTimeout(ctx, time.Minute)
 		err := scheduled(startup, getenv, accountDSN, executionDSN, true, nil, report)
 		cancel()
@@ -82,10 +85,29 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 			}
 		}
 	})
-	runScheduledJob(ctx, "tick", time.Hour, 7*time.Minute, report, func(ctx context.Context) error {
+	runScheduledJob(ctx, "tick", jupiter_autotrade.NextXStocksResearchRun, report, func(ctx context.Context) error {
 		return tickOnce(ctx, getenv, accountDSN, executionDSN, false, report)
 	})
 	return nil
+}
+
+func waitForResearchWindow(ctx context.Context) bool {
+	for ctx.Err() == nil {
+		now := time.Now()
+		if jupiter_autotrade.XStocksResearchOpen(now) {
+			return true
+		}
+		next := jupiter_autotrade.NextXStocksResearchRun(now)
+		if next.IsZero() {
+			slog.Error("scheduled Jupiter research calendar coverage ended")
+			<-ctx.Done()
+			return false
+		}
+		if !waitUntil(ctx, next.Add(-jupiter_autotrade.XStocksResearchOffset)) {
+			return false
+		}
+	}
+	return false
 }
 
 func pollApprovedTrades(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, report alertReporter) error {
@@ -114,6 +136,9 @@ func pollApprovedTrades(ctx context.Context, getenv func(string) string, account
 			return nil
 		case <-ticker.C:
 		}
+		if !jupiter_autotrade.XStocksResearchOpen(time.Now()) {
+			continue
+		}
 		query, cancel := context.WithTimeout(ctx, 2*time.Second)
 		review, err := control.Approved(query)
 		cancel()
@@ -130,15 +155,16 @@ func pollApprovedTrades(ctx context.Context, getenv func(string) string, account
 	}
 }
 
-func runScheduledJob(ctx context.Context, name string, interval, offset time.Duration, report alertReporter, job func(context.Context) error) {
+func runScheduledJob(ctx context.Context, name string, nextRun func(time.Time) time.Time, report alertReporter, job func(context.Context) error) {
 	for ctx.Err() == nil {
-		next := nextScheduledRun(time.Now(), interval, offset)
-		timer := time.NewTimer(time.Until(next))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		next := nextRun(time.Now())
+		if next.IsZero() {
+			slog.Error("scheduled Jupiter operation has no future calendar slot", "operation", name)
+			<-ctx.Done()
 			return
-		case <-timer.C:
+		}
+		if !waitUntil(ctx, next) {
+			return
 		}
 		// Skip a missed occurrence after suspension or a clock adjustment.
 		if ctx.Err() != nil || !time.Now().Truncate(time.Minute).Equal(next) {
@@ -149,6 +175,17 @@ func runScheduledJob(ctx context.Context, name string, interval, offset time.Dur
 			slog.Error("scheduled Jupiter operation failed", "operation", name, "error", err)
 			report(ctx, name+"_failed", alertSlot(next))
 		}
+	}
+}
+
+func waitUntil(ctx context.Context, at time.Time) bool {
+	timer := time.NewTimer(time.Until(at))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 

@@ -8,7 +8,7 @@
     "Policy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["policy_version", "max_order_usd", "min_free_cash_usd", "max_position_bps", "max_group_bps", "max_gross_bps", "max_fee_bps", "max_mark_age_seconds", "instruments"],
+      "required": ["policy_version", "min_free_cash_usd", "max_position_bps", "max_group_bps", "max_gross_bps", "max_fee_bps", "max_mark_age_seconds", "instruments"],
       "properties": {
         "policy_version": {"$ref": "#/$defs/Identifier"},
         "max_order_usd": {"$ref": "paper-account.schema.json#/$defs/USD"},

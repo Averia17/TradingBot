@@ -117,7 +117,8 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, allo
 		if store == nil {
 			return errors.New("Telegram research requires research job storage")
 		}
-		report, err := trading_api.NewPortfolioResearchHandler(reportAccount, identityRegistrySHA256, store, paper)
+		report, err := trading_api.NewPortfolioResearchHandler(reportAccount, identityRegistrySHA256,
+			os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_ARCHIVE_ROOT"), store, paper)
 		if err != nil {
 			return err
 		}
@@ -133,7 +134,7 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, allo
 		}
 		mux.Handle(trading_api.PortfolioResearchPath, report)
 	}
-	schedule, err := configurePortfolioRefresh(mux, reportAccount, identityRegistrySHA256, maxResearchAge, store, paper)
+	runPortfolioResearch, err := configurePortfolioRefresh(mux, reportAccount, identityRegistrySHA256, maxResearchAge, store, paper, production)
 	if err != nil {
 		return err
 	}
@@ -151,8 +152,8 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, allo
 		MaxHeaderBytes:    8 * 1024,
 	}
 	slog.Info("trading API listening", "address", listener.Addr())
-	if schedule != nil {
-		scheduleCtx, cancel := context.WithCancel(ctx)
+	if runPortfolioResearch != nil {
+		researchCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		defer func() {
 			cancel()
@@ -160,7 +161,7 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, allo
 		}()
 		go func() {
 			defer close(done)
-			schedule(scheduleCtx)
+			runPortfolioResearch(researchCtx)
 		}()
 	}
 	served := make(chan error, 1)

@@ -54,8 +54,11 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 	case "--health":
 		return scheduleHealth()
 	case "--serve-signer-health":
+		if getenv(jupiter.EnvironmentEnv) != "prod" {
+			return errors.New("Coinbase signer readiness requires TRADINGBOT_ENV=prod")
+		}
 		return serveSignerHealth(ctx, getenv)
-	case "--tick", "--check", "--migrate", "--reconcile", "--serve":
+	case "--tick", "--check", "--migrate", "--reconcile", "--serve", "--research-portfolio":
 	default:
 		return usageError()
 	}
@@ -75,6 +78,12 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 		jupiter_signer_runtime.HasCDPCredentials(getenv) {
 		return errors.New("autotrade scheduler cannot receive wallet or approval signing configuration")
 	}
+	if command == "--research-portfolio" {
+		if getenv(jupiter.EnvironmentEnv) != "prod" {
+			return errors.New("wallet research requires TRADINGBOT_ENV=prod")
+		}
+		return writeWalletResearchPortfolio(ctx, getenv, os.Stdout)
+	}
 	defaults, err := jupiter_autotrade.InitialTradeMode(getenv)
 	if err != nil {
 		return err
@@ -83,6 +92,9 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 		getenv(accountDBEnv) == "" && getenv(accountDBEnv+"_FILE") == "" {
 		slog.Info("scheduled Jupiter trading disabled")
 		return nil
+	}
+	if command != "--migrate" && getenv(jupiter.EnvironmentEnv) != "prod" {
+		return errors.New("Jupiter wallet operations require TRADINGBOT_ENV=prod")
 	}
 	accountDSN, err := secret_file.DatabaseURL(getenv, accountDBEnv)
 	if err != nil {
@@ -122,7 +134,7 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS]")
+	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS]")
 }
 
 func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, report alertReporter) error {
@@ -132,6 +144,10 @@ func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, execu
 }
 
 func scheduled(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, approved *jupiter_autotrade.Review, report alertReporter) error {
+	if !checkOnly && !jupiter_autotrade.XStocksResearchOpen(time.Now()) {
+		slog.Info("scheduled Jupiter research skipped", "status", "market_closed")
+		return nil
+	}
 	policy, err := jupiter_signer_runtime.ReadOwnerPolicy(getenv)
 	if err != nil || !policy.AllowsAutomation() {
 		return errors.New("an active owner-signed automation policy is required")
@@ -230,13 +246,13 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		slot = approved.Trade.Slot
 	}
 	scope := config.portfolioMints()
-	selector := func(ctx context.Context) (jupiter_autotrade.Wallet, error) {
-		if len(scope) == 0 {
-			return jupiter_autotrade.ReadWallet(ctx, chain)
-		}
-		snapshot, err := chain.Balances(ctx, true)
+	selector := func(ctx context.Context, fresh bool) (jupiter_autotrade.Wallet, error) {
+		snapshot, err := chain.Balances(ctx, fresh)
 		if err != nil {
 			return jupiter_autotrade.Wallet{}, err
+		}
+		if len(scope) == 0 {
+			return jupiter_autotrade.WalletFromSnapshot(snapshot)
 		}
 		return jupiter_autotrade.SelectWallet(snapshot, scope, slot)
 	}
@@ -252,7 +268,7 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		if err := signer.Check(ctx); err != nil {
 			return err
 		}
-		wallet, err := selector(ctx)
+		wallet, err := selector(ctx, true)
 		if err != nil || wallet.SOL == 0 || (wallet.USDC == 0 && wallet.NVDAx == 0) {
 			return errors.New("the trading wallet needs finalized canonical accounts and funds")
 		}
@@ -274,7 +290,7 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		}
 		return err
 	}
-	wallet, err := selector(ctx)
+	wallet, err := selector(ctx, true)
 	if errors.Is(err, jupiter_autotrade.ErrWalletNotReady) {
 		slog.Info("scheduled Jupiter trading occurrence", "utc_slot", slot, "status", "unfunded_or_uninitialized")
 		report(ctx, "wallet_unfunded_or_uninitialized", alertSlot(slot))
@@ -295,8 +311,12 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
+	firstRead := true
 	readWallet := func(ctx context.Context) (jupiter_autotrade.Wallet, error) {
-		fresh, err := selector(ctx)
+		// Reuse the slot's snapshot while the adapter still considers it fresh.
+		// The post-research check always fetches current on-chain balances.
+		fresh, err := selector(ctx, !firstRead)
+		firstRead = false
 		if err == nil && fresh.AssetMint != wallet.AssetMint {
 			return jupiter_autotrade.Wallet{}, jupiter_autotrade.ErrWalletNotReady
 		}
@@ -307,7 +327,7 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		if err := readMarketReference(research.ArchiveRoot, config.MarketInputRef, &research); err != nil {
 			return jupiter_autotrade.Signal{}, err
 		}
-		return evaluate(source, market, research)(ctx, slot, wallet)
+		return evaluate(source, market, accounts, research)(ctx, slot, wallet)
 	}
 	runner, err := jupiter_autotrade.NewRunner(policy.Owner(), readWallet, evaluateWallet, journal, executor)
 	if err != nil {

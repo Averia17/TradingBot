@@ -13,8 +13,12 @@ import (
 
 func TestHelpCommand(t *testing.T) {
 	t.Run("all_features", func(t *testing.T) {
-		backend := testServer(t, func(w http.ResponseWriter, _ *http.Request) {
-			t.Error("help must not call a backend")
+		backend := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/v1/research/portfolio-refresh/notifications" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			t.Errorf("help called an unexpected backend endpoint: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
 		})
 		bot, stub := telegramCommands(t)
@@ -162,7 +166,8 @@ func TestResearchArchive(t *testing.T) {
 			}
 			reads.Add(1)
 			fmt.Fprintf(w, `{"schema_version":"1.0","status":"ready","report_id":%q,"as_of":"2026-10-19T20:00:00Z",
-				"sections":[{"title":"Портфель","text":"Анализ позиций"},
+				"sections":[{"title":"Краткий анализ","text":"AAPL · HOLD\nОтскок пока не подтверждён."},
+				{"title":"Портфель","text":"Анализ позиций"},
 				{"title":"AAPL","text":"Инструментальный тезис"}]}`, strings.Repeat("a", 64))
 		})
 		bot, stub := telegramCommands(t)
@@ -173,13 +178,18 @@ func TestResearchArchive(t *testing.T) {
 		stub.click(2, ownerID+1, button)
 		stub.click(3, ownerID, button)
 		first := reply(t, ctx, stub)
-		if !first.Preview.Disabled || !strings.Contains(first.Text, "Анализ позиций") {
+		if !first.Preview.Disabled || !strings.Contains(first.Text, "Отскок пока не подтверждён") ||
+			strings.Contains(first.Text, "Анализ позиций") {
 			t.Fatalf("invalid first page: %q", first.Text)
 		}
-		stub.click(4, ownerID, findButton(t, first, "Дальше"))
+		stub.click(4, ownerID, findButton(t, first, "Полный отчёт"))
 		second := reply(t, ctx, stub)
-		if !strings.Contains(second.Text, "Инструментальный тезис") || reads.Load() != 1 || stub.clicks.Load() != 2 {
+		if !strings.Contains(second.Text, "Анализ позиций") || reads.Load() != 1 || stub.clicks.Load() != 2 {
 			t.Fatalf("invalid paged archive response: %q, reads=%d, callbacks=%d", second.Text, reads.Load(), stub.clicks.Load())
+		}
+		stub.click(5, ownerID, findButton(t, second, "Дальше"))
+		if details := reply(t, ctx, stub); !strings.Contains(details.Text, "Инструментальный тезис") {
+			t.Fatalf("missing full report details: %q", details.Text)
 		}
 	})
 	for _, tc := range []struct{ name, body, text string }{
@@ -201,7 +211,8 @@ func TestResearchArchive(t *testing.T) {
 func TestResearchRefreshSuccess(t *testing.T) {
 	const jobID = "9a7e35e4-7fae-40be-9d96-c586cb95bad2"
 	token := strings.Repeat("a", 64)
-	var starts, reads atomic.Int32
+	var starts, reads, acked atomic.Int32
+	var deliver atomic.Bool
 	research := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/research/portfolio-report" {
 			fmt.Fprint(w, `{"schema_version":"1.0","status":"not_available"}`)
@@ -211,6 +222,20 @@ func TestResearchRefreshSuccess(t *testing.T) {
 			t.Error("missing refresh authorization")
 		}
 		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/research/portfolio-refresh/notifications":
+			if !deliver.Load() || acked.Load() == 2 {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			status := "leased"
+			if acked.Load() == 1 {
+				status = "completed"
+			}
+			fmt.Fprintf(w, `{"schema_version":"1.0","event_id":%d,"status":%q,"job_id":%q}`, acked.Load()+1, status, jobID)
+		case "POST /v1/research/portfolio-refresh/notifications/1/ack",
+			"POST /v1/research/portfolio-refresh/notifications/2/ack":
+			acked.Add(1)
+			w.WriteHeader(http.StatusNoContent)
 		case "POST /v1/research/portfolio-refresh":
 			starts.Add(1)
 			var body struct {
@@ -225,7 +250,8 @@ func TestResearchRefreshSuccess(t *testing.T) {
 			reads.Add(1)
 			fmt.Fprintf(w, `{"schema_version":"1.0","status":"completed","job_id":%q,
 				"report":{"schema_version":"1.0","status":"ready","report_id":%q,"as_of":"2026-10-19T20:00:00Z",
-				"sections":[{"title":"Портфель","text":"Анализ завершённого задания"}]}}`, jobID, strings.Repeat("a", 64))
+				"sections":[{"title":"Краткий анализ","text":"AMZN · BUY\nЦена закрепилась выше уровня входа."},
+				{"title":"Портфель","text":"Анализ завершённого задания"}]}}`, jobID, strings.Repeat("a", 64))
 		default:
 			t.Errorf("unexpected research request %s %s", r.Method, r.URL)
 			w.WriteHeader(http.StatusNotFound)
@@ -243,10 +269,20 @@ func TestResearchRefreshSuccess(t *testing.T) {
 	if message := reply(t, ctx, stub); !strings.Contains(message.Text, "в очереди") {
 		t.Fatalf("unexpected queued reply: %q", message.Text)
 	}
-	if message := reply(t, ctx, stub); !strings.Contains(message.Text, "Анализ завершённого задания") ||
-		starts.Load() != 1 || reads.Load() != 1 {
-		t.Fatalf("unexpected completion: %q, starts=%d, reads=%d", message.Text, starts.Load(), reads.Load())
+	deliver.Store(true)
+	if message := reply(t, ctx, stub); !strings.Contains(message.Text, "Начался новый анализ") {
+		t.Fatalf("unexpected start notification: %q", message.Text)
 	}
+	summary := reply(t, ctx, stub)
+	if !strings.Contains(summary.Text, "Анализ TradingAgents завершён") ||
+		!strings.Contains(summary.Text, "Цена закрепилась выше уровня входа") || starts.Load() != 1 || reads.Load() != 1 {
+		t.Fatalf("unexpected completion: %q, starts=%d, reads=%d", summary.Text, starts.Load(), reads.Load())
+	}
+	stub.click(4, ownerID, findButton(t, summary, "Полный отчёт"))
+	if details := reply(t, ctx, stub); !strings.Contains(details.Text, "Анализ завершённого задания") {
+		t.Fatalf("missing full completion report: %q", details.Text)
+	}
+	waitFor(t, ctx, func() bool { return acked.Load() == 2 })
 }
 
 func TestResearchRefreshRefusal(t *testing.T) {
@@ -261,6 +297,10 @@ func TestResearchRefreshRefusal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			research := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/v1/research/portfolio-refresh/notifications" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
 				if r.Method != http.MethodPost || r.URL.Path != "/v1/research/portfolio-refresh" {
 					t.Errorf("unexpected refresh request %s %s", r.Method, r.URL)
 				}

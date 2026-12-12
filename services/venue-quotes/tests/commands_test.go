@@ -58,6 +58,8 @@ func TestAdapterCommand_ConfigurationError(t *testing.T) {
 		{"wallet_seed", []string{jupiter_signing.WalletSeedEnv + "=synthetic-secret-marker"}, "belongs in the dedicated signer process"},
 		{"approval_seed", []string{jupiter_signing.ApprovalSeedEnv + "=synthetic-secret-marker"}, "belongs in the dedicated signer process"},
 		{"empty_wallet", []string{"TRADINGBOT_JUPITER_ENABLE_PREPARE=true"}, "TRADINGBOT_JUPITER_WALLET is required"},
+		{"wallet_rpc_outside_production", []string{"TRADINGBOT_JUPITER_WALLET=" + solana.NewWallet().PublicKey().String(),
+			"TRADINGBOT_SOLANA_RPC_URL=http://127.0.0.1:1"}, "wallet balance API requires TRADINGBOT_ENV=prod"},
 		{"invalid_prepare_flag", []string{"TRADINGBOT_JUPITER_ENABLE_PREPARE=1"}, "TRADINGBOT_JUPITER_ENABLE_PREPARE must be true or false"},
 		{"missing_execute_credentials", []string{"TRADINGBOT_JUPITER_ENABLE_EXECUTE=true"}, "Jupiter execution requires RPC"},
 	} {
@@ -88,6 +90,12 @@ func TestAutotradeCommand_Disabled(t *testing.T) {
 		output, err := runCommand(t, binary, []string{"TRADINGBOT_ENV=production"}, "--tick")
 		if err == nil || !strings.Contains(string(output), "TRADINGBOT_ENV must be dev or prod") {
 			t.Fatalf("invalid environment output = %s, error = %v", output, err)
+		}
+	})
+	t.Run("research_wallet_requires_explicit_production", func(t *testing.T) {
+		output, err := runCommand(t, binary, nil, "--research-portfolio")
+		if err == nil || !strings.Contains(string(output), "wallet research requires TRADINGBOT_ENV=prod") {
+			t.Fatalf("research portfolio output = %s, error = %v", output, err)
 		}
 	})
 }

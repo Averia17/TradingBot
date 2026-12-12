@@ -1,0 +1,70 @@
+services:
+  postgres:
+    restart: unless-stopped
+
+  accounts-postgres:
+    restart: unless-stopped
+
+  trading-api-accounts:
+    restart: unless-stopped
+
+  trading-api:
+    restart: unless-stopped
+    networks: [market-collection]
+    depends_on:
+      trading-api-accounts:
+        condition: service_healthy
+
+  research-worker:
+    restart: unless-stopped
+
+  market-publisher:
+    image: tradingbot-market-publisher:local
+    build:
+      context: ../../services/research
+      target: market-publisher
+      additional_contexts:
+        trading-api-src: ../../services/trading-api
+      args:
+        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
+    command:
+      - --archive-root
+      - /archive
+      - --watchlist-token-file
+      - /run/secrets/research_refresh_token
+      - --portfolio-descriptor
+      - ${TRADINGBOT_MARKET_PORTFOLIO_DESCRIPTOR:?set the production descriptor relative to the archive}
+      - --portfolio-registry-ref
+      - ${TRADINGBOT_MARKET_PORTFOLIO_REGISTRY_REF:?set the pinned production registry path}
+      - --portfolio-registry-sha256
+      - ${TRADINGBOT_MARKET_PORTFOLIO_REGISTRY_SHA256:?set the pinned production registry SHA-256}
+      - --portfolio-watchlist
+      - ${TRADINGBOT_MARKET_PORTFOLIO_WATCHLIST:?set the production SYMBOL=security-id pairs}
+      - --sec-contact-file
+      - /run/secrets/sec_contact
+    depends_on:
+      trading-api:
+        condition: service_healthy
+    networks: [market-collection, market-egress]
+    secrets: [research_refresh_token, sec_contact]
+    volumes:
+      - type: bind
+        source: ${TRADINGBOT_RESEARCH_ARCHIVE_DIR:?set the shared research archive}
+        target: /archive
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: unless-stopped
+
+networks:
+  market-collection:
+    internal: true
+  market-egress: {}
+
+secrets:
+  sec_contact:
+    file: ${TRADINGBOT_MARKET_SEC_CONTACT_FILE:?set the SEC User-Agent file}

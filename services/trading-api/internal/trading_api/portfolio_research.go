@@ -47,7 +47,7 @@ type researchSection struct {
 
 // NewPortfolioResearchHandler exposes only the configured PAPER account and
 // watchlist. The caller cannot supply an account, change the universe or run jobs.
-func NewPortfolioResearchHandler(accountID, registrySHA string, store portfolioResearchStore,
+func NewPortfolioResearchHandler(accountID, registrySHA, archiveRoot string, store portfolioResearchStore,
 	ledger reportAccountReader) (http.Handler, error) {
 	if !jobUUID.MatchString(accountID) || !sha256Hex.MatchString(registrySHA) || store == nil || ledger == nil {
 		return nil, errors.New("Telegram research requires a paper account UUID, pinned identity registry, jobs storage and Accounts")
@@ -72,7 +72,7 @@ func NewPortfolioResearchHandler(accountID, registrySHA string, store portfolioR
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		if err := servePortfolioResearch(ctx, w, accountID, registrySHA, store, ledger); err != nil {
+		if err := servePortfolioResearch(ctx, w, accountID, registrySHA, archiveRoot, store, ledger); err != nil {
 			slog.Warn("portfolio research report unavailable", "error", err)
 			writeError(w, http.StatusServiceUnavailable, "report_unavailable")
 		}
@@ -105,7 +105,7 @@ func ParsePortfolioResearchWatchlist(watchlist string) ([]jobs.WatchSecurity, er
 	return targets, nil
 }
 
-func servePortfolioResearch(ctx context.Context, w http.ResponseWriter, accountID, registrySHA string,
+func servePortfolioResearch(ctx context.Context, w http.ResponseWriter, accountID, registrySHA, archiveRoot string,
 	store portfolioResearchStore, ledger reportAccountReader) error {
 	watch, err := store.PortfolioWatchlist(ctx, accountID)
 	if err != nil {
@@ -145,7 +145,7 @@ func servePortfolioResearch(ctx context.Context, w http.ResponseWriter, accountI
 		if !CheckArchivedIdentityRequest(refresh.Job, registrySHA) {
 			return errors.New("archived refresh identity mismatch")
 		}
-		report, err = renderPortfolioRefresh(refresh.Job, refresh.Result, refresh.MarketAsOf)
+		report, err = renderPortfolioRefresh(refresh.Job, refresh.Result, refresh.MarketAsOf, archiveRoot)
 		if err != nil {
 			return err
 		}
@@ -153,7 +153,7 @@ func servePortfolioResearch(ctx context.Context, w http.ResponseWriter, accountI
 			return errors.New("archived refresh report snapshot mismatch")
 		}
 	} else {
-		report, err = buildPortfolioResearchReport(account, registrySHA, targets, saved, latest)
+		report, err = buildPortfolioResearchReport(account, registrySHA, archiveRoot, targets, saved, latest)
 		if err != nil {
 			return err
 		}
@@ -229,9 +229,9 @@ func parseArchivedPortfolioResearch(accountID, registrySHA string, receipt *jobs
 	return archivedPortfolioResearch{document, metadata, dispatch.Identity.Bindings, receipt.Result.CompletedAt}, nil
 }
 
-func buildPortfolioResearchReport(account accounts.Account, registrySHA string, targets []jobs.ReportTarget,
+func buildPortfolioResearchReport(account accounts.Account, registrySHA, archiveRoot string, targets []jobs.ReportTarget,
 	saved jobs.PortfolioResearch, latest archivedPortfolioResearch) (portfolioResearchReport, error) {
-	sections := make([]researchSection, 2, 2+4*len(targets))
+	sections := make([]researchSection, 3, 3+4*len(targets))
 	var overview strings.Builder
 	fmt.Fprintf(&overview, "Версия счёта %d\nКэш %s USD, в резерве %s USD\n", account.Version, account.CashUSD, account.ReservedCashUSD)
 	if len(account.Positions) == 0 {
@@ -271,8 +271,10 @@ func buildPortfolioResearchReport(account accounts.Account, registrySHA string, 
 			added[key] = true
 		}
 	}
-	sections[0] = researchSection{Title: "Портфель PAPER", Text: strings.TrimSpace(overview.String())}
-	sections[1] = latest.portfolioSection()
+	sections[0] = portfolioBrief(latest.checkedBatch.Intents,
+		readArchivedBrief(archiveRoot, saved.Latest.Job.ID, saved.Latest.Result.Payload))
+	sections[1] = researchSection{Title: "Портфель PAPER", Text: strings.TrimSpace(overview.String())}
+	sections[2] = latest.portfolioSection()
 	asOf := latest.checkedBatch.AsOf.UTC()
 	return portfolioResearchReport{SchemaVersion: portfolioReportVersion, Status: "ready", AsOf: &asOf, Sections: sections}, nil
 }

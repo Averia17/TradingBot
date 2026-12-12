@@ -138,6 +138,7 @@ func claimNext(ctx context.Context, tx pgx.Tx, workerID, claimID string, maxSnap
 		LEFT JOIN research_job_attempts a ON a.job_id = j.id AND a.attempt = j.attempt_count
 		WHERE j.identity_registry_sha256 = $1 AND j.analysis_mode = $2
 			AND (j.status = 'queued' OR (j.status = 'leased' AND a.expires_at <= statement_timestamp()))
+			AND NOT EXISTS (SELECT 1 FROM research_portfolio_dispatch d WHERE d.job_id = j.id AND d.received_at IS NULL)
 		ORDER BY j.created_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`, scope.registrySHA, scope.mode).Scan(&job.id, &job.status, &job.attempt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Lease{}, pgx.ErrNoRows

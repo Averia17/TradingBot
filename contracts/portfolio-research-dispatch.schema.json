@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Portfolio research dispatch",
+  "oneOf": [
+    {"$ref": "#/$defs/RefreshRequest"},
+    {"$ref": "#/$defs/Dispatch"}
+  ],
+  "$defs": {
+    "UUID": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+      "not": {"const": "00000000-0000-0000-0000-000000000000"}
+    },
+    "RefreshRequest": {
+      "description": "POST /v1/research/portfolio-refresh. Reuse the same request_id when retrying the same request.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request_id"],
+      "properties": {"request_id": {"$ref": "#/$defs/UUID"}}
+    },
+    "Dispatch": {
+      "description": "Kafka topic tradingbot.research.portfolio.requested.v1. The Kafka key is request_id.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "request_id", "job_id", "account_id"],
+      "properties": {
+        "schema_version": {"const": "1.0"},
+        "request_id": {"$ref": "#/$defs/UUID"},
+        "job_id": {"$ref": "#/$defs/UUID"},
+        "account_id": {"$ref": "#/$defs/UUID"}
+      }
+    }
+  }
+}

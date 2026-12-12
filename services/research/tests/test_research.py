@@ -1,4 +1,6 @@
 import json
+from datetime import UTC, datetime, timedelta
+from io import StringIO
 
 import pytest
 from mocks import model_config
@@ -15,6 +17,41 @@ def test_analyze_success(tmp_path, model_server):
     assert batch["intents"][0]["decision_id"] != batch["run_id"]
     assert json.loads(usage.read_bytes())["llm_calls"] == 2
     assert len(requests) == 2
+
+
+def test_analyze_with_fresh_wallet_snapshot_from_stdin(tmp_path, model_server, monkeypatch):
+    url, answers, requests = model_server
+    answers.extend(("Synthetic TSLA issuer report.", json.dumps(proposals(notional_usd="25"))))
+    portfolio = json.loads((SERVICE / "examples/portfolio-1000.json").read_bytes())
+    portfolio.update(
+        as_of=datetime.now(UTC).isoformat(), cash_usd="89.776119", reserved_cash_usd="10", max_position_pct="1",
+    )
+    monkeypatch.setattr("sys.stdin", StringIO(json.dumps(portfolio)))
+    result = cli(
+        tmp_path, "analyze", "--portfolio", "-", "--symbols", "TSLA", "--max-calls", "2",
+        "--config", model_config(tmp_path, url), "--output", tmp_path / "wallet-analysis",
+        TRADINGAGENTS_MODEL_API_KEY="fixture-model-key",
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    assert len(requests) == 2
+    saved = json.loads((tmp_path / "wallet-analysis" / "portfolio.json").read_bytes())
+    assert saved["cash_usd"] == "89.776119"
+    assert saved["reserved_cash_usd"] == "10"
+
+
+def test_analyze_rejects_stale_wallet_snapshot_before_model_call(tmp_path, model_server, monkeypatch):
+    url, _, requests = model_server
+    portfolio = json.loads((SERVICE / "examples/portfolio-1000.json").read_bytes())
+    portfolio["as_of"] = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    monkeypatch.setattr("sys.stdin", StringIO(json.dumps(portfolio)))
+    result = cli(
+        tmp_path, "analyze", "--portfolio", "-", "--symbols", "TSLA",
+        "--config", model_config(tmp_path, url), "--output", tmp_path / "wallet-analysis",
+        TRADINGAGENTS_MODEL_API_KEY="fixture-model-key",
+    )
+    assert result.returncode == 2
+    assert b"wallet portfolio snapshot is stale" in result.stderr
+    assert not requests
 
 
 @pytest.mark.parametrize(

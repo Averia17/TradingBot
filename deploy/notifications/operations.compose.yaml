@@ -1,4 +1,7 @@
 services:
+  kafka:
+    restart: unless-stopped
+
   operations-kafka-init:
     image: confluentinc/cp-kafka:7.4.10@sha256:88c430304d033c4a1f5bb48798461f7aebbf0a492a8116e13cc0a53516eb1749
     entrypoint: [kafka-topics]

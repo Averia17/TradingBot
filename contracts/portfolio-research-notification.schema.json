@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Portfolio research notification",
+  "description": "GET /v1/research/portfolio-refresh/notifications returns the oldest pending event or HTTP 204. POST /v1/research/portfolio-refresh/notifications/{event_id}/ack acknowledges it with an empty body and returns HTTP 204. Both routes require the portfolio refresh bearer token and use its configured PAPER account and registry.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "event_id", "job_id", "status"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "event_id": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+    "job_id": {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
+    "status": {"enum": ["leased", "completed", "failed", "expired"]}
+  }
+}

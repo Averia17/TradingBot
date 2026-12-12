@@ -12,14 +12,11 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 )
 
 const (
 	researchRefreshPath     = "/v1/research/portfolio-refresh"
 	researchRefreshCallback = "research:refresh"
-	researchRefreshPoll     = 8 * time.Second
-	researchRefreshWatch    = 15 * time.Minute
 )
 
 var (
@@ -37,18 +34,12 @@ type researchRefreshJob struct {
 	Report        *researchReport `json:"-"`
 }
 
-type researchWatch struct {
-	jobID  string
-	cancel context.CancelFunc
-}
-
 // ConfigureResearchRefresh enables owner-initiated research before Run starts.
 func (c *PortfolioCommands) ConfigureResearchRefresh(token string) error {
 	if c.research == nil || !lowerHexDigest.MatchString(token) {
 		return errors.New("Telegram research refresh requires a research origin and a 64-character lowercase hexadecimal token")
 	}
 	c.research.refreshToken = token
-	c.research.refreshPollEvery = researchRefreshPoll
 	return nil
 }
 
@@ -91,25 +82,15 @@ func (c *PortfolioCommands) startResearch(ctx context.Context, event string) err
 	if job.Status == "completed" {
 		return c.sendResearchJobStatus(ctx, job.ID)
 	}
-	replyErr := c.sendRefreshJob(ctx, job)
-	if job.pending() {
-		c.watchResearchJob(ctx, job.ID)
-	}
-	return replyErr
+	return c.sendRefreshJob(ctx, job)
 }
 
-func (c *researchClient) requestRefresh(ctx context.Context, method, jobID, requestID string) (researchRefreshJob, error) {
+func (c *researchClient) refreshRequest(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
 	endpoint := c.endpoint
-	endpoint.Path = researchRefreshPath
-	var body io.Reader
-	if jobID != "" {
-		endpoint.Path += "/" + jobID
-	} else {
-		body = strings.NewReader(fmt.Sprintf(`{"request_id":%q}`, requestID))
-	}
+	endpoint.Path = path
 	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), body)
 	if err != nil {
-		return researchRefreshJob{}, errors.New("cannot build TradingAgents refresh request")
+		return nil, errors.New("cannot build TradingAgents refresh request")
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.refreshToken)
@@ -118,7 +99,22 @@ func (c *researchClient) requestRefresh(ctx context.Context, method, jobID, requ
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return researchRefreshJob{}, errors.New("TradingAgents refresh transport failed")
+		return nil, errors.New("TradingAgents refresh transport failed")
+	}
+	return resp, nil
+}
+
+func (c *researchClient) requestRefresh(ctx context.Context, method, jobID, requestID string) (researchRefreshJob, error) {
+	path := researchRefreshPath
+	var body io.Reader
+	if jobID != "" {
+		path += "/" + jobID
+	} else {
+		body = strings.NewReader(fmt.Sprintf(`{"request_id":%q}`, requestID))
+	}
+	resp, err := c.refreshRequest(ctx, method, path, body)
+	if err != nil {
+		return researchRefreshJob{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && (method != http.MethodPost || resp.StatusCode != http.StatusAccepted) {
@@ -214,53 +210,4 @@ func (c *PortfolioCommands) sendRefreshJob(ctx context.Context, job researchRefr
 func (c *PortfolioCommands) sendRefreshStatus(ctx context.Context, jobID, message string) error {
 	keyboard := &telegramKeyboard{Rows: [][]telegramButton{{{Text: "Проверить статус", CallbackData: "research:job:" + jobID}}}}
 	return c.telegram.sendMessage(ctx, message, keyboard)
-}
-
-func (c *PortfolioCommands) watchResearchJob(ctx context.Context, jobID string) {
-	c.researchMu.Lock()
-	if old := c.researchWatch; old != nil {
-		if old.jobID == jobID {
-			c.researchMu.Unlock()
-			return
-		}
-		old.cancel()
-	}
-	ctx, cancel := context.WithTimeout(ctx, researchRefreshWatch)
-	watch := &researchWatch{jobID: jobID, cancel: cancel}
-	c.researchWatch = watch
-	c.researchMu.Unlock()
-
-	c.refreshWorkers.Go(func() {
-		defer func() {
-			cancel()
-			c.researchMu.Lock()
-			if c.researchWatch == watch {
-				c.researchWatch = nil
-			}
-			c.researchMu.Unlock()
-		}()
-		poll := time.NewTicker(c.research.refreshPollEvery)
-		defer poll.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-poll.C:
-			}
-			job, err := c.research.requestRefresh(ctx, http.MethodGet, jobID, "")
-			if ctx.Err() != nil {
-				return
-			}
-			if errors.Is(err, errResearchJobNotFound) {
-				return
-			}
-			if err != nil || job.pending() {
-				continue
-			}
-			if err := c.sendRefreshJob(ctx, job); err != nil && ctx.Err() == nil {
-				slog.Warn("TradingAgents refresh result was not delivered", "job_id", jobID, "error", err)
-			}
-			return
-		}
-	})
 }

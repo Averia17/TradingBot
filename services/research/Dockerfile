@@ -2,6 +2,7 @@ ARG PYTHON_IMAGE=python:3.12.13-bookworm@sha256:3cd9086bdb30f7c9bc08a3fa621d9842
 ARG PAPER_PYTHON_IMAGE=python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.11.32@sha256:df4cae8f3a96d175e2e5f992e597550000edbe78fdc2594d5cd8de1a217f504c
 ARG NODE_IMAGE=node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+ARG GO_IMAGE=golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd
 FROM ${UV_IMAGE} AS uv
 FROM ${NODE_IMAGE} AS node
 FROM ${PYTHON_IMAGE} AS research-worker-engine
@@ -13,7 +14,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
 COPY tradingbot/__init__.py tradingbot/upstream.py tradingbot/tradingagents_worker_runtime.py tradingbot/tradingagents_worker_lock.json ./tradingbot/
 RUN --mount=type=cache,target=/root/.npm python -m tradingbot.tradingagents_worker_runtime install
 
-FROM ${PYTHON_IMAGE} AS research-build
+FROM ${PYTHON_IMAGE} AS research-python
 WORKDIR /opt/tradingbot
 ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy GIT_TERMINAL_PROMPT=0
 COPY --from=uv /uv /usr/local/bin/uv
@@ -21,6 +22,22 @@ COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-install-project
 COPY tradingbot ./tradingbot
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev
+
+FROM ${GO_IMAGE} AS sec-capture-build
+WORKDIR /src
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local
+COPY --from=trading-api-src cmd/research-sec-capture/ ./
+RUN go build -trimpath -o /research-sec-capture ./*.go
+
+FROM ${PYTHON_IMAGE} AS market-publisher
+WORKDIR /opt/tradingbot
+ENV PATH=/opt/tradingbot/.venv/bin:$PATH HOME=/tmp PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+COPY --from=research-python /opt/tradingbot /opt/tradingbot
+COPY --from=sec-capture-build /research-sec-capture /usr/local/bin/research-sec-capture
+USER 65532:65532
+ENTRYPOINT ["python", "-m", "tradingbot.market_publication_schedule"]
+
+FROM research-python AS research-build
 COPY --from=research-worker-engine /usr/local/bin/node /usr/local/bin/node
 COPY --from=research-worker-engine /opt/tradingbot/vendor/ ./vendor/
 RUN <<'SH'

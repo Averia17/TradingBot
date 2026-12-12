@@ -482,8 +482,7 @@ func (a applicationPlan) authorize(in paper_sim.Intent, preview paper_sim.Fixtur
 	feeCap, _ := new(big.Rat).SetString(in.MaxFeeUSD)
 	quoted, _ := new(big.Rat).SetString(preview.GrossUSD)
 	fee, _ := new(big.Rat).SetString(preview.FeeUSD)
-	maxOrder, _ := new(big.Rat).SetString(config.Policy.MaxOrderUSD)
-	if quoted.Cmp(maxOrder) > 0 {
+	if !config.Policy.AllowsOrderNotional(quoted) {
 		return fmt.Errorf("%w: quoted gross exceeds paper order policy", ErrInvalid)
 	}
 	if marked.Cmp(approved) > 0 || (in.Side == "BUY" && limit.Cmp(approved) > 0) ||

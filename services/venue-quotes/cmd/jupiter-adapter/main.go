@@ -91,6 +91,9 @@ func readConfig() (config, error) {
 	if cfg.wallet != "" && !solana_balance.ValidAddress(cfg.wallet) {
 		return cfg, errors.New("TRADINGBOT_JUPITER_WALLET must be a Solana public address")
 	}
+	if cfg.rpcURL != "" && os.Getenv(jupiter.EnvironmentEnv) != "prod" {
+		return cfg, errors.New("wallet balance API requires TRADINGBOT_ENV=prod")
+	}
 	if cfg.executeSwap {
 		cfg.executionDB = os.Getenv("TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL")
 		cfg.approvalKey = os.Getenv(jupiter_signing.ApprovalPublicKeyEnv)

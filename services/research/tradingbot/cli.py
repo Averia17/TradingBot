@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -15,6 +15,13 @@ from tradingbot.adapters.tradingagents import UpstreamCompatibilityError
 from tradingbot.adapters.tradingagents_cli import TradingAgentsCLIError
 from tradingbot.contracts import DecisionBatch, PortfolioSnapshot
 from tradingbot.upstream import UpstreamError
+
+_MAX_WALLET_SNAPSHOT_CHARS = 256 << 10
+_WALLET_SNAPSHOT_MAX_AGE = timedelta(seconds=30)
+
+
+class WalletPortfolioError(ValueError):
+    """The wallet snapshot on stdin cannot be used for fresh research."""
 
 
 def write_json(path: Path, value) -> None:
@@ -49,11 +56,21 @@ def _upstream_report(args) -> None:
 
 def analyze(args):
     # Validate user inputs and paths BEFORE any model or market request.
-    book = PortfolioSnapshot.model_validate_json(args.portfolio.read_text(encoding="utf-8-sig"))
+    from_wallet = args.portfolio == Path("-")
+    if from_wallet:
+        raw = sys.stdin.read(_MAX_WALLET_SNAPSHOT_CHARS + 1)
+        if not raw or len(raw) > _MAX_WALLET_SNAPSHOT_CHARS:
+            raise WalletPortfolioError("wallet portfolio snapshot is missing or too large")
+    else:
+        raw = args.portfolio.read_text(encoding="utf-8-sig")
+    book = PortfolioSnapshot.model_validate_json(raw)
+    now = datetime.now(UTC)
+    if from_wallet and now - book.as_of >= _WALLET_SNAPSHOT_MAX_AGE:
+        raise WalletPortfolioError("wallet portfolio snapshot is stale")
     date = args.date or book.as_of.date().isoformat()
     if date != book.as_of.date().isoformat():
         raise ValueError("analysis date must match portfolio snapshot date")
-    if book.as_of > datetime.now(UTC):
+    if book.as_of > now:
         raise ValueError("portfolio snapshot cannot be in the future")
     symbols = args.symbols
     if len(set(symbols)) != len(symbols) or any(
@@ -283,7 +300,7 @@ def main(argv=None) -> int:
     real = commands.add_parser(
         "analyze", help="Run actual TradingAgents; requires provider API credentials"
     )
-    real.add_argument("--portfolio", type=Path, required=True)
+    real.add_argument("--portfolio", type=Path, required=True, help="Portfolio JSON file, or '-' for a fresh wallet snapshot from stdin")
     real.add_argument("--symbols", nargs="+", required=True)
     real.add_argument("--date")
     real.add_argument("--config", type=Path)
@@ -423,6 +440,9 @@ def main(argv=None) -> int:
         return 2
     except TradingAgentsCLIError as exc:
         print(f"TradingAgents report failed: {exc}", file=sys.stderr)
+        return 2
+    except WalletPortfolioError as exc:
+        print(f"Research run failed: {exc}.", file=sys.stderr)
         return 2
     except (OSError, ValueError, RuntimeError) as exc:
         print(

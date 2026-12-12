@@ -34,7 +34,7 @@ type PortfolioRefreshReceipt struct {
 // reads Accounts and the market archive.
 func (s *Store) StartPortfolioRefresh(ctx context.Context, accountID, registrySHA, requestID string, input *RefreshInput,
 	maxSnapshotAge time.Duration) (RefreshJob, error) {
-	if !paperDispatchUUID.MatchString(accountID) || !paperDispatchUUID.MatchString(requestID) ||
+	if !paperDispatchUUID.MatchString(accountID) || !validDispatchRequestID(requestID) ||
 		!registryDigest.MatchString(registrySHA) || maxSnapshotAge <= 0 {
 		return RefreshJob{}, ErrConflict
 	}
@@ -77,7 +77,8 @@ func (s *Store) StartPortfolioRefresh(ctx context.Context, accountID, registrySH
 	if err == nil && activeRevision != revision {
 		return RefreshJob{}, ErrWatchlistRefreshPending
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
+	created := errors.Is(err, pgx.ErrNoRows)
+	if created {
 		if input == nil {
 			return RefreshJob{}, ErrNotFound
 		}
@@ -93,6 +94,12 @@ func (s *Store) StartPortfolioRefresh(ctx context.Context, accountID, registrySH
 	if _, err := tx.Exec(ctx, `INSERT INTO research_portfolio_refresh (account_id, request_id, job_id, snapshot_at, market_as_of, watchlist_revision)
 		VALUES ($1,$2,$3,$4,$5,$6)`, accountID, requestID, job.JobID, snapshotAt, marketAsOf, revision); err != nil {
 		return RefreshJob{}, err
+	}
+	if created {
+		event := portfolioDispatch{Version: "1.0", RequestID: requestID, JobID: job.JobID, AccountID: accountID}
+		if err := s.enqueuePortfolioDispatch(ctx, tx, event); err != nil {
+			return RefreshJob{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return RefreshJob{}, err

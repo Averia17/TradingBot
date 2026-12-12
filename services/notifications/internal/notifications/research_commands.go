@@ -23,8 +23,9 @@ import (
 
 const (
 	researchOpenCallback = "research:open"
+	researchBriefTitle   = "Краткий анализ"
 	maxResearchResponse  = 8 << 20
-	maxResearchSections  = 122
+	maxResearchSections  = 123
 	maxResearchTitle     = 100
 	researchPageSize     = 3500 // UTF-16 units with room for the Telegram page heading.
 )
@@ -32,10 +33,9 @@ const (
 var lowerHexDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type researchClient struct {
-	client           *http.Client
-	endpoint         url.URL
-	refreshToken     string
-	refreshPollEvery time.Duration
+	client       *http.Client
+	endpoint     url.URL
+	refreshToken string
 }
 
 type researchReport struct {
@@ -223,10 +223,18 @@ func (c *PortfolioCommands) sendResearchPage(ctx context.Context, page int, repo
 	}
 	var nav []telegramButton
 	if page > 0 {
-		nav = append(nav, navigation("Назад", page-1))
+		label := "Назад"
+		if report.pages[page-1].Title == researchBriefTitle && report.pages[page].Title != researchBriefTitle {
+			label = "К краткому анализу"
+		}
+		nav = append(nav, navigation(label, page-1))
 	}
 	if page+1 < len(report.pages) {
-		nav = append(nav, navigation("Дальше", page+1))
+		label := "Дальше"
+		if report.pages[page].Title == researchBriefTitle && report.pages[page+1].Title != researchBriefTitle {
+			label = "Полный отчёт"
+		}
+		nav = append(nav, navigation(label, page+1))
 	}
 	var rows [][]telegramButton
 	if len(nav) != 0 {
@@ -236,7 +244,7 @@ func (c *PortfolioCommands) sendResearchPage(ctx context.Context, page int, repo
 	if report.jobID == "" {
 		rows = append(rows, []telegramButton{{Text: "Открыть последний отчёт", CallbackData: researchOpenCallback}})
 	} else {
-		heading = "Новый отчёт TradingAgents"
+		heading = "Анализ TradingAgents завершён"
 	}
 	content := report.pages[page]
 	text := fmt.Sprintf("%s\nПоследний портфельный снимок: %s\nСтраница %d из %d\n\n%s\n\n%s",

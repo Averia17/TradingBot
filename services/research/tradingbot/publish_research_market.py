@@ -43,6 +43,14 @@ _MAX_DESCRIPTOR_BYTES = 256 << 10
 _PRICE_PROVIDER = "yahoo-finance"
 _COLLECTION_PATH = "/v1/research/portfolio-watchlist/collection"
 _MAX_COLLECTION_BYTES = 16 << 10
+COMPOSE_WATCHLIST_ORIGIN = "http://trading-api:8080"
+
+
+def _loopback(hostname: str) -> bool:
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
 
 
 class MarketCollection(Contract):
@@ -59,9 +67,10 @@ def _read_collection(origin: str, token: str) -> MarketCollection:
     if (
         endpoint.scheme != "http" or endpoint.username is not None
         or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment
-        or not endpoint.hostname or not ipaddress.ip_address(endpoint.hostname).is_loopback
+        or not endpoint.hostname
+        or (origin != COMPOSE_WATCHLIST_ORIGIN and not _loopback(endpoint.hostname))
     ):
-        raise ValueError("watchlist API must be a numeric loopback HTTP origin")
+        raise ValueError("watchlist API must use numeric loopback or the Compose Trading API origin")
     connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=8)
     try:
         connection.request("GET", _COLLECTION_PATH, headers={"Authorization": f"Bearer {token}"})
@@ -232,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--registry-sha256")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--watchlist", help="Explicit comma-separated SYMBOL=security-id pairs")
-    source.add_argument("--watchlist-api", help="Trading API loopback origin for PAPER collection")
+    source.add_argument("--watchlist-api", help="Trading API loopback or Compose origin for PAPER collection")
     parser.add_argument("--archive-root", type=Path)
     parser.add_argument("--watchlist-token-file", type=Path)
     parser.add_argument("--sec-capture", type=Path)

@@ -38,6 +38,51 @@ func researchResult(t *testing.T, at time.Time, lease string) object {
 	return result
 }
 
+func TestPreparedResearchStrategyProfile(t *testing.T) {
+	request := researchJob(t, time.Now().UTC(), 1)
+	request["job_schema_version"] = "0.3"
+	request["analysis_mode"] = "prepared_provider"
+	request["identity_registry"] = request["data_manifest"]
+	request["security_bindings"] = []object{
+		{"symbol": "TSLA", "security_id": "tesla"}, {"symbol": "NVDA", "security_id": "nvidia"},
+	}
+	for _, profile := range []string{"swing_3d_v1", "swing_3d_early_entry_v1", "unknown"} {
+		t.Run(profile, func(t *testing.T) {
+			request["strategy_profile"] = profile
+			raw := encode(t, request)
+			var decoded object
+			err := contract.Decode(raw, contract.ResearchProviderJob, &decoded)
+			if profile == "unknown" {
+				if err == nil {
+					t.Fatal("accepted unknown strategy profile")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var settings struct {
+				Profile contract.ResearchStrategyProfile `json:"strategy_profile"`
+			}
+			if err := json.Unmarshal(raw, &settings); err != nil {
+				t.Fatal(err)
+			}
+			batch := contract.Batch{Intents: []contract.Intent{{Action: "BUY", Horizon: contract.Horizon{Max: 72}}}}
+			if !settings.Profile.AllowsEntries(batch) {
+				t.Fatal("rejected a 72-hour entry")
+			}
+			batch.Intents[0].Horizon.Max = 73
+			if settings.Profile.AllowsEntries(batch) {
+				t.Fatal("accepted a 73-hour entry")
+			}
+			batch.Intents[0].Action = "HOLD"
+			if !settings.Profile.AllowsEntries(batch) {
+				t.Fatal("rejected a longer HOLD")
+			}
+		})
+	}
+}
+
 func TestResearchValidation(t *testing.T) {
 	api := startService(t, serviceConfig{})
 	const path = "/v1/research/validate"

@@ -57,13 +57,19 @@ def test_provider_completion_http_success(control_server):
     ]
 
 
-@pytest.mark.parametrize("denial", [None, "permit", "usage", "synthetic"])
+@pytest.mark.parametrize(
+    ("denial", "strategy_profile"),
+    [(None, None), (None, "swing_3d_v1"), (None, "swing_3d_early_entry_v1"),
+     ("permit", None), ("usage", None), ("synthetic", None)],
+)
 def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_and_usage(
-    tmp_path, monkeypatch, control_server, denial,
+    tmp_path, monkeypatch, control_server, denial, strategy_profile,
 ):
     request, registry = prepared_job(
         tmp_path, "synthetic_fixture" if denial == "synthetic" else "local_archive"
     )
+    if strategy_profile is not None:
+        request["strategy_profile"] = strategy_profile
     stop = Event()
     lease_token = str(uuid4())
     deadline = datetime.now(UTC) + timedelta(seconds=30)
@@ -85,13 +91,23 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
         ]
         assert all(row["payload"]["security_id"] == "fixture-current" for row in records)
 
+    class RussianBriefProvider(MockProvider):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            assert "Write the thesis and invalidation conditions in Russian" in messages[0].content
+            assert "first element of thesis" in messages[0].content
+            if strategy_profile is not None:
+                assert "supported price setup or catalyst over 1–72 hours" in messages[0].content
+            early_entry = "before a completed-session close or an intraday volume confirmation"
+            assert (early_entry in messages[0].content) == (strategy_profile == "swing_3d_early_entry_v1")
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
     def make_model(config, *, callbacks, timeout):
         assert config["llm_provider"] == "chatgpt"
         assert config["deep_think_llm"] == "gpt-5.4"
         assert config["backend_url"] == "https://api.openai.com/v1"
         assert config["llm_max_retries"] == 0
         assert 0 < timeout <= 30
-        return MockProvider(callbacks=callbacks, observe_request=observe_request)
+        return RussianBriefProvider(callbacks=callbacks, observe_request=observe_request)
 
     def respond(method, endpoint, headers, body):
         nonlocal permit

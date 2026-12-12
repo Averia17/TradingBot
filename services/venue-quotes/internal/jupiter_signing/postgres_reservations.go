@@ -90,6 +90,29 @@ func (store *PostgresReservations) Close() { store.pool.Close() }
 
 func (store *PostgresReservations) Ping(ctx context.Context) error { return store.pool.Ping(ctx) }
 
+// ReservedSPLInput reads outstanding holds on the owner's canonical SPL token account.
+func (store *PostgresReservations) ReservedSPLInput(ctx context.Context, mint string) (uint64, error) {
+	key, ok := reservationPublicKey(mint)
+	if !ok {
+		return 0, ErrReservation
+	}
+	address, _, err := solana.FindAssociatedTokenAddressWithProgram(store.owner, key, solana.TokenProgramID)
+	if err != nil {
+		return 0, ErrReservation
+	}
+	read, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	input, _, err := reservationHolds(read, store.pool, store.owner.String(), address.String(), time.Now().UTC())
+	if err != nil {
+		return 0, err
+	}
+	held, ok := reservationAmount(input)
+	if !ok {
+		return 0, ErrReservationStoreUnavailable
+	}
+	return held, nil
+}
+
 // ImportWalletSnapshot accepts a complete snapshot fetched independently by the
 // account writer from its pinned chain. Commitments, component slots and expiry
 // remain separate because the three finalized balance reads need not share a slot.
@@ -609,14 +632,9 @@ func checkHeldFunds(ctx context.Context, tx pgx.Tx, snapshot solana_balance.Snap
 		!reservationTokenMatches(destination, route.OutputMint, route.OutputDecimals) {
 		return ErrReservation
 	}
-	var heldInput, heldFee string
-	err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(input_amount) FILTER (WHERE input_account = $2), 0)::text,
-		COALESCE(SUM(maximum_fee_lamports), 0)::text FROM jupiter_swap_reservations
-		WHERE owner = $1 AND settled_proof IS NULL AND failed_proof IS NULL
-		AND (signed_hash IS NOT NULL OR wallet_exposure IS NOT NULL OR expires_at > $3)`,
-		snapshot.Owner, terms.inputAccount, now).Scan(&heldInput, &heldFee)
+	heldInput, heldFee, err := reservationHolds(ctx, tx, snapshot.Owner, terms.inputAccount, now)
 	if err != nil {
-		return ErrReservationStoreUnavailable
+		return err
 	}
 	var extraInput, extraFee uint64
 	if additional {
@@ -627,6 +645,22 @@ func checkHeldFunds(ctx context.Context, tx pgx.Tx, snapshot solana_balance.Snap
 		return ErrInsufficientReservationFunds
 	}
 	return nil
+}
+
+type reservationQueryer interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func reservationHolds(ctx context.Context, db reservationQueryer, owner, inputAccount string, now time.Time) (string, string, error) {
+	var heldInput, heldFee string
+	if err := db.QueryRow(ctx, `SELECT COALESCE(SUM(input_amount) FILTER (WHERE input_account = $2), 0)::text,
+		COALESCE(SUM(maximum_fee_lamports), 0)::text FROM jupiter_swap_reservations
+		WHERE owner = $1 AND settled_proof IS NULL AND failed_proof IS NULL
+		AND (signed_hash IS NOT NULL OR wallet_exposure IS NOT NULL OR expires_at > $3)`,
+		owner, inputAccount, now).Scan(&heldInput, &heldFee); err != nil {
+		return "", "", ErrReservationStoreUnavailable
+	}
+	return heldInput, heldFee, nil
 }
 
 func reservationTokenMatches(account *solana_balance.TokenAccount, mint string, decimals uint8) bool {

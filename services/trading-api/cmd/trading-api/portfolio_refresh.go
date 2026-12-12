@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"tradingbot/trading-api/internal/jobs"
@@ -15,27 +16,37 @@ import (
 )
 
 func configurePortfolioRefresh(mux *http.ServeMux, accountID, registrySHA string, maxAge time.Duration,
-	store *jobs.Store, paper trading_api.PaperAccountStore) (func(context.Context), error) {
-	interval, err := portfolioRefreshInterval(os.Getenv(portfolioRefreshIntervalEnv))
+	store *jobs.Store, paper trading_api.PaperAccountStore, production bool) (func(context.Context), error) {
+	token, err := portfolioRefreshToken()
 	if err != nil {
 		return nil, err
 	}
-	token, err := portfolioRefreshToken()
-	if err != nil || (token == "" && interval == 0) {
-		return nil, err
+	inputRef := os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF")
+	scheduled := production && accountID != "" && inputRef != ""
+	switch os.Getenv("TRADINGBOT_PAPER_RESEARCH_SCHEDULE_ENABLED") {
+	case "":
+	case "true":
+		scheduled = true
+	case "false":
+		scheduled = false
+	default:
+		return nil, errors.New("TRADINGBOT_PAPER_RESEARCH_SCHEDULE_ENABLED must be true or false")
+	}
+	if token == "" && !scheduled {
+		return nil, nil
 	}
 	ledger, ok := paper.(paper_workflow.EntryLedger)
-	if accountID == "" || store == nil || !ok {
-		return nil, errors.New("portfolio research refresh requires the configured PAPER account, Accounts and jobs storage")
+	if accountID == "" || inputRef == "" || store == nil || !ok {
+		return nil, errors.New("portfolio research refresh requires the configured PAPER account, input descriptor, Accounts and jobs storage")
 	}
-	inputRef := os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_INPUT_REF")
 	registryRef := os.Getenv("TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF")
-	preparer, err := paper_workflow.NewInteractiveResearch(os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_ARCHIVE_ROOT"),
+	archiveRoot := os.Getenv("TRADINGBOT_TELEGRAM_RESEARCH_ARCHIVE_ROOT")
+	preparer, err := paper_workflow.NewInteractiveResearch(archiveRoot,
 		inputRef, paper_workflow.ArchiveReference{Ref: registryRef, SHA256: registrySHA})
 	if err != nil {
 		return nil, err
 	}
-	refresher, err := trading_api.NewPortfolioRefresher(accountID, registrySHA, maxAge, store,
+	refresher, err := trading_api.NewPortfolioRefresher(accountID, registrySHA, archiveRoot, maxAge, store,
 		func(ctx context.Context) (trading_api.PortfolioRefreshInput, error) {
 			watch, err := store.PortfolioWatchlist(ctx, accountID)
 			if err != nil {
@@ -78,11 +89,21 @@ func configurePortfolioRefresh(mux *http.ServeMux, accountID, registrySHA string
 		mux.Handle(trading_api.PortfolioWatchlistPath+"/available", watchlist)
 		mux.Handle(trading_api.PortfolioWatchlistPath+"/collection", watchlist)
 	}
-	if interval == 0 {
-		return nil, nil
-	}
 	return func(ctx context.Context) {
-		runPortfolioRefreshSchedule(ctx, interval, refresher.Start)
+		var dispatch sync.WaitGroup
+		defer dispatch.Wait()
+		brokers := strings.FieldsFunc(os.Getenv("TRADINGBOT_RESEARCH_KAFKA_BROKERS"), func(r rune) bool { return r == ',' || r == ' ' })
+		if len(brokers) == 0 {
+			brokers = []string{"kafka:9092"}
+		}
+		topic := strings.TrimSpace(os.Getenv("TRADINGBOT_RESEARCH_KAFKA_TOPIC"))
+		if topic == "" {
+			topic = jobs.PortfolioDispatchTopic
+		}
+		dispatch.Go(func() { store.RunPortfolioDispatch(ctx, brokers, topic, accountID) })
+		if scheduled {
+			runPortfolioRefreshSchedule(ctx, refresher.Start)
+		}
 	}, nil
 }
 

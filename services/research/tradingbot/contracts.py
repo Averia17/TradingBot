@@ -28,9 +28,10 @@ def _require_specified_research_setting(value):
     return value
 
 
+_SwingProfile = Literal["swing_3d_v1", "swing_3d_early_entry_v1"]
 StrategyProfile = Annotated[
-    Literal["swing_3d_v1"] | None,
-    BeforeValidator(_require_specified_research_setting, json_schema_input_type=Literal["swing_3d_v1"]),
+    _SwingProfile | None,
+    BeforeValidator(_require_specified_research_setting, json_schema_input_type=_SwingProfile),
 ]
 _ReserveBasisPoints = Annotated[int, Field(strict=True, ge=1, le=9999)]
 AddOnlyCashReserveBPS = Annotated[
@@ -238,11 +239,11 @@ def add_only_cash_limits(portfolio: PortfolioSnapshot, reserve_bps: int) -> AddO
 def validate_strategy_horizons(
     proposals: tuple[IntentProposal, ...], profile: StrategyProfile,
 ) -> None:
-    if profile == "swing_3d_v1" and any(
+    if profile is not None and any(
         p.action in {"BUY", "ADD"} and p.horizon.max_hours > SWING_MAX_ENTRY_HOURS
         for p in proposals
     ):
-        raise ValueError(f"swing_3d_v1 BUY or ADD horizon exceeds {SWING_MAX_ENTRY_HOURS} hours")
+        raise ValueError(f"{profile} BUY or ADD horizon exceeds {SWING_MAX_ENTRY_HOURS} hours")
 
 
 def validate_proposals(

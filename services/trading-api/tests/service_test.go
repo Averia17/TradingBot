@@ -221,7 +221,7 @@ func startPortfolioRefresh(t *testing.T) endpoint {
 	return portfolioRefreshFixture(t, false)()
 }
 
-func portfolioRefreshFixture(t *testing.T, held bool) func() endpoint {
+func portfolioRefreshFixture(t *testing.T, held bool, extraEnv ...string) func() endpoint {
 	t.Helper()
 	owner := startAccounts(t, database(t))
 	createAccount(t, owner, "1000")
@@ -287,7 +287,7 @@ func portfolioRefreshFixture(t *testing.T, held bool) func() endpoint {
 		"TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256=" + registrySHA,
 	}
 	return func() endpoint {
-		api := startTradingAPI(t, env...)
+		api := startTradingAPI(t, append(env, extraEnv...)...)
 		api.token = token
 		return api
 	}
