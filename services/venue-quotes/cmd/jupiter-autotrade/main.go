@@ -151,7 +151,7 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --shadow-observations [BEFORE_UTC] | --shadow-summary [BEFORE_UTC] | --execution-audit [BEFORE_UTC] | --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS]")
+	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --shadow-observations [BEFORE_UTC] | --shadow-summary [BEFORE_UTC] | --execution-audit [BEFORE_UTC] | --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool]")
 }
 
 func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, report alertReporter) error {

@@ -52,7 +52,7 @@ func start(ctx context.Context, args []string, getenv func(string) string) error
 			})
 		}
 	}
-	return errors.New("usage: jupiter-phantom [--preflight|--manual-build|--check-manual-build|--inspect-build-route BUY|SELL RAW_AMOUNT [ASSET_MINT POOL [MAX_ACCOUNTS]]]")
+	return errors.New("usage: jupiter-phantom [--preflight|--manual-build|--check-manual-build|--inspect-build-route BUY|SELL RAW_AMOUNT [ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool]]]")
 }
 
 func run(ctx context.Context, getenv func(string) string, directRPC, checkOnly bool) error {

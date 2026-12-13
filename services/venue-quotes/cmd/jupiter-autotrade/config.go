@@ -114,7 +114,7 @@ func readConfig(path, owner string) (settings, error) {
 		if config.SchemaVersion == "2" && (asset.Buy.NVDAxCLMM == nil || asset.Sell.NVDAxCLMM == nil ||
 			!solana_balance.ValidAddress(asset.Buy.NVDAxCLMM.Pool) || !solana_balance.ValidAddress(asset.Sell.NVDAxCLMM.Pool) ||
 			!asset.Buy.NVDAxCLMM.Venue.Supported() || !asset.Sell.NVDAxCLMM.Venue.Supported()) {
-			return settings{}, errors.New("both directions require a pinned direct Raydium pool")
+			return settings{}, errors.New("both directions require a supported pinned direct pool")
 		}
 		seen[mint] = true
 		config.Profiles = append(config.Profiles, assetProfile{assetSettings: asset, Research: research})
