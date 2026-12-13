@@ -21,13 +21,32 @@ import (
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
+const signerHealthTTL = time.Minute
+
+// Each readiness listener serializes probes, so one cache can serve all its requests.
+type signerHealthCache struct {
+	checks    map[string]string
+	expiresAt time.Time
+}
+
+func (cache *signerHealthCache) check(ctx context.Context, signer func() *jupiter_autotrade.SSHSigner) map[string]string {
+	if time.Now().Before(cache.expiresAt) {
+		return cache.checks
+	}
+	cache.checks = signerHealth(ctx, signer())
+	// Unavailable dependencies also consume quota when probed repeatedly.
+	cache.expiresAt = time.Now().Add(signerHealthTTL)
+	return cache.checks
+}
+
 func startHealth(getenv func(string) string, accountDSN, executionDSN string) (func(), error) {
 	address := getenv("TRADINGBOT_JUPITER_HEALTH_LISTEN")
 	if address == "" {
 		return func() {}, nil
 	}
+	var signerCache signerHealthCache
 	return startReadiness(address, func(ctx context.Context) map[string]string {
-		return autotradeHealth(ctx, getenv, accountDSN, executionDSN)
+		return autotradeHealth(ctx, getenv, accountDSN, executionDSN, &signerCache)
 	})
 }
 
@@ -85,8 +104,9 @@ func serveSignerHealth(ctx context.Context, getenv func(string) string) error {
 	if err != nil {
 		return err
 	}
+	var signerCache signerHealthCache
 	stop, err := startReadiness(address, func(ctx context.Context) map[string]string {
-		return signerHealth(ctx, signer)
+		return signerCache.check(ctx, func() *jupiter_autotrade.SSHSigner { return signer })
 	})
 	if err != nil {
 		return err
@@ -96,7 +116,7 @@ func serveSignerHealth(ctx context.Context, getenv func(string) string) error {
 	return nil
 }
 
-func autotradeHealth(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string) map[string]string {
+func autotradeHealth(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, signerCache *signerHealthCache) map[string]string {
 	policy, policyErr := jupiter_signer_runtime.ReadOwnerPolicy(getenv)
 	config, configErr := readConfig(getenv(configEnv), policy.Owner())
 	checks := []struct {
@@ -156,11 +176,13 @@ func autotradeHealth(ctx context.Context, getenv func(string) string, accountDSN
 	var workers sync.WaitGroup
 	var signerReport map[string]string
 	workers.Go(func() {
-		var signer *jupiter_autotrade.SSHSigner
-		if configErr == nil {
-			signer, _ = configuredSigner(config)
-		}
-		signerReport = signerHealth(ctx, signer)
+		signerReport = signerCache.check(ctx, func() *jupiter_autotrade.SSHSigner {
+			if configErr != nil {
+				return nil
+			}
+			signer, _ := configuredSigner(config)
+			return signer
+		})
 	})
 	for i, check := range checks {
 		workers.Go(func() { codes[i] = check.check() })

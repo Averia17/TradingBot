@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -197,14 +199,14 @@ func (s *Store) valuation(ctx context.Context, row Valuation) error {
 }
 
 func (s *Store) Report(ctx context.Context, accountID string, policy Policy, period string) (Report, error) {
-	input, err := s.loadReport(ctx, accountID)
+	input, err := s.loadReport(ctx, accountID, policy.BenchmarkID)
 	if err != nil {
 		return Report{}, err
 	}
 	return buildReport(input, policy, period)
 }
 
-func (s *Store) loadReport(ctx context.Context, accountID string) (reportInput, error) {
+func (s *Store) loadReport(ctx context.Context, accountID, benchmarkID string) (reportInput, error) {
 	input := reportInput{accountID: accountID}
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var body []byte
@@ -240,14 +242,36 @@ func (s *Store) loadReport(ctx context.Context, accountID string) (reportInput, 
 		if int64(len(input.events)) != applied || input.state.Version != applied {
 			return errors.New("portfolio projection and inbox versions disagree")
 		}
-		rows, err = tx.Query(ctx, `SELECT payload FROM analytics_valuations WHERE account_id=$1 ORDER BY id LIMIT $2`, accountID, maxReportRows+1)
+		// Keep the archive-wide limit before filtering observations for this report.
+		var valuationCount int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM (
+			SELECT 1 FROM analytics_valuations WHERE account_id=$1 LIMIT $2
+		) AS history`, accountID, maxReportRows+1).Scan(&valuationCount); err != nil {
+			return err
+		}
+		if valuationCount > maxReportRows {
+			return errors.New("valuation history exceeds portfolio report limit")
+		}
+		instruments := make(map[string]struct{}, len(input.state.Positions))
+		for _, position := range input.state.Positions {
+			instruments[position.InstrumentID] = struct{}{}
+		}
+		// Closed positions can still contribute to historical NAV and drawdown.
+		for _, event := range input.events {
+			if event.Position != nil && event.Position.QuantityRaw != "0" {
+				instruments[event.Position.InstrumentID] = struct{}{}
+			}
+		}
+		rows, err = tx.Query(ctx, `SELECT payload FROM analytics_valuations WHERE account_id=$1 AND
+			CASE payload->>'kind'
+				WHEN 'mark' THEN payload#>>'{mark,instrument_id}' = ANY($2::text[])
+				WHEN 'benchmark' THEN payload#>>'{benchmark,series_id}' = $3
+				ELSE true
+			END`, accountID, slices.Collect(maps.Keys(instruments)), benchmarkID)
 		if err != nil {
 			return err
 		}
 		input.valuations, err = collect[Valuation](rows)
-		if len(input.valuations) > maxReportRows {
-			return errors.New("valuation history exceeds portfolio report limit")
-		}
 		return err
 	})
 	return input, err

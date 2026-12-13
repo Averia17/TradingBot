@@ -53,15 +53,12 @@ func ReadResearchCallUsage(ctx context.Context, dsn, jobID string) (ResearchCall
 		}
 		rows, err := tx.Query(ctx, `SELECT p.call_id::text,p.attempt,p.granted_at,u.payload,u.payload_sha256,u.recorded_at
 			FROM research_call_permits p LEFT JOIN research_call_usage u USING (job_id,call_id)
-			WHERE p.job_id=$1 ORDER BY p.granted_at,p.call_id LIMIT $2`, result.JobID, maxJobCallPermits+1)
+			WHERE p.job_id=$1 ORDER BY p.granted_at,p.call_id`, result.JobID)
 		if err != nil {
 			return fmt.Errorf("read research call permits: %w", err)
 		}
 		defer rows.Close()
 		for rows.Next() {
-			if len(result.Records) == maxJobCallPermits {
-				return errors.New("research job exceeds the permit archive size limit")
-			}
 			var record CallUsageRecord
 			var digest []byte
 			if err := rows.Scan(&record.CallID, &record.Attempt, &record.GrantedAt, &record.Payload, &digest, &record.RecordedAt); err != nil {

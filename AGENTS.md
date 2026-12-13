@@ -23,10 +23,11 @@ benchmark после комиссий, spread/slippage, chain fees, LLM, дан�
 ## Что реально существует
 
 Сейчас Python-контур поддерживает адаптер TradingAgents, типизированное
-распределение портфеля, JSON-контракты и бюджет вызовов.
+распределение портфеля, JSON-контракты и учёт вызовов.
 `DecisionBatch` версии `0.1` допускает только `execution_mode="research"`.
 Trading API проверяет research batch и с PostgreSQL ведёт задания, аренды,
-общий бюджет вызовов и результаты. Python worker использует закреплённый
+журнал вызовов и результаты. Квоты рабочего анализа применяет провайдер.
+Python worker использует закреплённый
 адаптер TradingAgents, настроенного провайдера и архивные снимки. Go ведёт виртуальный
 счёт, точные резервы, полные и частичные исполнения. `paper` связывает
 результат research и виртуальное исполнение по закреплённой paper-котировке с policy
@@ -34,8 +35,9 @@ Trading API проверяет research batch и с PostgreSQL ведёт зад
 Go планировщик пересмотра создаёт durable research jobs из состояния
 paper-позиции и хешированных архивных событий. Trading API, Accounts и Trade
 Events владеют отдельными PostgreSQL. Процессы orders и relay получают чужие
-данные по HTTP. События исполнений через outbox Accounts попадают в pgqueue
-Trade Events и Kafka. Уведомления из Kafka отправляет Telegram consumer.
+данные по HTTP. Trade Events публикует исполнения из outbox Accounts напрямую
+в Kafka и подтверждает запись Accounts после Kafka ACK. Операционные события
+и поток аналитики используют pgqueue. Уведомления из Kafka отправляет Telegram consumer.
 [ADR-005](docs/decisions/005-service-databases.md).
 Подписание, live execution и развёртывание live-контура остаются в будущих
 срезах.
@@ -71,7 +73,7 @@ balances, readiness зависимостей или результат плат�
 
 ## Поток решения
 
-1. Go фиксирует portfolio/data snapshot, его version/hash, policy и budget;
+1. Go фиксирует portfolio/data snapshot, его version/hash и policy;
    создаёт durable research job.
 2. Python получает job и immutable snapshot; вызывает upstream через наш adapter.
 3. Один portfolio allocator возвращает typed batch, evidence, usage и provenance.

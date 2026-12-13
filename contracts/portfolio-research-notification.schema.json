@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Portfolio research notification",
-  "description": "GET /v1/research/portfolio-refresh/notifications returns the oldest pending event or HTTP 204. POST /v1/research/portfolio-refresh/notifications/{event_id}/ack acknowledges it with an empty body and returns HTTP 204. Both routes require the portfolio refresh bearer token and use its configured PAPER account and registry.",
+  "description": "GET /v1/research/portfolio-refresh/notifications returns the oldest pending event or HTTP 204. Send X-TradingBot-Research-Details: 1 for leased analysis details. Send X-TradingBot-Research-Stop-Reason: 1 for a recorded reason on failed or expired notifications and job status responses. POST /v1/research/portfolio-refresh/notifications/{event_id}/ack acknowledges the event with an empty body and returns HTTP 204. Both routes require the portfolio refresh bearer token and use its configured PAPER account and registry.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "event_id", "job_id", "status"],
@@ -9,6 +9,64 @@
     "schema_version": {"const": "1.0"},
     "event_id": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
     "job_id": {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
-    "status": {"enum": ["leased", "completed", "failed", "expired"]}
+    "status": {"enum": ["leased", "completed", "failed", "expired"]},
+    "details": {"$ref": "#/$defs/AnalysisDetails"},
+    "stop_reason": {"enum": ["research_attempts_exhausted", "research_snapshot_expired"]}
+  },
+  "dependentSchemas": {
+    "details": {"properties": {"status": {"const": "leased"}}},
+    "stop_reason": {"$ref": "#/$defs/TerminalReason"}
+  },
+  "$defs": {
+    "TerminalReason": {
+      "oneOf": [
+        {"properties": {"status": {"const": "failed"}, "stop_reason": {"const": "research_attempts_exhausted"}}},
+        {"properties": {"status": {"const": "expired"}, "stop_reason": {"const": "research_snapshot_expired"}}}
+      ]
+    },
+    "AnalysisDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["started_at", "snapshot_at", "market_as_of", "symbols", "policy_version"],
+      "properties": {
+        "started_at": {"type": "string", "format": "date-time", "description": "When the first worker lease was acquired."},
+        "snapshot_at": {"type": "string", "format": "date-time"},
+        "market_as_of": {"type": "string", "format": "date-time", "description": "Oldest of the latest price bar timestamps across the requested symbols."},
+        "symbols": {
+          "type": "array", "minItems": 1, "maxItems": 30, "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[A-Z][A-Z0-9.\\-]{0,15}$"}
+        },
+        "policy_version": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+        "strategy_profile": {"enum": ["swing_3d_v1", "swing_3d_early_entry_v1", "jupiter_portfolio_v1"]},
+        "max_llm_calls": {"const": 1, "deprecated": true},
+        "add_only_cash_reserve_bps": {"type": "integer", "minimum": 1, "maximum": 9999}
+      }
+    },
+    "LeasedRefreshStatus": {
+      "description": "GET /v1/research/portfolio-refresh/{job_id} while the job status is leased. The optional details and stage are returned when X-TradingBot-Research-Details is 1. The stage reflects the current attempt and started_at refers to the first attempt.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "job_id", "status"],
+      "properties": {
+        "schema_version": {"const": "1.0"},
+        "job_id": {"$ref": "#/properties/job_id"},
+        "status": {"const": "leased"},
+        "details": {"$ref": "#/$defs/AnalysisDetails"},
+        "stage": {"enum": ["preparing_inputs", "awaiting_provider", "provider_finished", "lease_expired"]}
+      }
+    },
+    "TerminalRefreshStatus": {
+      "description": "GET the status of a failed or expired refresh. stop_reason is optional and appears only if requested with X-TradingBot-Research-Stop-Reason: 1 and recorded by Trading API.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "job_id", "status"],
+      "properties": {
+        "schema_version": {"const": "1.0"},
+        "job_id": {"$ref": "#/properties/job_id"},
+        "status": {"enum": ["failed", "expired"]},
+        "stop_reason": {"$ref": "#/properties/stop_reason"}
+      },
+      "dependentSchemas": {"stop_reason": {"$ref": "#/$defs/TerminalReason"}}
+    }
   }
 }

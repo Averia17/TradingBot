@@ -38,6 +38,7 @@ type researchMetadata struct {
 	MissingUsage        *uint64            `json:"missing_usage_calls"`
 	USDCost             json.RawMessage    `json:"usd_cost"`
 	Provenance          researchProvenance `json:"provenance"`
+	PortfolioTradeRisk  json.RawMessage    `json:"portfolio_trade_risk,omitempty"`
 }
 
 type researchProvenance struct {
@@ -46,7 +47,7 @@ type researchProvenance struct {
 	PolicyVersion           string                    `json:"policy_version"`
 	DataManifest            ResearchReference         `json:"data_manifest"`
 	IdentityRegistry        ResearchReference         `json:"identity_registry"`
-	Bindings                []researchSecurityBinding `json:"security_bindings"`
+	Bindings                []ResearchSecurityBinding `json:"security_bindings"`
 	WorkerVersion           string                    `json:"worker_version"`
 	UpstreamVersion         string                    `json:"upstream_version"`
 	UpstreamSHA             string                    `json:"upstream_sha"`
@@ -76,8 +77,9 @@ type researchIntent struct {
 	Confidence  json.RawMessage `json:"confidence"`
 	Expected    json.RawMessage `json:"expected_return_pct"`
 	Horizon     struct {
-		Min int `json:"min_hours"`
-		Max int `json:"max_hours"`
+		Min         int  `json:"min_hours"`
+		Max         int  `json:"max_hours"`
+		ReviewHours *int `json:"review_after_hours,omitempty"`
 	} `json:"horizon"`
 	Thesis       []string `json:"thesis"`
 	Invalidation []string `json:"invalidation_conditions"`
@@ -87,10 +89,10 @@ type researchIntent struct {
 }
 
 func checkResearchResult(job ResearchJob, created time.Time, receipt researchResultReceipt, now time.Time, maxAge time.Duration) (ResearchPoll, error) {
-	if len(job.Request.RequestedSymbols) != 1 {
+	selected, ok := job.executionBinding()
+	if !ok {
 		return ResearchPoll{}, ErrResearchResultInvalid
 	}
-	symbol := job.Request.RequestedSymbols[0]
 	batch := receipt.Result.Batch
 	expires := earlierResearchTime(batch.ExpiresAt, earlierResearchTime(job.ValidUntil, batch.AsOf.Add(maxAge))).UTC()
 	if receipt.ID != job.ID || receipt.Status != "completed" || receipt.Attempt < 1 || receipt.Attempt > 3 ||
@@ -99,19 +101,72 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 		batch.Version != "0.1" || batch.Mode != "research" || !researchUUIDPattern.MatchString(batch.RunID) ||
 		batch.SnapshotID != job.Request.Portfolio.ID || !batch.AsOf.Equal(job.Request.Portfolio.AsOf) ||
 		batch.CreatedAt.Before(created) || batch.CreatedAt.After(receipt.CompletedAt) || !now.Before(expires) ||
-		len(batch.Intents) != 1 || !validResearchReports(symbol, batch.Evidence, receipt.Result.Reports) {
+		len(batch.Intents) != len(job.Request.RequestedSymbols) ||
+		!validResearchReports(job.Request.RequestedSymbols, batch.Evidence, receipt.Result.Reports) {
 		return ResearchPoll{}, ErrResearchResultInvalid
 	}
-	intent := batch.Intents[0]
+	seen := make(map[string]bool, len(batch.Intents))
+	ids := make(map[string]bool, len(batch.Intents))
+	var intent researchIntent
+	var actionable researchIntent
+	portfolio := job.Request.StrategyProfile == portfolioStrategy
+	for _, candidate := range batch.Intents {
+		if _, requested := receipt.Result.Reports[candidate.Symbol]; !requested || seen[candidate.Symbol] ||
+			ids[candidate.ID] || !checkedResearchIntent(candidate, batch.Evidence, !portfolio) {
+			return ResearchPoll{}, ErrResearchResultInvalid
+		}
+		seen[candidate.Symbol], ids[candidate.ID] = true, true
+		if candidate.Symbol == selected.Symbol {
+			intent = candidate
+		}
+		if portfolio && candidate.Action != "HOLD" {
+			if actionable.ID != "" || (job.NVDAx != 0 && candidate.Symbol != selected.Symbol) ||
+				job.mintForSymbol(candidate.Symbol) == "" {
+				return ResearchPoll{}, ErrResearchResultInvalid
+			}
+			actionable = candidate
+		}
+	}
+	if actionable.ID != "" {
+		intent = actionable
+	}
+	var reviewHours int
+	if intent.Horizon.ReviewHours != nil {
+		reviewHours = *intent.Horizon.ReviewHours
+	}
+	if portfolio && reviewHours == 0 && (intent.Action == "BUY" || intent.Action == "ADD" ||
+		intent.Action == "REDUCE" || (intent.Action == "HOLD" && job.NVDAx != 0)) {
+		return ResearchPoll{}, ErrResearchResultInvalid
+	}
 	notional, valid := parseResearchAmount(intent.NotionalUSD)
-	if !valid || !checkedResearchIntent(symbol, intent, batch.Evidence) {
+	if !valid {
 		return ResearchPoll{}, ErrResearchResultInvalid
 	}
 	raw, err := researchInputAmount(job, intent.Action, notional)
 	if err != nil {
 		return ResearchPoll{}, err
 	}
-	result := ResearchPoll{Status: "completed", Action: intent.Action}
+	result := ResearchPoll{Status: "completed", Action: intent.Action, DecisionID: intent.ID, CompletedAt: receipt.CompletedAt.UTC(),
+		RunID: batch.RunID, ExpiresAt: expires, BatchExpiresAt: batch.ExpiresAt.UTC(),
+		Decisions: make([]ResearchDecision, 0, len(batch.Intents)),
+		Usage: &ShadowModelUsage{*receipt.Result.Metadata.InputTokens, *receipt.Result.Metadata.OutputTokens,
+			*receipt.Result.Metadata.MissingUsage}}
+	for _, candidate := range batch.Intents {
+		decision := ResearchDecision{Symbol: candidate.Symbol, ID: candidate.ID, Action: candidate.Action,
+			MinHours: candidate.Horizon.Min, MaxHours: candidate.Horizon.Max}
+		if expected := strings.TrimSpace(string(candidate.Expected)); expected != "null" {
+			decision.ExpectedReturnPct = expected
+		}
+		if confidence := strings.TrimSpace(string(candidate.Confidence)); confidence != "null" {
+			decision.Confidence = confidence
+		}
+		if candidate.Action == "BUY" {
+			if amount, ok := parseResearchAmount(candidate.NotionalUSD); ok {
+				decision.BuyUSDC, _ = researchInputAmount(job, candidate.Action, amount)
+			}
+		}
+		result.Decisions = append(result.Decisions, decision)
+	}
 	if raw > 0 || intent.Action == "HOLD" {
 		var amount string
 		if raw > 0 {
@@ -119,6 +174,12 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 		}
 		result.Signal = &Signal{ID: intent.ID, Owner: job.Owner, SnapshotSHA256: job.SnapshotSHA256,
 			Side: intent.Action, RawAmount: amount, ExpiresAt: expires, MaxExecutionCostBPS: uint16(*intent.CostBPS)}
+		if portfolio && intent.Action != "HOLD" {
+			result.Signal.AssetMint = job.mintForSymbol(intent.Symbol)
+		}
+		if portfolio {
+			result.Signal.ReviewAfterHours = reviewHours
+		}
 	}
 	return result, nil
 }
@@ -140,28 +201,37 @@ func preparedResearchProvenance(job ResearchJob, attempt int, metadata researchM
 		p.ModelID != "scripted-offline-v1" && researchIDPattern.MatchString(p.ModelID)
 }
 
-func validResearchReports(symbol string, evidence map[string]string, reports map[string]map[string]string) bool {
-	bySymbol := reports[symbol]
-	if len(reports) != 1 || len(bySymbol) != 3 || len(evidence) != 3 {
+func validResearchReports(symbols []string, evidence map[string]string, reports map[string]map[string]string) bool {
+	if len(reports) != len(symbols) || len(evidence) != 3*len(symbols) {
 		return false
 	}
-	for _, field := range []string{"market_report", "news_report", "fundamentals_report"} {
-		text := bySymbol[field]
-		if strings.TrimSpace(text) == "" || evidence[symbol+":"+field] != fmt.Sprintf("%x", sha256.Sum256([]byte(text))) {
+	for _, symbol := range symbols {
+		bySymbol := reports[symbol]
+		if len(bySymbol) != 3 {
 			return false
+		}
+		for _, field := range []string{"market_report", "news_report", "fundamentals_report"} {
+			text := bySymbol[field]
+			if strings.TrimSpace(text) == "" || evidence[symbol+":"+field] != fmt.Sprintf("%x", sha256.Sum256([]byte(text))) {
+				return false
+			}
 		}
 	}
 	return true
 }
 
-func checkedResearchIntent(symbol string, intent researchIntent, evidence map[string]string) bool {
-	if intent.Symbol != symbol || !researchUUIDPattern.MatchString(intent.ID) ||
+func checkedResearchIntent(intent researchIntent, evidence map[string]string, swing bool) bool {
+	notional, validNotional := parseResearchAmount(intent.NotionalUSD)
+	if !researchUUIDPattern.MatchString(intent.ID) ||
+		!validNotional || !slices.Contains([]string{"BUY", "SELL", "HOLD", "ADD", "REDUCE"}, intent.Action) ||
+		(intent.Action == "HOLD" && notional.Sign() != 0) || (intent.Action != "HOLD" && notional.Sign() <= 0) ||
 		intent.Horizon.Min < 1 || intent.Horizon.Max < intent.Horizon.Min ||
+		(intent.Horizon.ReviewHours != nil && (*intent.Horizon.ReviewHours < 1 || *intent.Horizon.ReviewHours > 8760)) ||
 		len(intent.Thesis) == 0 || len(intent.Invalidation) == 0 ||
 		intent.CostBPS == nil || *intent.CostBPS < 0 || *intent.CostBPS > 1000 {
 		return false
 	}
-	if (intent.Action == "BUY" || intent.Action == "ADD") && intent.Horizon.Max > 72 {
+	if swing && (intent.Action == "BUY" || intent.Action == "ADD") && intent.Horizon.Max > 72 {
 		return false
 	}
 	for _, field := range [][]string{intent.Thesis, intent.Invalidation} {
@@ -208,11 +278,26 @@ func researchInputAmount(job ResearchJob, action string, notional *big.Rat) (uin
 		return 0, ErrResearchResultInvalid
 	}
 	switch action {
-	case "BUY":
+	case "BUY", "ADD":
+		if action == "ADD" && job.Request.StrategyProfile != portfolioStrategy && job.NVDAx > 0 {
+			return 0, nil
+		}
 		usdcUSD, rateOK := parseResearchPrice(job.USDCUSD)
 		cash, cashOK := parseResearchAmount(job.Request.Portfolio.Cash)
 		cap, capOK := parseResearchAmount(job.Request.Portfolio.MaxPositionPct)
-		if job.NVDAx != 0 || !rateOK || !cashOK || !capOK || notional.Cmp(new(big.Rat).Mul(cash, cap)) > 0 {
+		if !rateOK || !cashOK || !capOK || (action == "BUY") != (job.NVDAx == 0) {
+			return 0, ErrResearchResultInvalid
+		}
+		exposure := new(big.Rat)
+		if action == "ADD" {
+			mark, valid := parseResearchPrice(job.MarkUSD)
+			if !valid || len(job.Request.Portfolio.Positions) != 1 {
+				return 0, ErrResearchResultInvalid
+			}
+			exposure.Mul(mark, researchRawUnits(job.NVDAx, 8))
+		}
+		limit := new(big.Rat).Mul(new(big.Rat).Add(cash, exposure), cap)
+		if new(big.Rat).Add(notional, exposure).Cmp(limit) > 0 {
 			return 0, ErrResearchResultInvalid
 		}
 		raw := researchFloorRaw(new(big.Rat).Quo(notional, usdcUSD), 6)
@@ -220,12 +305,9 @@ func researchInputAmount(job ResearchJob, action string, notional *big.Rat) (uin
 			return 0, ErrResearchResultInvalid
 		}
 		return raw.Uint64(), nil
-	case "SELL", "REDUCE", "ADD":
+	case "SELL", "REDUCE":
 		if job.NVDAx == 0 || len(job.Request.Portfolio.Positions) != 1 {
 			return 0, ErrResearchResultInvalid
-		}
-		if action == "ADD" {
-			return 0, nil // A separate total-exposure cap is needed to enable ADD.
 		}
 		mark, ok := parseResearchAmount(job.Request.Portfolio.Positions[0].MarkUSD)
 		if !ok || mark.Sign() <= 0 {

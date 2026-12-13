@@ -90,7 +90,14 @@ func TestPaperReservationErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			input := buyOrder()
 			tc.mutate(&input)
-			requireError(t, api.request(t, http.MethodPost, accountPath+"/orders", input, tc.status), tc.code)
+			reply := api.request(t, http.MethodPost, accountPath+"/orders", input, tc.status)
+			requireError(t, reply, tc.code)
+			if tc.name == "insufficient_funds" {
+				failure := decode[struct{ Category, Reason, Action string }](t, reply.body)
+				if failure.Category != "limit" || failure.Reason != "paper_insufficient_cash" || failure.Action == "" {
+					t.Fatalf("unexpected reserve failure: %s", reply.body)
+				}
+			}
 		})
 	}
 	checkAccount(t, api, "1", "0", "", 1)

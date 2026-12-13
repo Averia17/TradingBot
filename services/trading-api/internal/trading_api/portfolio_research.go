@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"tradingbot/trading-api/internal/accounts"
 	"tradingbot/trading-api/internal/contract"
@@ -308,6 +309,20 @@ func (a archivedPortfolioResearch) portfolioSection() researchSection {
 	for _, intent := range a.checkedBatch.Intents {
 		fmt.Fprintf(&summary, "%s • %s • %s USD\n", intent.Symbol, intent.Action, intent.Notional)
 	}
+	if risk := a.metadata.PortfolioTradeRisk; risk != nil && risk.Status != "no_proposed_trade" {
+		summary.WriteString("\nИсторический риск до и после предложенных сделок\n")
+		switch risk.Status {
+		case "available":
+			fmt.Fprintf(&summary, "%s — %s, %d наблюдений доходности\n", risk.FromDate, risk.ToDate, risk.Returns)
+			fmt.Fprintf(&summary, "Годовая волатильность %.2f%% → %.2f%%\nМаксимальная просадка %.2f%% → %.2f%%\n",
+				risk.Before.Volatility, risk.After.Volatility, risk.Before.Drawdown, risk.After.Drawdown)
+			summary.WriteString("Модель постоянных весов, без комиссий и проскальзывания.\n")
+		case "missing_position_history":
+			fmt.Fprintf(&summary, "Нет подходящей истории для %s.\n", strings.Join(risk.Symbols, ", "))
+		case "insufficient_shared_history":
+			summary.WriteString("Мало совместных торговых сессий для сравнения.\n")
+		}
+	}
 	return researchSection{Title: "Последний портфельный анализ", Text: strings.TrimSpace(summary.String())}
 }
 
@@ -326,6 +341,7 @@ func (a archivedPortfolioResearch) securitySections(symbol string) []researchSec
 		if intent.Expected != nil {
 			fmt.Fprintf(&details, "Прогноз модели %g%%\n", *intent.Expected)
 		}
+		details.WriteString(earningsReportLine(a.Reports[symbol]["market_report"], a.checkedBatch.AsOf))
 		fmt.Fprintf(&details, "\nТезис\n• %s\n\nУсловия отмены тезиса\n• %s",
 			strings.Join(intent.Thesis, "\n• "), strings.Join(intent.Invalidation, "\n• "))
 		sections = append(sections, researchSection{Title: symbol + " • Решение TradingAgents", Text: details.String()})
@@ -340,6 +356,46 @@ func (a archivedPortfolioResearch) securitySections(symbol string) []researchSec
 		sections = append(sections, researchSection{Title: symbol + " • " + section.title, Text: text})
 	}
 	return sections
+}
+
+func earningsReportLine(raw string, asOf time.Time) string {
+	var market struct {
+		Records []struct {
+			Provider string `json:"provider"`
+			RecordID string `json:"record_id"`
+			Payload  struct {
+				Earnings struct {
+					Status string   `json:"status"`
+					Dates  []string `json:"dates"`
+				} `json:"earnings_calendar"`
+			} `json:"payload"`
+		} `json:"records"`
+	}
+	if json.Unmarshal([]byte(raw), &market) != nil {
+		return ""
+	}
+	sessionDate := asOf.UTC().Format(time.DateOnly)
+	if eastern, err := time.LoadLocation("America/New_York"); err == nil {
+		sessionDate = asOf.In(eastern).Format(time.DateOnly)
+	}
+	for _, record := range market.Records {
+		calendar := record.Payload.Earnings
+		if record.Provider != "yahoo-finance" || record.RecordID != "completed-daily-technical" ||
+			calendar.Status != "provider_estimate" || len(calendar.Dates) < 1 || len(calendar.Dates) > 2 {
+			continue
+		}
+		valid := true
+		for i, day := range calendar.Dates {
+			if _, err := time.Parse(time.DateOnly, day); err != nil || i > 0 && day <= calendar.Dates[i-1] {
+				valid = false
+			}
+		}
+		if valid && calendar.Dates[len(calendar.Dates)-1] >= sessionDate {
+			return fmt.Sprintf("Ожидаемая отчётность Yahoo: %s. Время публикации неизвестно.\n",
+				strings.Join(calendar.Dates, " — "))
+		}
+	}
+	return ""
 }
 
 func displayResearchQuantity(raw string, decimals int) string {

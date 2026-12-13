@@ -8,7 +8,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event
 from typing import Annotated, Literal, get_args
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -17,24 +17,40 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.runnables import RunnableLambda
 from langsmith import tracing_context
-from pydantic import Field
+from pydantic import Field, ValidationError
 
-from tradingbot.adapters.tradingagents_worker import configured_runtime, run_engine_bridge
-from tradingbot.budget import CallBudget, CallBudgetExceeded
+from tradingbot.adapters.tradingagents_worker import (
+    WorkerDiagnostic,
+    WorkerEngineError,
+    configured_runtime,
+    run_engine_bridge,
+)
+from tradingbot.budget import CallBudget
 from tradingbot.contracts import (
     DECIMAL_PATTERN,
+    JUPITER_PORTFOLIO_PROFILE,
     AddOnlyCashReserveBPS,
     Contract,
     DecisionBatch,
     StrategyProfile,
 )
+from tradingbot.failures import ResearchFailure, ResearchFailureCode
 from tradingbot.llm_usage import LLMCall
 from tradingbot.operations import https_read_status
-from tradingbot.prepared_analysis import build_prepared_reports, check_prepared_completion_size
+from tradingbot.portfolio_trade_risk import TRADE_RISK_WIRE, compare_trade_risk
+from tradingbot.prepared_analysis import (
+    MARKET_CONTEXT_VERSION,
+    PreparedEvidenceTooLarge,
+    build_prepared_reports,
+    calculate_market_context,
+    check_prepared_completion_size,
+    prepare_market_input,
+)
 from tradingbot.research import create_decisions
 from tradingbot.research_job import Identifier, IdentityResearchJob
 from tradingbot.security_identity import load_identity_snapshot
 from tradingbot.snapshots import ArchiveReference
+from tradingbot.upstream import UpstreamError
 
 _OPENAI_ENDPOINT = "https://api.openai.com/v1"
 _DEFAULT_REQUEST_SECONDS = 60
@@ -45,18 +61,18 @@ class ProviderConfig(Contract):
     llm_provider: Literal["chatgpt", "openai"]
     deep_think_llm: Identifier
     reasoning_effort: ReasoningEffort | None = None
-    request_timeout_seconds: Annotated[int, Field(strict=True, ge=1, le=600)] | None = None
+    request_timeout_seconds: Annotated[int, Field(strict=True, ge=1, le=1_800)] | None = None
 
 
 class PreparedProviderJob(IdentityResearchJob):
     job_schema_version: Literal["0.3"]
     analysis_mode: Literal["prepared_provider"]
-    max_llm_calls: Annotated[int, Field(strict=True, ge=1, le=1)]
+    max_llm_calls: Annotated[int, Field(strict=True, ge=1, le=1)] | None = None
     strategy_profile: StrategyProfile = None
     add_only_cash_reserve_bps: AddOnlyCashReserveBPS = None
 
 
-class _LeasedBudget(CallBudget):
+class _LeasedUsage(CallBudget):
     def __init__(
         self,
         config: ProviderConfig,
@@ -66,20 +82,14 @@ class _LeasedBudget(CallBudget):
     ):
         self._provider = config.llm_provider
         self._model = config.deep_think_llm
-        super().__init__(1, fixed_identity=(self._provider, self._model))
+        super().__init__(None, fixed_identity=(self._provider, self._model))
         self._ensure_active = ensure_active
         self._authorize_call = authorize_call
         self._record_call = record_call
-        self._admission = Lock()
-        self._admitted = False
         self._recorded = Event()
 
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
         self._ensure_active()
-        with self._admission:
-            if self._admitted:
-                raise CallBudgetExceeded("prepared-provider research admits one model call")
-            self._admitted = True
         self._authorize_call(run_id)
         self._ensure_active()
         super().on_chat_model_start(serialized, messages, run_id=run_id, **kwargs)
@@ -187,9 +197,9 @@ def _provider_response(result: dict) -> LLMResult:
 
 
 class _PreparedProviderModel:
-    def __init__(self, config: dict, budget: _LeasedBudget, timeout: float):
+    def __init__(self, config: dict, usage: _LeasedUsage, timeout: float):
         self.config = config
-        self.budget = budget
+        self.usage = usage
         self.timeout = timeout
 
     def with_structured_output(self, schema):
@@ -207,13 +217,23 @@ class _PreparedProviderModel:
             "timeout_ms": max(1, int(self.timeout * 1_000)),
             "max_output_tokens": self.config["max_output_tokens"],
         }
+        if self.config.get("portfolio_agent"):
+            request["portfolio_agent"] = True
+            request["schema"] = schema.model_json_schema(mode="validation")
         env = {}
         if provider == "chatgpt":
-            request["chatgpt_auth_path"] = str(_chatgpt_auth_file())
-        elif key := _openai_api_key():
-            env["OPENAI_API_KEY"] = key
+            try:
+                request["chatgpt_auth_path"] = str(_chatgpt_auth_file())
+            except ValueError:
+                raise WorkerDiagnostic("chatgpt_sign_in_required", False) from None
         else:
-            raise ValueError("Set OPENAI_API_KEY_FILE or OPENAI_API_KEY for the selected provider")
+            try:
+                key = _openai_api_key()
+            except ValueError:
+                raise WorkerDiagnostic("openai_credentials_invalid", False) from None
+            if not key:
+                raise WorkerDiagnostic("openai_credentials_invalid", False)
+            env["OPENAI_API_KEY"] = key
 
         run_id = uuid4()
         admitted = False
@@ -222,38 +242,44 @@ class _PreparedProviderModel:
             nonlocal admitted
             if call != {"kind": "authorize_model_call"}:
                 raise ValueError("TradingAgents requested an unsupported operation")
-            self.budget.on_chat_model_start(None, [], run_id=run_id)
+            self.usage.on_chat_model_start(None, [], run_id=run_id)
             admitted = True
             return {"authorized": True}
 
         try:
             result = run_engine_bridge(
                 "provider.mjs", request, authorize,
-                ensure_active=self.budget._ensure_active, timeout=self.timeout, env=env,
+                ensure_active=self.usage._ensure_active, timeout=self.timeout, env=env,
             )
             if not admitted:
                 raise RuntimeError("TradingAgents did not request authorization to call the model")
             response = _provider_response(result)
         except Exception as exc:
             if admitted:
-                self.budget.on_llm_error(exc, run_id=run_id)
+                self.usage.on_llm_error(exc, run_id=run_id)
             raise
 
-        self.budget.on_llm_end(response, run_id=run_id)
-        proposal = json.loads(result["text"])
-        validated = schema.model_validate(proposal)
+        self.usage.on_llm_end(response, run_id=run_id)
+        try:
+            proposal = json.loads(result["text"])
+        except (ValueError, RecursionError):
+            raise WorkerDiagnostic("provider_invalid_json", True) from None
+        try:
+            validated = schema.model_validate(proposal)
+        except ValidationError:
+            raise WorkerDiagnostic("provider_invalid_schema", True) from None
         if any(
             not isinstance(intent["notional_usd"], str)
             or re.fullmatch(DECIMAL_PATTERN, intent["notional_usd"]) is None
             for intent in proposal["intents"]
         ):
-            raise ValueError("TradingAgents returned a noncanonical notional")
+            raise WorkerDiagnostic("provider_invalid_schema", True)
         return validated
 
 
 def _create_model(config: dict, *, callbacks: list, timeout: float):
-    (budget,) = callbacks
-    return _PreparedProviderModel(config, budget, timeout)
+    (usage,) = callbacks
+    return _PreparedProviderModel(config, usage, timeout)
 
 
 def analyze_prepared_provider(
@@ -270,33 +296,60 @@ def analyze_prepared_provider(
 ) -> dict:
     def ensure_active() -> None:
         if cancelled.is_set() or datetime.now(UTC) >= attempt_deadline:
-            raise RuntimeError("prepared-provider research attempt is no longer active")
+            raise ResearchFailure(ResearchFailureCode.ATTEMPT_ENDED)
 
     ensure_active()
-    job = PreparedProviderJob.model_validate(request)
+    try:
+        job = PreparedProviderJob.model_validate(request)
+    except ValidationError as exc:
+        raise ResearchFailure(ResearchFailureCode.JOB_INPUT_INVALID) from exc
     if job.identity_registry != owner_identity_registry or job.portfolio.as_of > datetime.now(UTC):
-        raise ValueError("prepared-provider research requires a current owner-pinned portfolio")
-    snapshot = load_identity_snapshot(
-        archive_root, job.data_manifest.model_dump(), job.identity_registry, job.portfolio.as_of,
-        job.security_bindings, positions=job.portfolio.positions,
-    )
-    if snapshot.source_mode != "local_archive":
-        raise ValueError("prepared-provider research requires a local archive")
-    reports = build_prepared_reports(snapshot, job.requested_symbols)
-    check_prepared_completion_size(reports)
-    upstream = configured_runtime()
+        raise ResearchFailure(ResearchFailureCode.JOB_INPUT_INVALID)
+    try:
+        snapshot = load_identity_snapshot(
+            archive_root, job.data_manifest.model_dump(), job.identity_registry, job.portfolio.as_of,
+            job.security_bindings, positions=job.portfolio.positions,
+        )
+        if snapshot.source_mode != "local_archive":
+            raise ResearchFailure(ResearchFailureCode.ARCHIVE_UNAVAILABLE)
+        reports = build_prepared_reports(snapshot, job.requested_symbols)
+        check_prepared_completion_size(reports)
+    except PreparedEvidenceTooLarge as exc:
+        raise ResearchFailure(ResearchFailureCode.EVIDENCE_TOO_LARGE) from exc
+    except (OSError, ValueError) as exc:
+        raise ResearchFailure(ResearchFailureCode.ARCHIVE_UNAVAILABLE) from exc
+    try:
+        upstream = configured_runtime()
+    except UpstreamError as exc:
+        raise ResearchFailure(ResearchFailureCode.RUNTIME_UNAVAILABLE) from exc
     reasoning = provider_config.reasoning_effort or os.environ.get(
         "TRADINGAGENTS_OPENAI_REASONING_EFFORT", "provider-default",
     )
     if reasoning not in get_args(ReasoningEffort):
-        raise ValueError("Invalid TRADINGAGENTS_OPENAI_REASONING_EFFORT")
+        raise ResearchFailure(ResearchFailureCode.PROVIDER_CONFIG_INVALID)
     config = provider_config.model_dump(exclude_none=True) | {
         "backend_url": _OPENAI_ENDPOINT, "reasoning_effort": reasoning, "llm_max_retries": 0,
-        "max_output_tokens": 1_500 if provider_config.llm_provider == "openai" else 32_000,
+        "max_output_tokens": (
+            1_500 if provider_config.llm_provider == "openai"
+            and job.strategy_profile != JUPITER_PORTFOLIO_PROFILE else 32_000
+        ),
     }
+    if job.strategy_profile == JUPITER_PORTFOLIO_PROFILE:
+        config["portfolio_agent"] = True
+    ensure_active()
+    market = prepare_market_input(reports, job.portfolio, snapshot)
+    try:
+        market_context = calculate_market_context(
+            market, ensure_active=ensure_active,
+            timeout=min(10, (attempt_deadline - datetime.now(UTC)).total_seconds()),
+        )
+    except WorkerEngineError as exc:
+        ensure_active()
+        raise ResearchFailure(ResearchFailureCode.RUNTIME_UNAVAILABLE) from exc
     with tracing_context(enabled=False):
         fingerprint = {
-            "analysis_mode": job.analysis_mode, "config": config, "decision_presentation": "ru-brief-v1"
+            "analysis_mode": job.analysis_mode, "config": config, "decision_presentation": "ru-brief-v1",
+            "market_context": MARKET_CONTEXT_VERSION,
         }
         if job.strategy_profile is not None:
             fingerprint["strategy_profile"] = job.strategy_profile
@@ -306,32 +359,43 @@ def analyze_prepared_provider(
             fingerprint,
             sort_keys=True, separators=(",", ":"), allow_nan=False,
         ).encode()).hexdigest()
-        budget = _LeasedBudget(provider_config, ensure_active, authorize_call, record_call)
+        usage = _LeasedUsage(provider_config, ensure_active, authorize_call, record_call)
         ensure_active()
         timeout = min(
             provider_config.request_timeout_seconds or _DEFAULT_REQUEST_SECONDS,
             (attempt_deadline - datetime.now(UTC)).total_seconds(),
         )
-        model = _create_model(config, callbacks=[budget], timeout=timeout)
-        with budget.role("portfolio_allocator"):
+        model = _create_model(config, callbacks=[usage], timeout=timeout)
+        with usage.role("portfolio_allocator"):
             decision = create_decisions(
                 model, reports, job.portfolio, strategy_profile=job.strategy_profile,
                 add_only_cash_reserve_bps=job.add_only_cash_reserve_bps,
                 russian_brief=True,
+                prompt_reports=market.reports, market_context=market_context,
             )
-        budget.require_completed_receipt()
+        usage.require_completed_receipt()
         batch = DecisionBatch.model_validate(
             decision.model_dump() | {"expires_at": min(decision.expires_at, attempt_deadline)}
         )
+    ensure_active()
+    try:
+        trade_risk = compare_trade_risk(
+            market, batch.intents, ensure_active=ensure_active,
+            timeout=min(10, (attempt_deadline - datetime.now(UTC)).total_seconds()),
+        )
+    except WorkerEngineError as exc:
+        ensure_active()
+        raise ResearchFailure(ResearchFailureCode.RUNTIME_UNAVAILABLE) from exc
     ensure_active()
     return {
         "result_schema_version": "0.4",
         "batch": batch.model_dump(mode="json"),
         "reports": reports,
-        "metadata": budget.summary() | {
+        "metadata": usage.summary() | {
             "source_mode": "prepared_archive_research",
             "alpha_measured": False,
             "intraday_pit_verified": False,
+            "portfolio_trade_risk": TRADE_RISK_WIRE.dump_python(trade_risk, mode="json"),
             "provenance": {
                 "job_id": str(job.job_id),
                 "attempt": attempt,

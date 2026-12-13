@@ -57,6 +57,21 @@ func XStocksResearchOpen(at time.Time) bool {
 	return local.Hour() < 20
 }
 
+// shadowRegularSession limits the equity reference to the regular NYSE
+// session. The wider xStocks trading session has different price availability.
+func shadowRegularSession(at time.Time) bool {
+	if !XStocksResearchOpen(at) {
+		return false
+	}
+	local := at.In(newYork)
+	minute := local.Hour()*60 + local.Minute()
+	closeMinute := 16 * 60
+	if _, short := marketEarlyCloses[local.Format(time.DateOnly)]; short {
+		closeMinute = 13 * 60
+	}
+	return minute >= 9*60+30 && minute < closeMinute
+}
+
 // NextXStocksResearchRun returns the next open :07 slot, or zero when calendar
 // coverage ends. It does not replay passed slots after downtime.
 func NextXStocksResearchRun(after time.Time) time.Time {

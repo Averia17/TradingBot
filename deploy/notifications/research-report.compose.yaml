@@ -1,6 +1,6 @@
 services:
   research-report-gateway:
-    image: nginx:stable-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    image: nginx:stable-alpine@sha256:f0727776f9401cbf050049551a438f4a5343b007220b14c9432af54a0bb9a849
     entrypoint: [nginx, -c, /etc/nginx/research-report.conf, -g, 'daemon off;']
     user: '101:101'
     configs:
@@ -8,7 +8,7 @@ services:
         target: /etc/nginx/research-report.conf
     networks: [research-commands, research-local-api]
     read_only: true
-    restart: unless-stopped
+    restart: ${TRADINGBOT_DESKTOP_RESTART_POLICY:-unless-stopped}
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

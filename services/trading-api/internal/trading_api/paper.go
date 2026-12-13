@@ -169,6 +169,10 @@ func writePaperError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "paper_snapshot_stale")
 	case errors.Is(err, accounts.ErrExpired):
 		writeError(w, http.StatusConflict, "paper_quote_expired")
+	case errors.Is(err, accounts.ErrInsufficientCash):
+		writeProblem(w, http.StatusConflict, "paper_insufficient_funds", "paper_insufficient_cash")
+	case errors.Is(err, accounts.ErrInsufficientQuantity):
+		writeProblem(w, http.StatusConflict, "paper_insufficient_funds", "paper_insufficient_quantity")
 	case errors.Is(err, accounts.ErrInsufficient):
 		writeError(w, http.StatusConflict, "paper_insufficient_funds")
 	case errors.Is(err, accounts.ErrConflict):

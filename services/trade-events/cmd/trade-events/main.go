@@ -20,7 +20,6 @@ import (
 
 func main() {
 	requeue := flag.Int64("requeue-task", 0, "requeue a failed trade outbox task by ID and exit")
-	paperLedger := flag.Bool("paper-ledger", false, "relay authoritative virtual paper fills from Accounts")
 	paperLedgerDirect := flag.Bool("paper-ledger-direct", false, "publish paper fills from Accounts directly to Kafka after draining any queued paper fills")
 	paperAccount := flag.Bool("paper-account", false, "relay authoritative paper account events and publish account heads")
 	replayAccount := flag.String("replay-paper-account", "", "republish the retained source events of one paper account and exit")
@@ -30,8 +29,8 @@ func main() {
 	defer stop()
 	var err error
 	if *alertListen == "" {
-		err = run(ctx, *requeue, *paperLedger, *paperLedgerDirect, *paperAccount, *replayAccount)
-	} else if *requeue != 0 || *paperLedger || *paperLedgerDirect || *paperAccount || *replayAccount != "" {
+		err = run(ctx, *requeue, *paperLedgerDirect, *paperAccount, *replayAccount)
+	} else if *requeue != 0 || *paperLedgerDirect || *paperAccount || *replayAccount != "" {
 		err = errors.New("operations outbox and trade relay modes are mutually exclusive")
 	} else {
 		err = runAlerts(ctx, *alertListen)
@@ -42,15 +41,14 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, paperAccount bool, replayAccount string) error {
+func run(ctx context.Context, requeue int64, paperLedgerDirect, paperAccount bool, replayAccount string) error {
 	dsn := os.Getenv("TRADINGBOT_DATABASE_URL")
-	fillMode := paperLedger || paperLedgerDirect
 	accountMode := paperAccount || replayAccount != ""
-	if !fillMode && !accountMode && requeue == 0 {
+	if !paperLedgerDirect && !accountMode && requeue == 0 {
 		return errors.New("specify an Accounts relay or maintenance mode")
 	}
-	if accountMode && (fillMode || requeue != 0 || paperAccount && replayAccount != "") ||
-		paperLedgerDirect && (paperLedger || requeue != 0) {
+	if accountMode && (paperLedgerDirect || requeue != 0 || paperAccount && replayAccount != "") ||
+		paperLedgerDirect && requeue != 0 {
 		return errors.New("trade-events relay and maintenance modes are mutually exclusive")
 	}
 	if paperLedgerDirect && dsn != "" {
@@ -69,7 +67,7 @@ func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, pap
 	if err != nil {
 		return err
 	}
-	if fillMode && kafkaConfig.Topic != fill_event.PaperTopic {
+	if paperLedgerDirect && kafkaConfig.Topic != fill_event.PaperTopic {
 		return errors.New("paper fill relay requires the dedicated paper topic")
 	}
 	if accountMode && kafkaConfig.Topic != outbox.PaperAccountTopic {
@@ -121,10 +119,7 @@ func run(ctx context.Context, requeue int64, paperLedger, paperLedgerDirect, pap
 	stopHealth := startRelayHealth(queue, producer, kafkaConfig.Topic, paperSource)
 	defer stopHealth()
 	slog.Info("trade relay started", "topic", kafkaConfig.Topic)
-	if paperAccount {
-		return queue.RelayPaperAccounts(ctx, producer, paperSource, headInterval)
-	}
-	return queue.RelayPaper(ctx, producer, paperSource)
+	return queue.RelayPaperAccounts(ctx, producer, paperSource, headInterval)
 }
 
 func loadPaperSource() (*outbox.PaperSource, error) {

@@ -17,7 +17,11 @@ import (
 	"tradingbot/trading-api/internal/paper_risk"
 )
 
-var ErrNoInteractiveResearchTargets = errors.New("paper account and watchlist are empty")
+var (
+	ErrNoInteractiveResearchTargets  = errors.New("paper account and watchlist are empty")
+	ErrInteractiveAccountUnavailable = errors.New("could not read consistent PAPER account state")
+	ErrInteractiveMarketUnavailable  = errors.New("could not verify current research market data")
+)
 
 type InteractiveResearch struct {
 	archiveRoot string
@@ -55,6 +59,7 @@ type interactiveMarketInput struct {
 	MaxMarketAgeHours     int                              `json:"max_market_age_hours"`
 	StrategyProfile       contract.ResearchStrategyProfile `json:"strategy_profile,omitempty"`
 	AddOnlyCashReserveBPS contract.AddOnlyCashReserveBPS   `json:"add_only_cash_reserve_bps,omitempty"`
+	ResearchScope         json.RawMessage                  `json:"research_scope,omitempty"`
 }
 
 // Prepare reads the current versioned PAPER account and the latest owner
@@ -67,20 +72,20 @@ func (p *InteractiveResearch) Prepare(ctx context.Context, ledger EntryLedger, a
 	asOf := now.UTC().Truncate(time.Microsecond)
 	account, err := ledger.GetAccount(ctx, accountID)
 	if err != nil {
-		return PreparedInteractiveResearch{}, fmt.Errorf("read paper research account: %w", err)
+		return PreparedInteractiveResearch{}, fmt.Errorf("%w: %w", ErrInteractiveAccountUnavailable, err)
 	}
 	if account.ID != accountID || account.Version < 1 {
-		return PreparedInteractiveResearch{}, accounts.ErrStale
+		return PreparedInteractiveResearch{}, fmt.Errorf("%w: %w", ErrInteractiveAccountUnavailable, accounts.ErrStale)
 	}
 	if len(account.Positions) == 0 && len(watch) == 0 {
 		return PreparedInteractiveResearch{}, ErrNoInteractiveResearchTargets
 	}
 	events, err := ledger.Events(ctx, account.ID, account.Version-1, 1)
 	if err != nil {
-		return PreparedInteractiveResearch{}, fmt.Errorf("read paper research account version: %w", err)
+		return PreparedInteractiveResearch{}, fmt.Errorf("%w: %w", ErrInteractiveAccountUnavailable, err)
 	}
 	if len(events) != 1 || events[0].AccountVersion != account.Version || events[0].RecordedAt.IsZero() || events[0].RecordedAt.After(asOf) {
-		return PreparedInteractiveResearch{}, accounts.ErrStale
+		return PreparedInteractiveResearch{}, fmt.Errorf("%w: %w", ErrInteractiveAccountUnavailable, accounts.ErrStale)
 	}
 	root, err := os.OpenRoot(p.archiveRoot)
 	if err != nil {
@@ -114,7 +119,7 @@ func (p *InteractiveResearch) Prepare(ctx context.Context, ledger EntryLedger, a
 	}
 	marketAsOf, err := verifyInteractiveMarket(root, input.DataManifest, entries, asOf, time.Duration(input.MaxMarketAgeHours)*time.Hour)
 	if err != nil {
-		return PreparedInteractiveResearch{}, err
+		return PreparedInteractiveResearch{}, fmt.Errorf("%w: %w", ErrInteractiveMarketUnavailable, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return PreparedInteractiveResearch{}, err

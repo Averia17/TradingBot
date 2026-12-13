@@ -3,8 +3,6 @@ package tests
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"net/http"
 	"os"
 	"os/exec"
@@ -141,41 +139,6 @@ func TestReservationBridgeCommand_InvalidListen(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestKMSPreflightCommand_Success(t *testing.T) {
-	binary := buildCommand(t, "jupiter-kms-preflight")
-	wallet, approval, owner := solana.NewWallet(), solana.NewWallet(), solana.NewWallet()
-	encoded := func(w *solana.Wallet) string {
-		public := w.PublicKey()
-		return base64.StdEncoding.EncodeToString(public[:])
-	}
-	configuration := []string{
-		"TRADINGBOT_JUPITER_WALLET=" + wallet.PublicKey().String(),
-		"TRADINGBOT_JUPITER_APPROVAL_PUBLIC_KEY=" + encoded(approval),
-		"TRADINGBOT_JUPITER_OWNER_POLICY_PUBLIC_KEY=" + encoded(owner),
-		"TRADINGBOT_JUPITER_WALLET_KMS_KEY_ARN=arn:aws:kms:eu-central-1:123456789012:key/11111111-1111-4111-8111-111111111111",
-		"TRADINGBOT_JUPITER_APPROVAL_KMS_KEY_ARN=arn:aws:kms:eu-central-1:123456789012:key/22222222-2222-4222-8222-222222222222",
-	}
-	t.Run("success", func(t *testing.T) {
-		output, err := runCommand(t, binary, configuration)
-		var got struct {
-			ConfigurationValidated bool   `json:"configuration_validated"`
-			PublicKeysVerified     bool   `json:"public_keys_verified"`
-			ChallengesVerified     bool   `json:"challenges_verified"`
-			Wallet                 string `json:"wallet"`
-		}
-		if err != nil || json.Unmarshal(output, &got) != nil || !got.ConfigurationValidated ||
-			got.Wallet != wallet.PublicKey().String() || got.PublicKeysVerified || got.ChallengesVerified {
-			t.Fatalf("preflight output = %s, error = %v", output, err)
-		}
-	})
-	t.Run("empty_wallet", func(t *testing.T) {
-		output, err := runCommand(t, binary, configuration[1:])
-		if err == nil || !strings.Contains(string(output), "TRADINGBOT_JUPITER_WALLET must be a canonical Solana public address") {
-			t.Fatalf("preflight output = %s, error = %v", output, err)
-		}
-	})
 }
 
 func buildCommand(t *testing.T, name string) string {

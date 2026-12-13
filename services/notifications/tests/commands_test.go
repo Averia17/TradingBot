@@ -291,9 +291,16 @@ func TestResearchRefreshRefusal(t *testing.T) {
 		name, body, text string
 		status           int
 	}{
-		{"empty_inputs", `{"error":"research_input_unavailable"}`, "Актуальные данные для запуска TradingAgents пока недоступны.", http.StatusServiceUnavailable},
-		{"expired_job", fmt.Sprintf(`{"schema_version":"1.0","status":"expired","job_id":%q}`, jobID), "Истёк срок выполнения анализа TradingAgents.", http.StatusOK},
-		{"failed_job", fmt.Sprintf(`{"schema_version":"1.0","status":"failed","job_id":%q}`, jobID), "Анализ TradingAgents завершился ошибкой.", http.StatusOK},
+		{"empty_inputs", `{"error":"research_input_unavailable","category":"dependency","detail":"PRIVATE EXTERNAL TEXT"}`,
+			"Проверьте счёт PAPER и обновление архива рыночных данных.", http.StatusServiceUnavailable},
+		{"no_targets", `{"error":"research_input_unavailable","reason":"research_no_targets"}`,
+			"Выберите бумагу через /papers available", http.StatusUnprocessableEntity},
+		{"market_archive", `{"error":"research_input_unavailable","reason":"research_market_unavailable"}`,
+			"Для выбранных бумаг нет актуальных данных в архиве.", http.StatusServiceUnavailable},
+		{"expired_job", fmt.Sprintf(`{"schema_version":"1.0","status":"expired","job_id":%q,"stop_reason":"research_snapshot_expired"}`, jobID),
+			"Истёк срок актуальности снимка портфеля", http.StatusOK},
+		{"failed_job", fmt.Sprintf(`{"schema_version":"1.0","status":"failed","job_id":%q}`, jobID),
+			"Причина в записи задания отсутствует.", http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			research := testServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -310,7 +317,7 @@ func TestResearchRefreshRefusal(t *testing.T) {
 			bot, stub := telegramCommands(t)
 			ctx := startCommands(t, bot, "", research.URL, strings.Repeat("a", 64))
 			stub.command(1, ownerID, "/research")
-			if got := reply(t, ctx, stub).Text; got != tc.text {
+			if got := reply(t, ctx, stub).Text; !strings.Contains(got, tc.text) || strings.Contains(got, "PRIVATE EXTERNAL TEXT") {
 				t.Fatalf("unexpected Telegram response %q", got)
 			}
 		})

@@ -2,15 +2,16 @@
 
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Sequence
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from tradingbot.contracts import Contract, Position, Symbol
 from tradingbot.paper_memory import PAPER_KIND, PaperInstrument
 from tradingbot.snapshots import (
+    ArchivedListing,
     ArchiveRecord,
     ArchiveReference,
     CaptureTime,
@@ -61,6 +62,11 @@ class StablePointInTimeSnapshot(PointInTimeSnapshot):
     schema_version: Literal["0.2"] = "0.2"
     identity_registry: ArchiveReference
     security_bindings: tuple[SecurityBinding, ...]
+    _history_bounds: dict[str, date] = PrivateAttr(default_factory=dict)
+
+    def history_bound(self, symbol: str) -> date:
+        """The latest date on which the active identity or listing became effective."""
+        return self._history_bounds[symbol]
 
 
 class IdentityProjectionError(ValueError):
@@ -202,6 +208,7 @@ class IdentitySnapshotProjector:
                 self._active_by_symbol[entry.symbol][index] = entry
                 self._active_by_security_id[entry.security_id][index] = entry
         self._verified_records: dict[tuple[str, str], tuple[ArchiveRecord, ...]] = {}
+        self._history_bounds: dict[tuple[str, str], date] = {}
 
     def records_for(self, binding: SecurityBinding) -> tuple[ArchiveRecord, ...]:
         key = binding.symbol, binding.security_id
@@ -248,6 +255,8 @@ class IdentitySnapshotProjector:
             and _record_matches_registry_entry(record, entry)
         )
         records = tuple(sorted(selected, key=ArchiveRecord.key))
+        listing = ArchivedListing.model_validate(state.evidence.payload)
+        self._history_bounds[key] = max(entry.effective_at, listing.effective_at).date()
         self._verified_records[key] = records
         return records
 
@@ -256,7 +265,7 @@ class IdentitySnapshotProjector:
         selected = self._macro_records.copy()
         for binding in bindings:
             selected.extend(self.records_for(binding))
-        return StablePointInTimeSnapshot(
+        snapshot = StablePointInTimeSnapshot(
             source_mode=self._snapshot.source_mode,
             archive=self._snapshot.archive,
             as_of=self._snapshot.as_of,
@@ -265,6 +274,11 @@ class IdentitySnapshotProjector:
             identity_registry=self._registry_pin,
             security_bindings=bindings,
         )
+        snapshot._history_bounds = {
+            binding.symbol: self._history_bounds[binding.symbol, binding.security_id]
+            for binding in bindings
+        }
+        return snapshot
 
 
 def project_identity_snapshot(

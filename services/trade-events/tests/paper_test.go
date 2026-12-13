@@ -14,44 +14,24 @@ import (
 )
 
 func TestPaperFillRelay(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		direct       bool
-		publications int64
-	}{
-		{"queued_success", false, 1},
-		{"direct_success", true, 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := setup(t)
-			entry := decode[accountEntry](t, fixture(t, "valid-paper-outbox-fill"))
-			want := decode[map[string]any](t, entry.Payload)
-			consumer := s.consumeNew(t, fill_event.PaperTopic)
-			offset := s.end(t, fill_event.PaperTopic)
-			source, acks := paperFillSource(t, entry)
-			var dsn string
-			if tc.direct {
-				s.start(t, func(ctx context.Context) error { return outbox.RelayPaperFillsDirect(ctx, s.producer, source) })
-			} else {
-				dsn = testDatabase(t, s.ctx)
-				queue := s.openQueue(t, dsn)
-				s.start(t, func(ctx context.Context) error { return queue.RelayPaper(ctx, s.producer, source) })
-			}
-			for range tc.publications {
-				record := s.record(t, consumer)
-				got := decode[map[string]any](t, record.Value)
-				if string(record.Key) != want["id"] || !reflect.DeepEqual(got, want) {
-					t.Fatalf("published fill differs from Accounts: %s", record.Value)
-				}
-			}
-			waitFor(t, s.ctx, func() bool { return acks.Load() == 2 })
-			if dsn != "" {
-				s.waitForCompletedTask(t, dsn)
-			}
-			if got := s.end(t, fill_event.PaperTopic) - offset; got != tc.publications {
-				t.Fatalf("published %d events, want %d", got, tc.publications)
-			}
-		})
+	s := setup(t)
+	entry := decode[accountEntry](t, fixture(t, "valid-paper-outbox-fill"))
+	want := decode[map[string]any](t, entry.Payload)
+	consumer := s.consumeNew(t, fill_event.PaperTopic)
+	offset := s.end(t, fill_event.PaperTopic)
+	source, acks := paperFillSource(t, entry)
+	s.start(t, func(ctx context.Context) error { return outbox.RelayPaperFillsDirect(ctx, s.producer, source) })
+	const publications = 2
+	for range publications {
+		record := s.record(t, consumer)
+		got := decode[map[string]any](t, record.Value)
+		if string(record.Key) != want["id"] || !reflect.DeepEqual(got, want) {
+			t.Fatalf("published fill differs from Accounts: %s", record.Value)
+		}
+	}
+	waitFor(t, s.ctx, func() bool { return acks.Load() == 2 })
+	if got := s.end(t, fill_event.PaperTopic) - offset; got != publications {
+		t.Fatalf("published %d events, want %d", got, publications)
 	}
 }
 

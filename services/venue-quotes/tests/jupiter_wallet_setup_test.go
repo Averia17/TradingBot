@@ -70,3 +70,38 @@ func TestJupiterWalletSetup_XStockOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestJupiterWalletSetup_AdditionalMintOnlyCreatesTokenAccount(t *testing.T) {
+	const mint = "XsXcJ6GZ9kVnjqGsjBnktRcuwMBmvKWh8S93RefZ1rF"
+	if _, err := jupiter_wallet_setup.Accounts([]string{mint}); err == nil {
+		t.Fatal("account setup for a live portfolio accepted a setup-only mint")
+	}
+	if _, err := jupiter_wallet_setup.SetupOnlyAccounts([]string{mint, mint}); err == nil {
+		t.Fatal("setup accepted a duplicate mint")
+	}
+	accounts, err := jupiter_wallet_setup.SetupOnlyAccounts([]string{mint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payer, owner, hash := solana.PublicKey{1}, solana.PublicKey{2}, solana.Hash{3}
+	untagged := jupiter_wallet_setup.Account{Mint: accounts[0].Mint, Program: solana.Token2022ProgramID}
+	if _, err := jupiter_wallet_setup.DraftTransaction(payer, owner, []jupiter_wallet_setup.Account{untagged}, hash); err == nil {
+		t.Fatal("draft accepted an account outside the admitted setup")
+	}
+	draft, err := jupiter_wallet_setup.DraftTransaction(payer, owner, accounts, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := solana.TransactionFromBase64(draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tx.Message.Instructions) != 1 {
+		t.Fatal("expected a single instruction")
+	}
+	ix := tx.Message.Instructions[0]
+	if tx.Message.AccountKeys[ix.ProgramIDIndex] != solana.SPLAssociatedTokenAccountProgramID ||
+		len(ix.Data) != 1 || ix.Data[0] != 1 {
+		t.Fatal("expected only an idempotent associated token account instruction")
+	}
+}

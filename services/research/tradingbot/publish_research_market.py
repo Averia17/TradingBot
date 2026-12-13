@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import re
+import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPConnection, HTTPException
@@ -17,9 +18,10 @@ from urllib.parse import urlsplit
 from pydantic import Field
 
 from tradingbot.contracts import Contract
-from tradingbot.market_capture import capture_market
+from tradingbot.earnings_observations import archive_earnings, earnings_near
+from tradingbot.market_capture import capture_benchmark, capture_market
 from tradingbot.prepared_analysis import build_prepared_reports, check_prepared_completion_size
-from tradingbot.research_disclosures import collect_disclosures
+from tradingbot.research_disclosures import DisclosureCaptureError, collect_disclosures
 from tradingbot.security_identity import (
     RegistryEntry,
     SecurityBinding,
@@ -131,7 +133,8 @@ def publish_market(
     *,
     archive_root: Path | None = None,
     check_collection: Callable[[], None] | None = None,
-    collect_sec: Callable[[Path, Sequence[RegistryEntry]], Sequence[ArchiveRecord]] | None = None,
+    collect_sec: Callable[[Path, Sequence[RegistryEntry], set[str]], Sequence[ArchiveRecord]] | None = None,
+    watchlist_revision: int | None = None,
 ) -> ArchiveReference:
     """Publish market evidence for a single owner-managed descriptor."""
     bindings = _distinct_bindings(bindings)
@@ -142,6 +145,8 @@ def publish_market(
     settings = decode_pinned_json(original)
     if not isinstance(settings, dict) or settings.get("schema_version") != "0.1":
         raise ValueError("unsupported research input descriptor")
+    if "research_scope" in settings and watchlist_revision is None:
+        raise ValueError("this research input is managed by the Trading API watchlist")
     max_age_hours = settings.get("max_market_age_hours")
     if type(max_age_hours) is not int or not 1 <= max_age_hours <= 168:
         raise ValueError("maximum market age must be between 1 and 168 hours")
@@ -158,9 +163,17 @@ def publish_market(
             raise ValueError(f"{entry.symbol}: Yahoo market data is not approved by the registry")
 
     replacements: dict[tuple[str, str, str, str], ArchiveRecord] = {}
+    previous_by_key = {item.key(): item for item in archive.records}
     trades: list[ArchiveRecord] = []
+    urgent_disclosures: set[str] = set()
     for binding in bindings:
         trade, technical = capture_market(binding.symbol)
+        previous = previous_by_key.get(technical.key())
+        if previous is not None and previous.payload.get("security_id") != binding.security_id:
+            previous = None
+        technical = archive_earnings(technical, trade, previous)
+        if earnings_near(technical):
+            urgent_disclosures.add(binding.symbol)
         trades.append(trade)
         for item in (trade, technical):
             updated = item.model_copy(
@@ -170,7 +183,18 @@ def publish_market(
             )
             replacements[item.key()] = updated
 
-    disclosures = collect_sec(root, entries) if collect_sec is not None else ()
+    benchmark = capture_benchmark()
+    if benchmark is not None:
+        replacements[benchmark.key()] = benchmark
+
+    try:
+        disclosures = collect_sec(root, entries, urgent_disclosures) if collect_sec is not None else ()
+    except DisclosureCaptureError as exc:
+        if check_collection is None:
+            raise
+        # The complete batch must pass the prepared evidence check before it is published.
+        print(f"{exc}. Checking previously archived disclosures.", file=sys.stderr)
+        disclosures = ()
     cutoff = datetime.now(UTC)
     for trade in trades:
         if cutoff - trade.event_time > timedelta(hours=max_age_hours):
@@ -178,7 +202,7 @@ def publish_market(
     for previous in archive.records:
         replacement = replacements.get(previous.key())
         if replacement is not None and (
-            previous.payload.get("security_id") != replacement.payload["security_id"]
+            previous.payload.get("security_id") != replacement.payload.get("security_id")
             or replacement.event_time < previous.event_time
         ):
             raise ValueError(
@@ -202,6 +226,11 @@ def publish_market(
     digest = hashlib.sha256(raw).hexdigest()
     pin = ArchiveReference(ref=f"market-{digest}.json", sha256=digest)
     new_settings = settings | {"data_manifest": pin.model_dump(mode="json")}
+    if watchlist_revision is not None:
+        new_settings["research_scope"] = {
+            "watchlist_revision": watchlist_revision,
+            "securities": [binding.model_dump(mode="json") for binding in bindings],
+        }
     encoded_settings = _encode(new_settings)
     if len(encoded_settings) > _MAX_DESCRIPTOR_BYTES:
         raise ValueError("updated research input descriptor exceeds the document limit")
@@ -250,8 +279,8 @@ def main(argv: list[str] | None = None) -> int:
     if bool(args.sec_capture) != bool(args.sec_contact_file):
         parser.error("--sec-capture and --sec-contact-file must be configured together")
 
-    def collect_sec(root: Path, entries: Sequence[RegistryEntry]) -> Sequence[ArchiveRecord]:
-        return collect_disclosures(root, args.sec_capture, args.sec_contact_file, entries)
+    def collect_sec(root: Path, entries: Sequence[RegistryEntry], urgent: set[str]) -> Sequence[ArchiveRecord]:
+        return collect_disclosures(root, args.sec_capture, args.sec_contact_file, entries, urgent=urgent)
 
     capture = collect_sec if args.sec_capture else None
     try:
@@ -274,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
             published = publish_market(
                 descriptor, scope.identity_registry, scope.securities,
                 archive_root=root, check_collection=check_collection, collect_sec=capture,
+                watchlist_revision=scope.watchlist_revision,
             )
         else:
             if not all((args.descriptor, args.registry_ref, args.registry_sha256)) or any(

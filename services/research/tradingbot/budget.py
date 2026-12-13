@@ -32,12 +32,12 @@ class CallBudget(BaseCallbackHandler):
 
     def __init__(
         self,
-        max_calls: int,
+        max_calls: int | None,
         *,
         identities: dict[ModelIdentity, ModelIdentity] | None = None,
         fixed_identity: ModelIdentity | None = None,
     ):
-        if max_calls <= 0:
+        if max_calls is not None and max_calls <= 0:
             raise ValueError("max_calls must be positive")
         self.max_calls = max_calls
         self._lock = Lock()
@@ -64,7 +64,7 @@ class CallBudget(BaseCallbackHandler):
         metadata = metadata or {}
         callback_identity = metadata.get("ls_provider"), metadata.get("ls_model_name")
         with self._lock:
-            if len(self._attempts) >= self.max_calls:
+            if self.max_calls is not None and len(self._attempts) >= self.max_calls:
                 raise CallBudgetExceeded(f"LLM call budget of {self.max_calls} exhausted")
             if run_id in self._attempts:
                 raise RuntimeError("LLM call run ID has already been admitted")
@@ -137,7 +137,7 @@ def capture_usage(path: Path | None, budget: CallBudget, source: CaptureSource):
     if path is None:
         yield
         return
-    if budget.max_calls > MAX_CAPTURE_CALLS:
+    if budget.max_calls is not None and budget.max_calls > MAX_CAPTURE_CALLS:
         raise ValueError("max_calls exceeds the usage capture limit")
     # Claim the destination before invoking a model. An interrupted write is
     # distinguishable from valid evidence by the strict document parser.

@@ -20,7 +20,6 @@ type researchBudget struct {
 	Limit                 *int   `json:"max_llm_calls,omitempty"`
 	DurablePermits        int    `json:"durable_permits"`
 	UnconfirmedPermits    int    `json:"unconfirmed_permits"`
-	GuaranteedRemaining   *int   `json:"guaranteed_remaining_llm_calls,omitempty"`
 	LegacyBudgetUnknown   bool   `json:"legacy_budget_unknown"`
 	CompletedAttempt      *int   `json:"completed_attempt,omitempty"`
 	ReportedCalls         *int   `json:"reported_llm_calls,omitempty"`
@@ -35,24 +34,19 @@ func checkBudget(ctx context.Context, tx pgx.Tx, r *report) error {
 	var completedAt *time.Time
 	var registrySHA string
 	var attemptsMatchRegistry bool
-	var currentAttempt, completionPermits, distinctRemainders, minRemainder, maxRemainder int
+	var currentAttempt, completionPermits int
 	err := tx.QueryRow(ctx, `SELECT j.status, j.attempt_count, j.legacy_budget_unknown, j.request, j.request_sha256,
 		j.created_at, j.identity_registry_sha256,
 		NOT EXISTS(SELECT 1 FROM research_job_attempts a WHERE a.job_id=j.id AND a.identity_registry_sha256<>j.identity_registry_sha256),
-		r.payload, r.payload_sha256, r.attempt, r.completed_at, permits.total, permits.completed, permits.distinct_remainders,
-		permits.min_remainder, permits.max_remainder
+		r.payload, r.payload_sha256, r.attempt, r.completed_at, permits.total, permits.completed
 		FROM research_jobs j LEFT JOIN research_job_results r ON r.job_id=j.id
 		CROSS JOIN LATERAL (
 			SELECT count(*)::integer AS total,
-				count(*) FILTER (WHERE p.attempt=r.attempt)::integer AS completed,
-				count(DISTINCT p.remaining_llm_calls)::integer AS distinct_remainders,
-				COALESCE(min(p.remaining_llm_calls),0) AS min_remainder,
-				COALESCE(max(p.remaining_llm_calls),0) AS max_remainder
+				count(*) FILTER (WHERE p.attempt=r.attempt)::integer AS completed
 			FROM research_call_permits p WHERE p.job_id=j.id
 		) permits WHERE j.id=$1`, b.JobID).Scan(&b.Status, &currentAttempt, &b.LegacyBudgetUnknown, &archivedJob.Request, &requestHash,
 		&archivedJob.CreatedAt, &registrySHA, &attemptsMatchRegistry, &archivedResult.Payload, &completionHash,
-		&b.CompletedAttempt, &completedAt, &b.DurablePermits, &completionPermits, &distinctRemainders,
-		&minRemainder, &maxRemainder)
+		&b.CompletedAttempt, &completedAt, &b.DurablePermits, &completionPermits)
 	if errors.Is(err, pgx.ErrNoRows) {
 		r.add("research_job_not_found")
 		return nil
@@ -66,7 +60,7 @@ func checkBudget(ctx context.Context, tx pgx.Tx, r *report) error {
 	var input struct {
 		Version  string          `json:"job_schema_version"`
 		ID       string          `json:"job_id"`
-		Limit    int             `json:"max_llm_calls"`
+		Limit    *int            `json:"max_llm_calls"`
 		Registry json.RawMessage `json:"identity_registry"`
 	}
 	parsed := json.Unmarshal(archivedJob.Request, &input) == nil
@@ -76,19 +70,10 @@ func checkBudget(ctx context.Context, tx pgx.Tx, r *report) error {
 		validBinding = trading_api.CheckArchivedIdentityRequest(archivedJob, registrySHA)
 	}
 	if !parsed || !matchesDigest(archivedJob.Request, requestHash) || !validBinding || !attemptsMatchRegistry ||
-		input.ID != b.JobID || input.Limit < 1 || input.Limit > 64 {
+		input.ID != b.JobID || input.Version != "0.3" && (input.Limit == nil || *input.Limit < 1 || *input.Limit > 64) {
 		r.add("research_budget_invalid")
 	} else {
-		b.Limit = &input.Limit
-		remaining := input.Limit - b.DurablePermits
-		switch {
-		case remaining < 0:
-			r.add("research_budget_overrun")
-		case b.DurablePermits > 0 && (distinctRemainders != b.DurablePermits || minRemainder != remaining || maxRemainder != input.Limit-1):
-			r.add("research_permit_sequence_mismatch")
-		case !b.LegacyBudgetUnknown:
-			b.GuaranteedRemaining = &remaining
-		}
+		b.Limit = input.Limit
 	}
 
 	b.UnconfirmedPermits = b.DurablePermits
@@ -116,7 +101,7 @@ func checkReportedUsage(r *report, job jobs.Job, receipt jobs.Result, hash []byt
 	}
 	if !matchesDigest(receipt.Payload, hash) || json.Unmarshal(receipt.Payload, &result) != nil ||
 		bound != (result.Version == "0.3" || result.Version == "0.4") ||
-		bound && (r.Research.Limit == nil || trading_api.ValidateArchivedResearchResult(job, receipt) != nil) {
+		bound && trading_api.ValidateArchivedResearchResult(job, receipt) != nil {
 		r.add("research_result_integrity_failed")
 		return
 	}

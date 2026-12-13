@@ -15,11 +15,10 @@ import (
 // lockedJob is the worker-facing state under the owning job's row lock.
 // Heartbeats, retries, permits, callbacks and completion all advance from it.
 type lockedJob struct {
-	tx                  pgx.Tx
-	id                  string
-	status              string
-	attempt             int
-	legacyBudgetUnknown bool
+	tx      pgx.Tx
+	id      string
+	status  string
+	attempt int
 }
 
 func (s *Store) beginWorkerJob(ctx context.Context, id, operation string) (lockedJob, error) {
@@ -40,8 +39,8 @@ func (s *Store) beginWorkerJob(ctx context.Context, id, operation string) (locke
 
 func lockJob(ctx context.Context, tx pgx.Tx, id string) (lockedJob, error) {
 	job := lockedJob{tx: tx}
-	err := tx.QueryRow(ctx, `SELECT id::text, status, attempt_count, legacy_budget_unknown
-		FROM research_jobs WHERE id = $1 FOR UPDATE`, id).Scan(&job.id, &job.status, &job.attempt, &job.legacyBudgetUnknown)
+	err := tx.QueryRow(ctx, `SELECT id::text, status, attempt_count
+		FROM research_jobs WHERE id = $1 FOR UPDATE`, id).Scan(&job.id, &job.status, &job.attempt)
 	return job, err
 }
 
@@ -77,8 +76,16 @@ func (j lockedJob) workerLease(ctx context.Context, workerID, token string) (Lea
 	return lease, now, nil
 }
 
-func (j lockedJob) setStatus(ctx context.Context, status string) error {
-	if _, err := j.tx.Exec(ctx, `UPDATE research_jobs SET status = $2 WHERE id = $1`, j.id, status); err != nil {
+type stopReason string
+
+const (
+	stopAttemptsExhausted stopReason = "research_attempts_exhausted"
+	stopSnapshotExpired   stopReason = "research_snapshot_expired"
+)
+
+func (j lockedJob) setStatus(ctx context.Context, status string, reason stopReason) error {
+	if _, err := j.tx.Exec(ctx, `UPDATE research_jobs SET status = $2, stop_reason = nullif($3, '') WHERE id = $1`,
+		j.id, status, reason); err != nil {
 		return fmt.Errorf("set terminal research job state: %w", err)
 	}
 	return nil
@@ -89,11 +96,10 @@ type persistedJob struct {
 	snapshotAt   time.Time
 	registrySHA  string
 	analysisMode string
-	callBudget   jobCallBudget
 }
 
 // readJobInputs validates the immutable bytes shared by claim, permit grants,
-// completion and read-only replay. A permit grant also interprets the budget.
+// completion and read-only replay.
 func readJobInputs(ctx context.Context, tx pgx.Tx, id string) (persistedJob, error) {
 	var job persistedJob
 	var snapshotID string
@@ -131,6 +137,5 @@ func readJobInputs(ctx context.Context, tx pgx.Tx, id string) (persistedJob, err
 	}
 	job.CreatedAt = job.CreatedAt.UTC()
 	job.snapshotAt = portfolio.AsOf.UTC()
-	job.callBudget = request.CallBudget
 	return job, nil
 }

@@ -7,7 +7,7 @@ x-paper-fill-kafka: &paper-fill-kafka
 x-trading-api-build: &trading-api-build
   context: ../../services/trading-api
   args:
-    GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
+    GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f}
 
 x-paper-token-mount: &paper-token-mount
   type: volume
@@ -28,7 +28,7 @@ x-paper-service-endpoints: &paper-service-endpoints
 
 services:
   postgres: &local-postgres
-    image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     environment:
       POSTGRES_DB: tradingbot
       POSTGRES_USER: research_control
@@ -57,24 +57,8 @@ services:
     volumes:
       - accounts-data:/var/lib/postgresql/data
 
-  trade-events-postgres:
-    <<: *local-postgres
-    profiles: [paper-notifications]
-    environment:
-      POSTGRES_DB: trade_events
-      POSTGRES_USER: trade_events
-      POSTGRES_HOST_AUTH_METHOD: trust
-    healthcheck:
-      test: [CMD, pg_isready, -h, 127.0.0.1, -U, trade_events, -d, trade_events]
-      interval: 2s
-      timeout: 3s
-      retries: 20
-    networks: [events-storage]
-    volumes:
-      - trade-events-data:/var/lib/postgresql/data
-
   paper-internal-token:
-    image: busybox:latest@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616
+    image: busybox:latest@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
     network_mode: none
     read_only: true
     command:
@@ -314,45 +298,22 @@ services:
     extends:
       file: ../notifications/compose.yaml
       service: kafka
-    profiles: [paper-notifications, paper-notifications-direct]
+    profiles: [paper-notifications-direct]
 
   kafka-init:
     extends:
       file: ../notifications/compose.yaml
       service: kafka-init
-    profiles: [paper-notifications, paper-notifications-direct]
+    profiles: [paper-notifications-direct]
     environment: *paper-fill-kafka
 
-  trade-events-paper-fill-relay: &paper-fill-relay
-    profiles: [paper-notifications]
+  trade-events-paper-fill-relay-direct:
+    profiles: [paper-notifications-direct]
     image: ${TRADINGBOT_TRADE_EVENTS_IMAGE:-tradingbot-trade-events:local}
     build:
       context: ../../services/trade-events
       args:
-        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
-    command: [-paper-ledger]
-    environment:
-      <<: *paper-fill-kafka
-      TRADINGBOT_DATABASE_URL: postgresql://trade_events@trade-events-postgres:5432/trade_events?sslmode=disable
-      TRADINGBOT_ACCOUNTS_URL: http://trading-api-accounts:8081
-      TRADINGBOT_ACCOUNTS_OUTBOX_TOKEN_FILE: /run/tradingbot/outbox/token
-    depends_on:
-      paper-internal-token:
-        condition: service_completed_successfully
-      trade-events-postgres:
-        condition: service_healthy
-      kafka-init:
-        condition: service_completed_successfully
-    volumes:
-      - *outbox-token-mount
-    networks: [accounts-events, events-storage, events]
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-
-  trade-events-paper-fill-relay-direct:
-    <<: *paper-fill-relay
-    profiles: [paper-notifications-direct]
+        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f}
     command: [-paper-ledger-direct]
     environment:
       <<: *paper-fill-kafka
@@ -363,13 +324,18 @@ services:
         condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
+    volumes:
+      - *outbox-token-mount
     networks: [accounts-events, events]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
 
   notifications-paper:
     extends:
       file: ../notifications/compose.yaml
       service: notifications
-    profiles: [paper-notifications, paper-notifications-direct]
+    profiles: [paper-notifications-direct]
     environment:
       <<: *paper-fill-kafka
       TRADINGBOT_NOTIFICATION_GROUP: ${TRADINGBOT_PAPER_NOTIFICATION_GROUP:-tradingbot-paper-telegram-v1}
@@ -389,7 +355,6 @@ services:
 volumes:
   jobs-data:
   accounts-data:
-  trade-events-data:
   internal-token:
   outbox-token:
   paper-entry-journal:
@@ -406,8 +371,6 @@ networks:
   storage:
     internal: true
   accounts-storage:
-    internal: true
-  events-storage:
     internal: true
   paper-api:
     internal: true

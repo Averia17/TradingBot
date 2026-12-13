@@ -194,6 +194,7 @@ func fixedPrice(trade Trade, prepared jupiter.PreparedSwap) bool {
 	_, output := quotes.PositiveAmount(prepared.OutAmount)
 	_, height := quotes.PositiveAmount(prepared.LastValidBlockHeight)
 	return output && height && solana_balance.IsXStockMint(prepared.AssetMint) &&
+		(trade.AssetMint == "" || trade.AssetMint == prepared.AssetMint) &&
 		prepared.Owner == trade.Owner && prepared.Side == trade.Side &&
 		prepared.InAmount == trade.RawAmount && prepared.SlippageBPS == 0 &&
 		prepared.MinOutAmount == prepared.OutAmount && prepared.ExecutionTransport == jupiter.SolanaRPCTransport &&

@@ -21,6 +21,57 @@ class WorkerEngineError(RuntimeError):
     """The TradingAgents worker subprocess could not finish its protocol."""
 
 
+class WorkerDiagnostic(WorkerEngineError):
+    """Only allowlisted diagnostics can reach operator logs."""
+
+    messages = {
+        "bridge_failed": "TradingAgents subprocess exited without a result or diagnostic",
+        "bridge_timeout": "TradingAgents worker subprocess timed out",
+        "chatgpt_sign_in_required": "TradingAgents needs a valid ChatGPT sign-in",
+        "chatgpt_auth_unavailable": "Could not reach or verify the ChatGPT sign-in service",
+        "chatgpt_refresh_rejected": "ChatGPT rejected the saved session renewal; sign in again",
+        "openai_credentials_invalid": "Check the configured OpenAI API key source",
+        "provider_auth_rejected": "Model API rejected the provider credentials",
+        "provider_context_limit": "The input exceeds the model context limit",
+        "provider_rate_limit": "The provider reported a usage or rate limit",
+        "provider_model_unavailable": "The configured model was not found or is inaccessible",
+        "provider_http_error": "Model API returned an unsuccessful HTTP response",
+        "provider_network_error": "Connection to the model API failed during dispatch",
+        "provider_timeout": "The provider attempt reached its deadline",
+        "provider_output_limit": "The model stopped at its output limit",
+        "provider_output_filtered": "The model response was filtered",
+        "provider_incomplete_stream": "The model stream ended without a complete response",
+        "provider_response_too_large": "The model response exceeded the worker byte limit",
+        "provider_invalid_json": "The completed model output was not valid JSON",
+        "provider_invalid_schema": "The model output failed the intent schema or amount encoding",
+        "decision_validation_failed": "The proposal failed portfolio, horizon or evidence validation",
+        "research_call_budget_denied": "Trading API denied the model call under its research budget",
+    }
+
+    def __init__(
+        self, code: str, model_dispatched: bool | None = None, http_status: int | None = None,
+    ):
+        self.code = code
+        self.model_dispatched = model_dispatched
+        self.http_status = http_status
+        status = f" (HTTP {http_status})" if http_status is not None else ""
+        super().__init__(f"{code}: {self.messages[code]}{status}")
+
+    @classmethod
+    def from_frame(cls, frame: dict) -> "WorkerDiagnostic":
+        code = frame.get("code")
+        dispatched = frame.get("model_dispatched")
+        status = frame.get("http_status")
+        if (
+            frame.keys() != {"type", "code", "model_dispatched", "http_status"}
+            or not isinstance(code, str) or code not in cls.messages
+            or type(dispatched) is not bool
+            or status is not None and (type(status) is not int or not 400 <= status <= 599)
+        ):
+            raise WorkerEngineError("Invalid TradingAgents worker diagnostic frame")
+        return cls(code, dispatched, status)
+
+
 @cache
 def configured_runtime():
     """Return the runtime verified for this worker process and its result provenance."""
@@ -76,11 +127,12 @@ def _exchange(process, first, handle_call, ensure_active, deadline) -> dict:
         ensure_active()
         remaining = deadline - monotonic()
         if remaining <= 0:
-            raise WorkerEngineError("TradingAgents worker subprocess timed out")
+            raise WorkerDiagnostic("bridge_timeout")
         return min(remaining, _CHECK_INTERVAL)
 
     next_id = 1
     result = None
+    failure = None
     try:
         messages.put(first)
         sender.start()
@@ -98,7 +150,7 @@ def _exchange(process, first, handle_call, ensure_active, deadline) -> dict:
                 event = json.loads(wire.decode("utf-8"))
             except (ValueError, RecursionError):
                 raise WorkerEngineError("Invalid TradingAgents worker protocol frame") from None
-            if result is not None or not isinstance(event, dict):
+            if result is not None or failure is not None or not isinstance(event, dict):
                 raise WorkerEngineError("Invalid TradingAgents worker protocol event order")
             kind = event.get("type")
             if (
@@ -117,6 +169,9 @@ def _exchange(process, first, handle_call, ensure_active, deadline) -> dict:
             elif kind == "complete" and isinstance(event.get("result"), dict):
                 result = event["result"]
                 messages.put(None)
+            elif kind == "failure":
+                failure = WorkerDiagnostic.from_frame(event)
+                messages.put(None)
             else:
                 raise WorkerEngineError("Invalid TradingAgents worker protocol event")
 
@@ -126,8 +181,10 @@ def _exchange(process, first, handle_call, ensure_active, deadline) -> dict:
                 break
             except subprocess.TimeoutExpired:
                 continue
+        if code == 1 and failure is not None:
+            raise failure
         if code != 0 or result is None:
-            raise WorkerEngineError("TradingAgents worker subprocess did not complete successfully")
+            raise WorkerDiagnostic("bridge_failed")
         ensure_active()
         return result
     finally:
@@ -175,7 +232,7 @@ def run_engine_bridge(
         ]
         ensure_active()
         if deadline <= monotonic():
-            raise WorkerEngineError("TradingAgents worker subprocess timed out")
+            raise WorkerDiagnostic("bridge_timeout")
         try:
             process = subprocess.Popen(
                 args,

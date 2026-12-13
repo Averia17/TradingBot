@@ -16,13 +16,14 @@ import (
 var errResearchArchive = errors.New("owner-pinned archive or xStock identity is missing, invalid or stale")
 
 type researchRegistryEntry struct {
-	researchSecurityBinding
-	AvailableAt time.Time  `json:"available_at"`
-	EffectiveAt time.Time  `json:"effective_at"`
-	ExpiresAt   *time.Time `json:"expires_at"`
-	Providers   []string   `json:"record_providers"`
-	SECCIK      *string    `json:"sec_cik"`
-	Instrument  *struct {
+	ResearchSecurityBinding
+	UniverseProvider string     `json:"-"`
+	AvailableAt      time.Time  `json:"available_at"`
+	EffectiveAt      time.Time  `json:"effective_at"`
+	ExpiresAt        *time.Time `json:"expires_at"`
+	Providers        []string   `json:"record_providers"`
+	SECCIK           *string    `json:"sec_cik"`
+	Instrument       *struct {
 		ID       string `json:"instrument_id"`
 		Version  string `json:"registry_version"`
 		Decimals *int   `json:"decimals"`
@@ -41,19 +42,10 @@ type researchArchiveBar struct {
 	Payload     json.RawMessage `json:"payload"`
 }
 
-func researchArchiveValidity(config ResearchConfig, cutoff time.Time) (time.Time, error) {
-	root, err := os.OpenRoot(config.ArchiveRoot)
+func readResearchArchive(root *os.Root, ref ResearchReference) ([]researchArchiveBar, error) {
+	raw, err := readResearchPinnedFile(root, ref, 16<<20)
 	if err != nil {
-		return time.Time{}, errResearchArchive
-	}
-	defer root.Close()
-	entry, err := readResearchRegistry(root, config, cutoff)
-	if err != nil {
-		return time.Time{}, err
-	}
-	raw, err := readResearchPinnedFile(root, config.DataManifest, 16<<20)
-	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
 	var archive struct {
 		Version string               `json:"schema_version"`
@@ -62,16 +54,54 @@ func researchArchiveValidity(config ResearchConfig, cutoff time.Time) (time.Time
 	}
 	if decodeResearchJSON(raw, &archive) != nil ||
 		(archive.Version != "0.1" && archive.Version != "0.2") || archive.Source != "local_archive" {
+		return nil, errResearchArchive
+	}
+	return archive.Records, nil
+}
+
+func researchArchiveValidity(config ResearchConfig, cutoff time.Time) (time.Time, error) {
+	root, err := os.OpenRoot(config.ArchiveRoot)
+	if err != nil {
 		return time.Time{}, errResearchArchive
 	}
+	defer root.Close()
+	entries, err := readResearchRegistryEntries(root, config, cutoff)
+	if err != nil {
+		return time.Time{}, err
+	}
+	records, err := readResearchArchive(root, config.DataManifest)
+	if err != nil {
+		return time.Time{}, err
+	}
+	bySymbol := make(map[string][]researchArchiveBar, len(entries))
+	for _, row := range records {
+		if row.Kind == "bar" {
+			bySymbol[row.Symbol] = append(bySymbol[row.Symbol], row)
+		}
+	}
+	var until time.Time
+	for _, entry := range entries {
+		deadline, err := researchMarketValidity(entry, bySymbol[entry.Symbol], cutoff, config.MaxArchiveAge)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%w: %s", err, entry.Symbol)
+		}
+		if until.IsZero() || deadline.Before(until) {
+			until = deadline
+		}
+	}
+	return until, nil
+}
+
+func researchMarketValidity(entry researchRegistryEntry, records []researchArchiveBar,
+	cutoff time.Time, maxAge time.Duration) (time.Time, error) {
 	latest := map[[2]string]researchArchiveBar{}
 	revisions := map[struct {
 		Provider string
 		ID       string
 		Revision int
 	}]bool{}
-	for _, row := range archive.Records {
-		if row.Kind != "bar" || row.Symbol != entry.Symbol || !slices.Contains(entry.Providers, row.Provider) || row.IngestedAt.After(cutoff) {
+	for _, row := range records {
+		if !slices.Contains(entry.Providers, row.Provider) || row.IngestedAt.After(cutoff) {
 			continue
 		}
 		if !researchIDPattern.MatchString(row.ID) || row.Revision < 1 || row.EventTime.IsZero() ||
@@ -102,7 +132,7 @@ func researchArchiveValidity(config ResearchConfig, cutoff time.Time) (time.Time
 			Close      string `json:"close"`
 			PriceUSD   string `json:"price_usd"`
 		}
-		if json.Unmarshal(row.Payload, &payload) != nil || payload.SecurityID != config.SecurityID {
+		if json.Unmarshal(row.Payload, &payload) != nil || payload.SecurityID != entry.SecurityID {
 			continue
 		}
 		price := payload.Close
@@ -113,7 +143,7 @@ func researchArchiveValidity(config ResearchConfig, cutoff time.Time) (time.Time
 			observed = row.EventTime
 		}
 	}
-	until := observed.Add(config.MaxArchiveAge)
+	until := observed.Add(maxAge)
 	if observed.IsZero() || !cutoff.Before(until) {
 		return time.Time{}, errResearchArchive
 	}
@@ -124,9 +154,23 @@ func researchArchiveValidity(config ResearchConfig, cutoff time.Time) (time.Time
 }
 
 func readResearchRegistry(root *os.Root, config ResearchConfig, cutoff time.Time) (researchRegistryEntry, error) {
-	raw, err := readResearchPinnedFile(root, config.IdentityRegistry, 1<<20)
+	config.Scope = nil
+	config.TradableMints = nil
+	entries, err := readResearchRegistryEntries(root, config, cutoff)
 	if err != nil {
 		return researchRegistryEntry{}, err
+	}
+	return entries[0], nil
+}
+
+func readResearchRegistryEntries(root *os.Root, config ResearchConfig, cutoff time.Time) ([]researchRegistryEntry, error) {
+	bindings, ok := config.bindings()
+	if !ok {
+		return nil, errResearchArchive
+	}
+	raw, err := readResearchPinnedFile(root, config.IdentityRegistry, 1<<20)
+	if err != nil {
+		return nil, err
 	}
 	var registry struct {
 		Version          string                  `json:"schema_version"`
@@ -135,33 +179,54 @@ func readResearchRegistry(root *os.Root, config ResearchConfig, cutoff time.Time
 	}
 	if decodeResearchJSON(raw, &registry) != nil || registry.Version != "0.1" ||
 		!researchIDPattern.MatchString(registry.UniverseProvider) || len(registry.Entries) == 0 || len(registry.Entries) > 1000 {
-		return researchRegistryEntry{}, errResearchArchive
+		return nil, errResearchArchive
 	}
-	var match researchRegistryEntry
-	symbol := config.symbol()
+	matches := make(map[string]researchRegistryEntry, len(bindings))
+	expectedSymbols := make(map[string]string, len(bindings))
+	expectedIdentities := make(map[string]string, len(bindings))
+	expectedInstruments := map[string]string{config.symbol(): config.InstrumentID}
+	if len(config.TradableMints) != 0 && len(config.TradableMints) != len(bindings) {
+		return nil, errResearchArchive
+	}
+	for i, binding := range bindings {
+		expectedSymbols[binding.Symbol] = binding.SecurityID
+		expectedIdentities[binding.SecurityID] = binding.Symbol
+		if len(config.TradableMints) != 0 {
+			expectedInstruments[binding.Symbol] = "solana:" + config.TradableMints[i]
+		}
+	}
 	for _, entry := range registry.Entries {
 		if entry.AvailableAt.After(cutoff) || entry.EffectiveAt.After(cutoff) {
 			continue
 		}
 		if entry.Instrument != nil && entry.Instrument.ID == config.InstrumentID && entry.SecurityID != config.SecurityID {
-			return researchRegistryEntry{}, errResearchArchive
+			return nil, errResearchArchive
 		}
-		if (entry.Symbol != symbol && entry.SecurityID != config.SecurityID) ||
+		if (expectedSymbols[entry.Symbol] == "" && expectedIdentities[entry.SecurityID] == "") ||
 			(entry.ExpiresAt != nil && !cutoff.Before(*entry.ExpiresAt)) {
 			continue
 		}
-		if match.Symbol != "" || entry.Symbol != symbol || entry.SecurityID != config.SecurityID ||
-			entry.AvailableAt.IsZero() || entry.EffectiveAt.IsZero() || len(entry.Providers) == 0 ||
-			entry.Instrument == nil || entry.Instrument.ID != config.InstrumentID || entry.Instrument.Decimals == nil ||
-			*entry.Instrument.Decimals != 8 || !researchIDPattern.MatchString(entry.Instrument.Version) {
-			return researchRegistryEntry{}, errResearchArchive
+		if matches[entry.Symbol].Symbol != "" || expectedSymbols[entry.Symbol] != entry.SecurityID ||
+			expectedIdentities[entry.SecurityID] != entry.Symbol ||
+			entry.AvailableAt.IsZero() || entry.EffectiveAt.IsZero() || len(entry.Providers) == 0 {
+			return nil, errResearchArchive
 		}
-		match = entry
+		if instrument := expectedInstruments[entry.Symbol]; instrument != "" && (entry.Instrument == nil || entry.Instrument.ID != instrument ||
+			entry.Instrument.Decimals == nil || *entry.Instrument.Decimals != 8 || !researchIDPattern.MatchString(entry.Instrument.Version)) {
+			return nil, errResearchArchive
+		}
+		entry.UniverseProvider = registry.UniverseProvider
+		matches[entry.Symbol] = entry
 	}
-	if match.Symbol == "" {
-		return researchRegistryEntry{}, errResearchArchive
+	entries := make([]researchRegistryEntry, 0, len(bindings))
+	for _, binding := range bindings {
+		entry, ok := matches[binding.Symbol]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", errResearchArchive, binding.Symbol)
+		}
+		entries = append(entries, entry)
 	}
-	return match, nil
+	return entries, nil
 }
 
 func readResearchPinnedFile(root *os.Root, ref ResearchReference, limit int64) ([]byte, error) {

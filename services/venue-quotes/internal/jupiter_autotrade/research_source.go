@@ -39,9 +39,35 @@ type ResearchSource struct {
 }
 
 type ResearchPoll struct {
-	Status string
-	Action string
-	Signal *Signal
+	Status             string
+	Action             string
+	DecisionID         string
+	CompletedAt        time.Time
+	Signal             *Signal
+	RunID              string
+	ExpiresAt          time.Time
+	BatchExpiresAt     time.Time
+	ExecutionWalletSHA string
+	Usage              *ShadowModelUsage
+	Decisions          []ResearchDecision
+}
+
+// ResearchDecision carries evidence for observation. Only Signal is consumed by the runner.
+type ResearchDecision struct {
+	Symbol            string `json:"symbol"`
+	ID                string `json:"decision_id"`
+	Action            string `json:"action"`
+	ExpectedReturnPct string `json:"expected_return_pct,omitempty"`
+	MinHours          int    `json:"min_hours"`
+	MaxHours          int    `json:"max_hours"`
+	BuyUSDC           uint64 `json:"buy_usdc_raw,omitempty,string"`
+	Confidence        string `json:"confidence,omitempty"`
+}
+
+type ShadowModelUsage struct {
+	InputTokens  uint64 `json:"input_tokens"`
+	OutputTokens uint64 `json:"output_tokens"`
+	MissingUsage uint64 `json:"missing_usage_calls"`
 }
 
 type researchJobReceipt struct {
@@ -189,10 +215,20 @@ func (job ResearchJob) valid() bool {
 		portfolio.AsOf.IsZero() || portfolio.AsOf.Before(job.Slot) || !job.ValidUntil.After(portfolio.AsOf) ||
 		!researchUUIDPattern.MatchString(portfolio.ID) || portfolio.Currency != "USD" || portfolio.CashAsset != "USDC" ||
 		job.ReservedUSDC > job.USDC || request.Version != researchJobVersion || request.AnalysisMode != "prepared_provider" ||
-		request.StrategyProfile != researchStrategy || len(request.RequestedSymbols) != 1 || !researchIDPattern.MatchString(request.RequestedSymbols[0]) ||
-		len(request.Bindings) != 1 || request.Bindings[0].Symbol != request.RequestedSymbols[0] || !researchIDPattern.MatchString(request.Bindings[0].SecurityID) ||
+		!job.validTradeScope() || len(request.RequestedSymbols) != len(request.Bindings) ||
+		!validResearchBindings(request.Bindings) ||
 		!researchIDPattern.MatchString(request.PolicyVersion) || request.MaxLLMCalls != 1 ||
 		!request.DataManifest.valid() || !request.IdentityRegistry.valid() || request.DataManifest.Ref == request.IdentityRegistry.Ref {
+		return false
+	}
+	for i, binding := range request.Bindings {
+		if binding.Symbol != request.RequestedSymbols[i] {
+			return false
+		}
+	}
+	selected, ok := job.executionBinding()
+	if !ok || (len(portfolio.Positions) > 0 &&
+		(len(portfolio.Positions) != 1 || portfolio.Positions[0].Symbol != selected.Symbol)) {
 		return false
 	}
 	rate, ok := parseResearchPrice(job.USDCUSD)

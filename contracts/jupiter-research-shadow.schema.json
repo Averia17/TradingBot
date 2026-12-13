@@ -1,0 +1,342 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradingbot.local/jupiter-research-shadow.schema.json",
+  "title": "Jupiter research shadow observation (one JSONL row)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["slot_utc", "research_job_id", "before"],
+  "properties": {
+    "slot_utc": {"$ref": "#/$defs/instant"},
+    "research_job_id": {"type": "string", "format": "uuid"},
+    "before": {"$ref": "#/$defs/before"},
+    "after": {"$ref": "#/$defs/after"},
+    "exit": {"$ref": "#/$defs/exit"},
+    "entry_experiments": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"$ref": "#/$defs/entryExperiment"}},
+    "exit_experiment": {"$ref": "#/$defs/exitExperiment"}
+  },
+  "$defs": {
+    "instant": {"type": "string", "format": "date-time"},
+    "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "identifier": {"type": "string", "minLength": 1, "maxLength": 128},
+    "mint": {"type": "string", "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"},
+    "rawAmount": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+    "basisPoints": {"type": "string", "pattern": "^-?[0-9]+\\.[0-9]{4}$"},
+    "reference": {
+      "type": "object", "additionalProperties": false, "required": ["ref", "sha256"],
+      "properties": {"ref": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/hash"}}
+    },
+    "assetFields": {
+      "type": "object", "required": ["symbol", "security_id", "mint", "identity_registry"],
+      "properties": {
+        "symbol": {"$ref": "#/$defs/identifier"}, "security_id": {"$ref": "#/$defs/identifier"},
+        "mint": {"$ref": "#/$defs/mint"}, "identity_registry": {"$ref": "#/$defs/reference"}
+      }
+    },
+    "asset": {"$ref": "#/$defs/assetFields", "unevaluatedProperties": false},
+    "fact": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "provider", "record_id", "revision", "event_time", "ingested_at"],
+      "properties": {
+        "kind": {"enum": ["news", "filing", "bar"]}, "provider": {"$ref": "#/$defs/identifier"},
+        "record_id": {"$ref": "#/$defs/identifier"}, "revision": {"type": "integer", "minimum": 1},
+        "event_time": {"$ref": "#/$defs/instant"}, "ingested_at": {"$ref": "#/$defs/instant"}
+      }
+    },
+    "candidate": {
+      "$ref": "#/$defs/assetFields", "unevaluatedProperties": false, "required": ["status"],
+      "properties": {
+        "status": {"enum": ["eligible", "identity_unavailable", "invalid_archive_records", "ambiguous_archive_records", "listing_unavailable", "no_fresh_catalyst", "market_confirmation_unavailable", "no_positive_move"]},
+        "catalyst": {"$ref": "#/$defs/fact"}, "trade": {"$ref": "#/$defs/fact"},
+        "close": {"$ref": "#/$defs/fact"}, "move_bps": {"$ref": "#/$defs/basisPoints"}
+      }
+    },
+    "screening": {
+      "type": "object", "additionalProperties": false, "required": ["policy", "status"],
+      "properties": {
+        "policy": {"const": "fresh_catalyst_positive_move_v1"},
+        "status": {"enum": ["selected", "no_candidate", "archive_unavailable", "review_held_position"]},
+        "selected": {"$ref": "#/$defs/asset"},
+        "candidates": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/candidate"}}
+      }
+    },
+    "observation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["network", "input_mint", "output_mint", "in_amount", "provider", "firmness", "out_amount", "min_out_amount", "swap_fee_bps", "swap_fee_mint", "route", "provider_request_id", "requested_at", "observed_at", "provider_expires_at"],
+      "properties": {
+        "network": {"const": "solana-mainnet"}, "input_mint": {"$ref": "#/$defs/mint"}, "output_mint": {"$ref": "#/$defs/mint"},
+        "in_amount": {"$ref": "#/$defs/rawAmount"}, "out_amount": {"$ref": "#/$defs/rawAmount"}, "min_out_amount": {"$ref": "#/$defs/rawAmount"},
+        "provider": {"const": "jupiter"}, "firmness": {"const": "indicative"},
+        "swap_fee_bps": {"type": ["integer", "null"], "minimum": 0, "maximum": 10000},
+        "swap_fee_mint": {"anyOf": [{"$ref": "#/$defs/mint"}, {"type": "null"}]},
+        "route": {"type": "string", "minLength": 1, "maxLength": 64}, "provider_request_id": {"$ref": "#/$defs/identifier"},
+        "requested_at": {"$ref": "#/$defs/instant"}, "observed_at": {"$ref": "#/$defs/instant"},
+        "provider_expires_at": {"anyOf": [{"$ref": "#/$defs/instant"}, {"type": "null"}]}
+      }
+    },
+    "quote": {
+      "type": "object", "additionalProperties": false, "required": ["status", "checked_at"],
+      "properties": {
+        "status": {"enum": ["available", "unavailable", "rate_limited", "timed_out", "invalid_observation", "no_buy_quote"]},
+        "checked_at": {"$ref": "#/$defs/instant"}, "quote": {"$ref": "#/$defs/observation"},
+        "venues": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 64}}
+      },
+      "if": {"properties": {"status": {"const": "available"}}},
+      "then": {"required": ["quote"]}, "else": {"not": {"required": ["quote"]}}
+    },
+    "pairs": {
+      "type": "array", "maxItems": 2,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["asset", "buy", "sell"],
+        "properties": {
+          "asset": {"$ref": "#/$defs/asset"}, "buy": {"$ref": "#/$defs/quote"}, "sell": {"$ref": "#/$defs/quote"},
+          "quoted_roundtrip_loss_bps": {"$ref": "#/$defs/basisPoints"}
+        }
+      }
+    },
+    "researchDecision": {
+      "type": "object", "additionalProperties": false, "required": ["symbol", "decision_id", "action", "min_hours", "max_hours"],
+      "properties": {
+        "symbol": {"$ref": "#/$defs/identifier"}, "decision_id": {"$ref": "#/$defs/identifier"},
+        "action": {"enum": ["BUY", "SELL", "HOLD", "ADD", "REDUCE"]},
+        "expected_return_pct": {"type": "string", "maxLength": 64, "pattern": "^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$"},
+        "confidence": {"type": "string", "maxLength": 64, "pattern": "^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$"},
+        "min_hours": {"type": "integer", "minimum": 1}, "max_hours": {"type": "integer", "minimum": 1},
+        "buy_usdc_raw": {"$ref": "#/$defs/rawAmount"}
+      }
+    },
+    "stockTrade": {
+      "type": "object", "additionalProperties": false, "required": ["provider", "symbol", "price_usd", "trade_at", "observed_at"],
+      "properties": {
+        "provider": {"const": "yahoo-finance"}, "symbol": {"$ref": "#/$defs/identifier"},
+        "price_usd": {"$ref": "#/$defs/decimal"}, "trade_at": {"$ref": "#/$defs/instant"}, "observed_at": {"$ref": "#/$defs/instant"}
+      }
+    },
+    "decimal": {"type": "string", "maxLength": 1076, "pattern": "^-?[0-9]+(\\.[0-9]+)?$"},
+    "mintScale": {
+      "type": "object", "additionalProperties": false, "required": ["multiplier", "chain_at", "slot", "mint_sha256"],
+      "properties": {
+        "multiplier": {"$ref": "#/$defs/decimal"}, "chain_at": {"$ref": "#/$defs/instant"},
+        "slot": {"$ref": "#/$defs/rawAmount"}, "mint_sha256": {"$ref": "#/$defs/hash"}
+      }
+    },
+    "usdcPrice": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "network", "mint", "usd_price", "decimals", "block_id", "requested_at", "observed_at"],
+      "properties": {
+        "schema_version": {"const": "1"}, "network": {"const": "solana-mainnet"},
+        "mint": {"const": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"},
+        "usd_price": {"$ref": "#/$defs/decimal"}, "decimals": {"const": 6}, "block_id": {"$ref": "#/$defs/rawAmount"},
+        "requested_at": {"$ref": "#/$defs/instant"}, "observed_at": {"$ref": "#/$defs/instant"}
+      }
+    },
+    "referenceMark": {
+      "type": "object", "additionalProperties": false, "required": ["status"],
+      "properties": {
+        "status": {"enum": ["available", "outside_regular_session", "asset_unavailable", "stock_unavailable", "stock_rate_limited", "stock_stale", "scale_unavailable", "usdc_usd_unavailable", "quote_invalid"]},
+        "stock": {"$ref": "#/$defs/stockTrade"}, "scale": {"$ref": "#/$defs/mintScale"},
+        "usdc_usd": {"$ref": "#/$defs/usdcPrice"}, "opposite_quote": {"$ref": "#/$defs/observation"},
+        "side_premium_bps": {"$ref": "#/$defs/basisPoints"}
+      },
+      "if": {"properties": {"status": {"const": "available"}}},
+      "then": {"required": ["stock", "scale", "usdc_usd", "side_premium_bps"]},
+      "else": {"not": {"required": ["side_premium_bps"]}}
+    },
+    "attribution": {
+      "type": "object", "additionalProperties": false, "required": ["status"],
+      "properties": {
+        "status": {"enum": ["reference_unavailable", "multiplier_changed", "midpoint_unavailable", "available"]},
+        "stock_movement_usd": {"$ref": "#/$defs/decimal"}, "quoted_trade_pnl_usd": {"$ref": "#/$defs/decimal"},
+        "token_and_execution_difference_usd": {"$ref": "#/$defs/decimal"},
+        "token_basis_change_usd": {"$ref": "#/$defs/decimal"}, "quoted_execution_drag_usd": {"$ref": "#/$defs/decimal"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"status": {"enum": ["available", "midpoint_unavailable"]}}},
+          "then": {"required": ["stock_movement_usd", "quoted_trade_pnl_usd", "token_and_execution_difference_usd"]}
+        },
+        {
+          "if": {"properties": {"status": {"const": "available"}}},
+          "then": {"required": ["token_basis_change_usd", "quoted_execution_drag_usd"]},
+          "else": {"not": {"anyOf": [{"required": ["token_basis_change_usd"]}, {"required": ["quoted_execution_drag_usd"]}]}}
+        }
+      ]
+    },
+    "entry": {
+      "type": "object", "additionalProperties": false, "required": ["status"],
+      "properties": {
+        "status": {"enum": ["entered", "cash", "held_position", "archive_unavailable", "out_of_batch", "action_unavailable", "probe_exceeds_buy_allowance", "entry_quote_unavailable", "candidate_quotes_incomplete", "forecast_horizon_unavailable"]},
+        "asset": {"$ref": "#/$defs/asset"}, "decision_id": {"$ref": "#/$defs/identifier"},
+        "buy": {"$ref": "#/$defs/observation"}, "forecast_less_quote_friction_bps": {"$ref": "#/$defs/basisPoints"},
+        "reference": {"$ref": "#/$defs/referenceMark"}
+      },
+      "if": {"properties": {"status": {"const": "entered"}}},
+      "then": {"required": ["asset", "decision_id", "buy"]}, "else": {"not": {"required": ["buy"]}}
+    },
+    "controlEntry": {
+      "type": "object", "additionalProperties": false, "required": ["status"],
+      "properties": {
+        "status": {"enum": ["entered", "cash", "held_position", "archive_unavailable", "out_of_batch", "probe_exceeds_buy_allowance", "entry_quote_unavailable"]},
+        "asset": {"$ref": "#/$defs/asset"}, "buy": {"$ref": "#/$defs/observation"},
+        "reference": {"$ref": "#/$defs/referenceMark"}
+      },
+      "if": {"properties": {"status": {"const": "entered"}}},
+      "then": {"required": ["asset", "buy"]}, "else": {"not": {"required": ["buy"]}}
+    },
+    "comparison": {
+      "type": "object", "additionalProperties": false,
+      "required": ["policy", "run_id", "signal_expires_at", "entry_cutoff_at", "decisions", "exit_at", "baseline", "screener", "batch"],
+      "properties": {
+        "policy": {"enum": ["fixed_probe_forecast_less_quote_friction_v1", "fixed_probe_24h_forecast_less_quote_friction_v2"]},
+        "run_id": {"type": "string", "format": "uuid"},
+        "signal_expires_at": {"$ref": "#/$defs/instant"}, "entry_cutoff_at": {"$ref": "#/$defs/instant"},
+        "exit_at": {"$ref": "#/$defs/instant"},
+        "decisions": {"type": "array", "minItems": 1, "maxItems": 30, "items": {"$ref": "#/$defs/researchDecision"}},
+        "extra_quotes": {"type": "array", "maxItems": 15, "items": {"$ref": "#/$defs/pairs/items"}},
+        "baseline": {"$ref": "#/$defs/entry"}, "screener": {"$ref": "#/$defs/entry"}, "batch": {"$ref": "#/$defs/entry"},
+        "control": {"$ref": "#/$defs/controlEntry"}
+      }
+    },
+    "exitResult": {
+      "type": "object", "additionalProperties": false, "required": ["status"],
+      "properties": {
+        "status": {"enum": ["cash", "no_entry", "market_closed", "exit_window_missed", "exit_quote_unavailable", "observed"]},
+        "sell": {"$ref": "#/$defs/quote"},
+        "quoted_pnl_usdc_raw": {"type": "string", "pattern": "^-?[0-9]{1,20}$"},
+        "quoted_return_bps": {"$ref": "#/$defs/basisPoints"}, "reference": {"$ref": "#/$defs/referenceMark"},
+        "attribution": {"$ref": "#/$defs/attribution"}
+      },
+      "if": {"properties": {"status": {"enum": ["observed", "cash"]}}},
+      "then": {"required": ["quoted_pnl_usdc_raw", "quoted_return_bps"]},
+      "else": {"not": {"anyOf": [{"required": ["quoted_pnl_usdc_raw"]}, {"required": ["quoted_return_bps"]}]}}
+    },
+    "eventReview": {
+      "type": "object", "additionalProperties": false, "required": ["mint", "checkpoint_at", "data_manifest", "event", "form"],
+      "properties": {
+        "mint": {"$ref": "#/$defs/mint"}, "checkpoint_at": {"$ref": "#/$defs/instant"},
+        "data_manifest": {"$ref": "#/$defs/reference"}, "event": {"$ref": "#/$defs/fact"},
+        "form": {"enum": ["8-K", "6-K", "10-Q", "10-K"]}
+      }
+    },
+    "entryExperimentPlan": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "due_at", "entry_cutoff_at", "signal_expires_at", "blocked_by_position_limit", "asset", "decision_id"],
+      "properties": {
+        "name": {"enum": ["delay_5m", "delay_15m", "half_size", "double_size"]},
+        "due_at": {"$ref": "#/$defs/instant"}, "entry_cutoff_at": {"$ref": "#/$defs/instant"},
+        "signal_expires_at": {"$ref": "#/$defs/instant"}, "probe_usdc_raw": {"$ref": "#/$defs/rawAmount"},
+        "minimum_token_out_at_original_price": {"$ref": "#/$defs/rawAmount"},
+        "position_pct_of_snapshot_cash": {"$ref": "#/$defs/basisPoints"},
+        "blocked_by_position_limit": {"type": "boolean"}, "asset": {"$ref": "#/$defs/asset"},
+        "decision_id": {"$ref": "#/$defs/identifier"}
+      }
+    },
+    "entryExperimentObservation": {
+      "type": "object", "additionalProperties": false, "required": ["status"],
+      "properties": {
+        "status": {"enum": ["entered", "position_limit", "research_expired", "market_closed", "window_missed", "quote_unavailable"]},
+        "pair": {"$ref": "#/$defs/pairs/items"},
+        "live_signal_valid_at_quote": {"type": "boolean"}, "within_original_price_limit": {"type": "boolean"}
+      }
+    },
+    "entryExperiment": {
+      "type": "object", "additionalProperties": false, "required": ["plan", "entry", "exit"],
+      "properties": {
+        "plan": {"$ref": "#/$defs/entryExperimentPlan"},
+        "entry": {"anyOf": [{"$ref": "#/$defs/entryExperimentObservation"}, {"type": "null"}]},
+        "exit": {"anyOf": [{"$ref": "#/$defs/exitResult"}, {"type": "null"}]}
+      }
+    },
+    "exitCheckpointSample": {
+      "type": "object", "additionalProperties": false, "required": ["status", "sampled_at"],
+      "properties": {
+        "status": {"enum": ["sampled", "market_closed", "window_missed"]},
+        "sampled_at": {"$ref": "#/$defs/instant"},
+        "baseline": {"$ref": "#/$defs/quote"}, "screener": {"$ref": "#/$defs/quote"}, "batch": {"$ref": "#/$defs/quote"},
+        "control": {"$ref": "#/$defs/quote"},
+        "event_status": {"enum": ["unavailable", "checked", "partial"]},
+        "events": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/eventReview"}}
+      },
+      "if": {"properties": {"status": {"const": "sampled"}}},
+      "then": {"anyOf": [{"required": ["baseline"]}, {"required": ["screener"]}, {"required": ["batch"]}, {"required": ["control"]}]}
+    },
+    "exitCheckpoint": {
+      "type": "object", "additionalProperties": false, "required": ["due_at", "observation"],
+      "properties": {
+        "due_at": {"$ref": "#/$defs/instant"},
+        "observation": {"anyOf": [{"$ref": "#/$defs/exitCheckpointSample"}, {"type": "null"}]}
+      }
+    },
+    "barrierResult": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "observed_checkpoints", "missing_checkpoints", "closed_checkpoints", "pending_checkpoints"],
+      "properties": {
+        "status": {"enum": ["cash", "no_entry", "pending", "coverage_gap", "stop_loss", "take_profit", "time_limit", "horizon_unavailable"]},
+        "checkpoint_at": {"$ref": "#/$defs/instant"},
+        "quoted_return_bps": {"$ref": "#/$defs/basisPoints"},
+        "best_sampled_return_bps": {"$ref": "#/$defs/basisPoints"},
+        "worst_sampled_return_bps": {"$ref": "#/$defs/basisPoints"},
+        "observed_checkpoints": {"type": "integer", "minimum": 0, "maximum": 47},
+        "missing_checkpoints": {"type": "integer", "minimum": 0, "maximum": 47},
+        "closed_checkpoints": {"type": "integer", "minimum": 0, "maximum": 47},
+        "pending_checkpoints": {"type": "integer", "minimum": 0, "maximum": 47},
+        "event_review": {"$ref": "#/$defs/eventReview"},
+        "event_review_quoted_return_bps": {"$ref": "#/$defs/basisPoints"}
+      },
+      "if": {"properties": {"status": {"enum": ["cash", "stop_loss", "take_profit", "time_limit"]}}},
+      "then": {"required": ["quoted_return_bps"]},
+      "else": {"not": {"required": ["quoted_return_bps"]}}
+    },
+    "exitExperiment": {
+      "type": "object", "additionalProperties": false,
+      "required": ["policy", "interval_minutes", "stop_loss_bps", "take_profit_bps", "checkpoints", "baseline", "screener", "batch"],
+      "properties": {
+        "policy": {"const": "first_sampled_barrier_v1"},
+        "interval_minutes": {"const": 30}, "stop_loss_bps": {"const": 200}, "take_profit_bps": {"const": 300},
+        "checkpoints": {"type": "array", "minItems": 47, "maxItems": 47, "items": {"$ref": "#/$defs/exitCheckpoint"}},
+        "baseline": {"$ref": "#/$defs/barrierResult"}, "screener": {"$ref": "#/$defs/barrierResult"}, "batch": {"$ref": "#/$defs/barrierResult"},
+        "control": {"$ref": "#/$defs/barrierResult"}, "screener_minus_control_bps": {"$ref": "#/$defs/basisPoints"}
+      }
+    },
+    "exit": {
+      "type": "object", "additionalProperties": false, "required": ["sampled_at", "baseline", "screener", "batch"],
+      "properties": {
+        "sampled_at": {"$ref": "#/$defs/instant"},
+        "baseline": {"$ref": "#/$defs/exitResult"}, "screener": {"$ref": "#/$defs/exitResult"}, "batch": {"$ref": "#/$defs/exitResult"},
+        "control": {"$ref": "#/$defs/exitResult"}, "screener_minus_control_bps": {"$ref": "#/$defs/basisPoints"}
+      }
+    },
+    "before": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "quote_scope", "snapshot_at", "wallet_snapshot_sha256", "data_manifest", "probe_usdc_raw", "baseline", "screening"],
+      "properties": {
+        "schema_version": {"const": "1.0"}, "quote_scope": {"const": "jupiter_aggregated_indicative"},
+        "snapshot_at": {"$ref": "#/$defs/instant"}, "wallet_snapshot_sha256": {"$ref": "#/$defs/hash"},
+        "data_manifest": {"$ref": "#/$defs/reference"}, "probe_usdc_raw": {"$ref": "#/$defs/rawAmount"},
+        "baseline": {"$ref": "#/$defs/asset"}, "screening": {"$ref": "#/$defs/screening"},
+        "sampled_at": {"$ref": "#/$defs/instant"}, "quotes": {"$ref": "#/$defs/pairs"}
+      }
+    },
+    "after": {
+      "type": "object", "additionalProperties": false, "required": ["research_status", "sampled_at"],
+      "properties": {
+        "research_status": {"enum": ["completed", "failed", "expired", "start_failed", "poll_failed", "research_interrupted"]},
+        "research_completed_at": {"$ref": "#/$defs/instant"}, "decision_id": {"$ref": "#/$defs/identifier"},
+        "action": {"enum": ["BUY", "SELL", "HOLD", "ADD", "REDUCE"]},
+        "before_sample_preceded_completion": {"type": "boolean"},
+        "sampled_at": {"$ref": "#/$defs/instant"}, "quotes": {"$ref": "#/$defs/pairs"},
+        "execution_wallet_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "execution_quote": {"$ref": "#/$defs/quote"},
+        "comparison": {"$ref": "#/$defs/comparison"},
+        "model_usage": {
+          "type": "object", "additionalProperties": false, "required": ["input_tokens", "output_tokens", "missing_usage_calls"],
+          "properties": {
+            "input_tokens": {"type": "integer", "minimum": 0}, "output_tokens": {"type": "integer", "minimum": 0},
+            "missing_usage_calls": {"type": "integer", "minimum": 0, "maximum": 1}
+          }
+        }
+      },
+      "if": {"properties": {"research_status": {"const": "completed"}}},
+      "then": {"required": ["research_completed_at", "decision_id", "action", "before_sample_preceded_completion", "quotes"]}
+    }
+  }
+}

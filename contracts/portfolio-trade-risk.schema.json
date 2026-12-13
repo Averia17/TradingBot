@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradingbot.local/portfolio-trade-risk.schema.json",
+  "$defs": {
+    "AvailableTradeRisk": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "const": "available",
+          "title": "Status",
+          "type": "string"
+        },
+        "from_date": {
+          "format": "date",
+          "title": "From Date",
+          "type": "string"
+        },
+        "to_date": {
+          "format": "date",
+          "title": "To Date",
+          "type": "string"
+        },
+        "returns": {
+          "maximum": 125,
+          "minimum": 20,
+          "title": "Returns",
+          "type": "integer"
+        },
+        "before": {
+          "$ref": "#/$defs/RiskMetrics"
+        },
+        "after": {
+          "$ref": "#/$defs/RiskMetrics"
+        }
+      },
+      "required": [
+        "status",
+        "from_date",
+        "to_date",
+        "returns",
+        "before",
+        "after"
+      ],
+      "title": "AvailableTradeRisk",
+      "type": "object"
+    },
+    "MissingTradeRiskHistory": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "const": "missing_position_history",
+          "title": "Status",
+          "type": "string"
+        },
+        "symbols": {
+          "items": {
+            "pattern": "^[A-Z][A-Z0-9.\\-]{0,15}$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Symbols",
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "status",
+        "symbols"
+      ],
+      "title": "MissingTradeRiskHistory",
+      "type": "object"
+    },
+    "RiskMetrics": {
+      "additionalProperties": false,
+      "properties": {
+        "annualized_volatility_pct": {
+          "minimum": 0,
+          "title": "Annualized Volatility Pct",
+          "type": "number"
+        },
+        "max_drawdown_pct": {
+          "maximum": 0,
+          "minimum": -100,
+          "title": "Max Drawdown Pct",
+          "type": "number"
+        }
+      },
+      "required": [
+        "annualized_volatility_pct",
+        "max_drawdown_pct"
+      ],
+      "title": "RiskMetrics",
+      "type": "object"
+    },
+    "UnavailableTradeRisk": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "no_proposed_trade",
+            "insufficient_shared_history"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "UnavailableTradeRisk",
+      "type": "object"
+    }
+  },
+  "discriminator": {
+    "mapping": {
+      "available": "#/$defs/AvailableTradeRisk",
+      "insufficient_shared_history": "#/$defs/UnavailableTradeRisk",
+      "missing_position_history": "#/$defs/MissingTradeRiskHistory",
+      "no_proposed_trade": "#/$defs/UnavailableTradeRisk"
+    },
+    "propertyName": "status"
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/AvailableTradeRisk"
+    },
+    {
+      "$ref": "#/$defs/MissingTradeRiskHistory"
+    },
+    {
+      "$ref": "#/$defs/UnavailableTradeRisk"
+    }
+  ]
+}

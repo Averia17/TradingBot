@@ -214,8 +214,9 @@ class _EntryAdmission:
             "schedule_id": self.plan.schedule_id,
             "scheduled_at": self.scheduled_at,
             "max_lateness_seconds": self.occurrence.max_lateness_seconds,
-            "max_job_llm_calls": screening.get("max_llm_calls"),
         }
+        if screening.get("max_llm_calls") is not None:
+            body["max_job_llm_calls"] = screening["max_llm_calls"]
         if self.identity_binding is not None:
             body["identity_binding"] = self.identity_binding
         return body
@@ -351,7 +352,6 @@ class _EntryAdmission:
                 if (
                     job.get("job_schema_version") != job_version
                     or job.get("analysis_mode") != mode
-                    or (mode == "prepared_provider" and job.get("max_llm_calls") != 1)
                     or job.get("job_id") != self.identity
                     or job.get("identity_registry") != self.identity_binding["identity_registry"]
                     or not expected_bindings

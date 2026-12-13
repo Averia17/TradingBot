@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,33 @@ func researchResult(t *testing.T, at time.Time, lease string) object {
 	return result
 }
 
+func TestPortfolioTradeRiskContract(t *testing.T) {
+	metrics := object{"annualized_volatility_pct": 10.25, "max_drawdown_pct": -3.50}
+	comparison := object{
+		"status": "available", "from_date": "2026-10-12", "to_date": "2026-11-18", "returns": 26,
+		"before": metrics, "after": metrics,
+	}
+	var risk contract.PortfolioTradeRisk
+	if err := contract.Decode(encode(t, comparison), contract.PortfolioTradeRiskOutput, &risk); err != nil {
+		t.Fatal(err)
+	}
+	batch := contract.Batch{
+		AsOf:    time.Date(2026, 11, 19, 0, 0, 0, 0, time.UTC),
+		Intents: []contract.Intent{{Symbol: "NVDA", Action: "BUY"}},
+	}
+	if !risk.MatchesBatch(batch, contract.Portfolio{}) {
+		t.Fatal("comparison rejected for the proposed trade and snapshot")
+	}
+	batch.Intents[0].Action = "HOLD"
+	if risk.MatchesBatch(batch, contract.Portfolio{}) {
+		t.Fatal("trade comparison accepted for a batch without trades")
+	}
+	comparison["after"] = object{"annualized_volatility_pct": 10.25, "max_drawdown_pct": 3.50}
+	if err := contract.Decode(encode(t, comparison), contract.PortfolioTradeRiskOutput, &risk); err == nil {
+		t.Fatal("positive drawdown accepted")
+	}
+}
+
 func TestPreparedResearchStrategyProfile(t *testing.T) {
 	request := researchJob(t, time.Now().UTC(), 1)
 	request["job_schema_version"] = "0.3"
@@ -46,7 +74,7 @@ func TestPreparedResearchStrategyProfile(t *testing.T) {
 	request["security_bindings"] = []object{
 		{"symbol": "TSLA", "security_id": "tesla"}, {"symbol": "NVDA", "security_id": "nvidia"},
 	}
-	for _, profile := range []string{"swing_3d_v1", "swing_3d_early_entry_v1", "unknown"} {
+	for _, profile := range []string{"swing_3d_v1", "swing_3d_early_entry_v1", "jupiter_portfolio_v1", "unknown"} {
 		t.Run(profile, func(t *testing.T) {
 			request["strategy_profile"] = profile
 			raw := encode(t, request)
@@ -66,6 +94,21 @@ func TestPreparedResearchStrategyProfile(t *testing.T) {
 			}
 			if err := json.Unmarshal(raw, &settings); err != nil {
 				t.Fatal(err)
+			}
+			if settings.Profile == contract.JupiterPortfolioProfile {
+				batch := contract.Batch{Intents: []contract.Intent{{Action: "BUY", Horizon: contract.Horizon{Max: 96}}}}
+				if settings.Profile.AllowsEntries(batch) {
+					t.Fatal("accepted a portfolio entry without a review time")
+				}
+				batch.Intents[0].Horizon.ReviewAfterHours = new(48)
+				if !settings.Profile.AllowsEntries(batch) {
+					t.Fatal("rejected the model's single 96-hour entry with a review time")
+				}
+				batch.Intents = append(batch.Intents, batch.Intents[0])
+				if settings.Profile.AllowsEntries(batch) {
+					t.Fatal("accepted two trades for a single-trade portfolio")
+				}
+				return
 			}
 			batch := contract.Batch{Intents: []contract.Intent{{Action: "BUY", Horizon: contract.Horizon{Max: 72}}}}
 			if !settings.Profile.AllowsEntries(batch) {
@@ -172,7 +215,7 @@ func TestResearchLeaseSuccess(t *testing.T) {
 	api.request(t, http.MethodPost, jobPath+"/heartbeat", heartbeat, 200)
 }
 
-func TestResearchCallBudgetExhausted(t *testing.T) {
+func TestResearchCallRegistration(t *testing.T) {
 	api := startService(t, serviceConfig{dsn: database(t)})
 	api.request(t, http.MethodPost, jobsPath, researchJob(t, time.Now().UTC().Add(-time.Minute), 1), 201)
 	lease := claim(t, api)
@@ -181,46 +224,43 @@ func TestResearchCallBudgetExhausted(t *testing.T) {
 	api.request(t, http.MethodPost, path, permit, http.StatusCreated)
 	api.request(t, http.MethodPost, path, permit, http.StatusOK)
 	permit["call_id"] = testID(22)
-	requireError(t, api.request(t, http.MethodPost, path, permit, 422), "budget_exhausted")
+	api.request(t, http.MethodPost, path, permit, http.StatusCreated)
 }
 
-func TestResearchCallBudgetOperationalAlert(t *testing.T) {
+func TestPreparedResearchIgnoresHistoricalDailyBudget(t *testing.T) {
 	dsn := database(t)
-	token := strings.Repeat("a", 64)
-	deliveries := make(chan map[string]string, 2)
-	outbox := startHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/operations/alerts" ||
-			r.Header.Get("Authorization") != "Bearer "+token {
-			t.Error("invalid operations outbox request")
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		var event map[string]string
-		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
-			t.Error(err)
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		deliveries <- event
-		w.WriteHeader(http.StatusAccepted)
-	}), "")
+	registry := strings.Repeat("a", 64)
 	api := startTradingAPI(t, "TRADINGBOT_DATABASE_URL="+dsn,
-		"TRADINGBOT_ALERT_URL="+outbox.url+"/v1/operations/alerts", "TRADINGBOT_ALERT_TOKEN="+token)
-	api.request(t, http.MethodPost, jobsPath, researchJob(t, time.Now().UTC().Add(-time.Minute), 1), 201)
-	lease := claim(t, api)
-	path := jobPath + "/authorize-call"
+		"TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256="+registry)
+	cmd := exec.CommandContext(t.Context(), buildCommand(t, "research-budget"),
+		"set", "--day", time.Now().UTC().Format(time.DateOnly), "--max-calls", "0")
+	cmd.Env = commandEnv("TRADINGBOT_DATABASE_URL=" + dsn)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("record historical research budget: %v: %s", err, output)
+	}
+	report := decode[object](t, output)
+	if report["enforced"] != false || report["status"] != "exhausted" {
+		t.Fatalf("unexpected historical research budget report: %+v", report)
+	}
+	input := researchJob(t, time.Now().UTC().Add(-time.Minute), 1)
+	input["job_schema_version"] = "0.3"
+	input["analysis_mode"] = "prepared_provider"
+	input["identity_registry"] = input["data_manifest"]
+	input["security_bindings"] = []object{
+		{"symbol": "TSLA", "security_id": "tesla"}, {"symbol": "NVDA", "security_id": "nvidia"},
+	}
+	api.request(t, http.MethodPost, jobsPath, input, 201)
+	claim := claimInput()
+	claim["analysis_mode"], claim["identity_registry_sha256"] = "prepared_provider", registry
+	lease := decode[jobLease](t, api.request(t, http.MethodPost, jobsPath+"/claim", claim, 200).body)
 	permit := object{"worker_id": workerID, "lease_token": lease.Token, "call_id": testID(21)}
-	api.request(t, http.MethodPost, path, permit, http.StatusCreated)
+	api.request(t, http.MethodPost, jobPath+"/authorize-call", permit, http.StatusCreated)
 	permit["call_id"] = testID(22)
-	requireError(t, api.request(t, http.MethodPost, path, permit, 422), "budget_exhausted")
-	select {
-	case event := <-deliveries:
-		if event["schema_version"] != "1" || event["code"] != "budget_exhausted" ||
-			event["source"] != "trading-api" || event["reference"] != jobID || len(event) != 4 {
-			t.Fatalf("unexpected operational alert %+v", event)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("Trading API did not report exhausted budget")
+	api.request(t, http.MethodPost, jobPath+"/authorize-call", permit, http.StatusCreated)
+	job := decode[struct{ Status string }](t, api.request(t, http.MethodGet, jobPath, nil, 200).body)
+	if job.Status != "leased" {
+		t.Fatalf("job became %q during call registration", job.Status)
 	}
 }
 

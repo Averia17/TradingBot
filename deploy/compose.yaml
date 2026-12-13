@@ -1,10 +1,10 @@
 name: tradingbot-dev
 
 x-go-args: &go-args
-  GO_IMAGE: ${TRADINGBOT_DEV_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
+  GO_IMAGE: ${TRADINGBOT_DEV_GO_BUILD_IMAGE:-golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f}
 
 x-postgres: &postgres
-  image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+  image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
   healthcheck:
     test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
     interval: 2s
@@ -88,7 +88,7 @@ services:
     read_only: true
 
   paper-token:
-    image: busybox:latest@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616
+    image: busybox:latest@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
     network_mode: none
     read_only: true
     command:

@@ -35,7 +35,7 @@ def _complete(**overrides):
 
 def _stream(*results):
     return _jsonl(
-        _event(0, "session.started", model="fixture", version="1.0.1"),
+        _event(0, "session.started", model="fixture", version="1.0.2"),
         _event(1, "turn.started", question="example", mode="auto"),
         _event(2, "session.additive_event"),
         *results,
@@ -105,8 +105,8 @@ def test_pinned_cli_returns_only_completed_research_with_provenance(pinned_fixtu
     assert result["sources"] == [source]
     assert result["missing_citations"] == ["e2"]
     assert result["usage"] == {"inputTokens": 12, "outputTokens": 5}
-    assert result["provenance"]["upstream_version"] == "1.0.1"
-    assert result["provenance"]["upstream_sha"] == "121265d18d467ac717f7af99cb0d669c15d2e73c"
+    assert result["provenance"]["upstream_version"] == "1.0.2"
+    assert result["provenance"]["upstream_sha"] == "647ae8b7dde9571767a466cae08fe4290ef58f22"
     assert result["provenance"]["binary_sha256"] == digest
     assert result["provenance"]["model"] == "openai-compatible/fixture"
 

@@ -22,11 +22,16 @@ import (
 
 const PortfolioRefreshPath = "/v1/research/portfolio-refresh"
 
-var errRefreshInputUnavailable = errors.New("portfolio refresh input unavailable")
+var (
+	errRefreshInputUnavailable   = errors.New("portfolio refresh input unavailable")
+	ErrRefreshNoTargets          = errors.New("portfolio refresh has no research targets")
+	ErrRefreshAccountUnavailable = errors.New("portfolio refresh account unavailable")
+	ErrRefreshMarketUnavailable  = errors.New("portfolio refresh market snapshot unavailable")
+)
 
 type portfolioRefreshStore interface {
 	StartPortfolioRefresh(context.Context, string, string, string, *jobs.RefreshInput, time.Duration) (jobs.RefreshJob, error)
-	GetPortfolioRefresh(context.Context, string, string, string) (jobs.Job, jobs.Result, time.Time, error)
+	GetPortfolioRefresh(context.Context, string, string, string) (jobs.PortfolioRefreshReceipt, error)
 	NextPortfolioNotification(context.Context, string, string) (jobs.PortfolioNotification, error)
 	AckPortfolioNotification(context.Context, string, string, int64) error
 }
@@ -56,10 +61,13 @@ type PortfolioRefresher struct {
 }
 
 type portfolioRefreshResponse struct {
-	SchemaVersion string                   `json:"schema_version"`
-	Status        string                   `json:"status"`
-	JobID         string                   `json:"job_id"`
-	Report        *portfolioResearchReport `json:"report,omitempty"`
+	SchemaVersion string                    `json:"schema_version"`
+	Status        string                    `json:"status"`
+	JobID         string                    `json:"job_id"`
+	Report        *portfolioResearchReport  `json:"report,omitempty"`
+	Details       *portfolioResearchDetails `json:"details,omitempty"`
+	Stage         string                    `json:"stage,omitempty"`
+	StopReason    string                    `json:"stop_reason,omitempty"`
 }
 
 func NewPortfolioRefresher(accountID, registry, archiveRoot string, maxAge time.Duration, store portfolioRefreshStore,
@@ -155,8 +163,14 @@ func writePortfolioRefreshError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "watchlist_refresh_pending")
 	case errors.Is(err, jobs.ErrConflict):
 		writeError(w, http.StatusConflict, "refresh_conflict")
+	case errors.Is(err, ErrRefreshNoTargets):
+		writeProblem(w, http.StatusUnprocessableEntity, "research_input_unavailable", "research_no_targets")
+	case errors.Is(err, ErrRefreshAccountUnavailable):
+		writeProblem(w, http.StatusServiceUnavailable, "research_input_unavailable", "research_account_unavailable")
+	case errors.Is(err, ErrRefreshMarketUnavailable):
+		writeProblem(w, http.StatusServiceUnavailable, "research_input_unavailable", "research_market_unavailable")
 	case errors.Is(err, jobs.ErrAdmissionDeadline):
-		writeError(w, http.StatusServiceUnavailable, "research_input_unavailable")
+		writeProblem(w, http.StatusServiceUnavailable, "research_input_unavailable", "research_admission_stale")
 	case errors.Is(err, errRefreshInputUnavailable):
 		slog.Warn("portfolio refresh input unavailable", "error", err)
 		writeError(w, http.StatusServiceUnavailable, "research_input_unavailable")
@@ -177,7 +191,7 @@ func buildPortfolioRefreshJob(registry string, prepared PortfolioRefreshInput) (
 	random[8] = (random[8] & 0x3f) | 0x80
 	id := fmt.Sprintf("%x-%x-%x-%x-%x", random[:4], random[4:6], random[6:8], random[8:10], random[10:])
 	request := jobRequest{
-		ID: id, Version: providerJobSchemaVersion, AnalysisMode: jobs.ProviderAnalysisMode, MaxLLMCalls: 1,
+		ID: id, Version: providerJobSchemaVersion, AnalysisMode: jobs.ProviderAnalysisMode,
 		Portfolio: snapshot, PolicyVersion: prepared.PolicyVersion, StrategyProfile: prepared.StrategyProfile,
 		AddOnlyCashReserveBPS: prepared.AddOnlyCashReserveBPS,
 		DataManifest:          manifest{Ref: prepared.DataRef, SHA256: prepared.DataSHA256},
@@ -209,7 +223,7 @@ func (h *PortfolioRefresher) status(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), jobStoreTimeout)
 	defer cancel()
-	job, result, mark, err := h.store.GetPortfolioRefresh(ctx, h.accountID, h.registry, id)
+	receipt, err := h.store.GetPortfolioRefresh(ctx, h.accountID, h.registry, id)
 	if errors.Is(err, jobs.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "refresh_job_not_found")
 		return
@@ -218,9 +232,17 @@ func (h *PortfolioRefresher) status(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "storage_unavailable")
 		return
 	}
+	job := receipt.Job
 	response := portfolioRefreshResponse{SchemaVersion: "1.0", Status: job.Status, JobID: job.ID}
+	if r.Header.Get(portfolioResearchStopReasonHeader) == "1" {
+		response.StopReason = receipt.StopReason
+	}
+	if job.Status == "leased" && r.Header.Get(portfolioResearchDetailsHeader) == "1" {
+		response.Details = researchDetails(job.Request, receipt.StartedAt, receipt.SnapshotAt, receipt.MarketAsOf)
+		response.Stage = receipt.Stage
+	}
 	if job.Status == "completed" {
-		report, err := renderPortfolioRefresh(job, result, mark, h.archiveRoot)
+		report, err := renderPortfolioRefresh(job, receipt.Result, receipt.MarketAsOf, h.archiveRoot)
 		if err != nil {
 			slog.Warn("portfolio refresh result unavailable", "job_id", job.ID, "error", err)
 			writeError(w, http.StatusServiceUnavailable, "report_unavailable")

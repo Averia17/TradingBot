@@ -134,7 +134,7 @@
       "description": "Submit a due paper thesis review to the ordinary research queue. If portfolio is omitted, derive the snapshot at the database clock and reuse the first accepted input on an identical configuration replay.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["review_schedule_schema_version", "opening_order_id", "snapshot_context", "data_manifest", "max_llm_calls"],
+      "required": ["review_schedule_schema_version", "opening_order_id", "snapshot_context", "data_manifest"],
       "properties": {
         "review_schedule_schema_version": {"enum": ["0.1", "0.2"]},
         "opening_order_id": {"$ref": "paper-account.schema.json#/$defs/AccountID"},
@@ -178,7 +178,7 @@
       "allOf": [{
         "if": {"properties": {"review_schedule_schema_version": {"const": "0.2"}}},
         "then": {"required": ["identity_binding", "portfolio"]},
-        "else": {"not": {"required": ["identity_binding"]}}
+        "else": {"required": ["max_llm_calls"], "not": {"required": ["identity_binding"]}}
       }]
     },
     "ReviewScheduleReceipt": {
@@ -215,7 +215,7 @@
       "description": "One owner-authorized calendar occurrence over a SHA-256-pinned selection receipt. Account ID, schedule ID and scheduled UTC instant determine the durable job ID.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["entry_schedule_schema_version", "schedule_id", "scheduled_at", "max_lateness_seconds", "max_job_llm_calls", "snapshot_context", "selection_sha256"],
+      "required": ["entry_schedule_schema_version", "schedule_id", "scheduled_at", "max_lateness_seconds", "snapshot_context", "selection_sha256"],
       "properties": {
         "entry_schedule_schema_version": {"enum": ["0.1", "0.2"]},
         "schedule_id": {"$ref": "research-job.schema.json#/$defs/Identifier"},
@@ -228,7 +228,7 @@
       },
       "if": {"properties": {"entry_schedule_schema_version": {"const": "0.2"}}},
       "then": {"required": ["identity_binding"]},
-      "else": {"not": {"required": ["identity_binding"]}}
+      "else": {"required": ["max_job_llm_calls"], "not": {"required": ["identity_binding"]}}
     },
     "EntrySelection": {
       "description": "Selection receipt as emitted by tradingbot.selection. Candidate diagnostics and the suggested job ID are informational.",

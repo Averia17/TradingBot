@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -15,10 +16,43 @@ const (
 )
 
 type researchNotification struct {
-	Version string `json:"schema_version"`
-	ID      int64  `json:"event_id"`
-	JobID   string `json:"job_id"`
-	Status  string `json:"status"`
+	Version    string                   `json:"schema_version"`
+	ID         int64                    `json:"event_id"`
+	JobID      string                   `json:"job_id"`
+	Status     string                   `json:"status"`
+	Details    *researchAnalysisDetails `json:"details"`
+	StopReason string                   `json:"stop_reason"`
+}
+
+type researchAnalysisDetails struct {
+	StartedAt             time.Time `json:"started_at"`
+	SnapshotAt            time.Time `json:"snapshot_at"`
+	MarketAsOf            time.Time `json:"market_as_of"`
+	Symbols               []string  `json:"symbols"`
+	PolicyVersion         string    `json:"policy_version"`
+	StrategyProfile       string    `json:"strategy_profile"`
+	LegacyMaxLLMCalls     int       `json:"max_llm_calls"`
+	AddOnlyCashReserveBPS int       `json:"add_only_cash_reserve_bps"`
+}
+
+func (d *researchAnalysisDetails) startMessage() string {
+	const heading = "Начался новый анализ TradingAgents."
+	if d == nil {
+		return heading
+	}
+	var message strings.Builder
+	fmt.Fprintf(&message, "%s\n\nПортфельный анализ PAPER по списку наблюдения и открытым позициям.\nБумаги (%d) — %s\nСтарт — %s\n\nСнимок портфеля — %s\nПоследние ценовые бары по всем бумагам не старше %s\n",
+		heading, len(d.Symbols), strings.Join(d.Symbols, ", "), timestamp(&d.StartedAt),
+		timestamp(&d.SnapshotAt), timestamp(&d.MarketAsOf))
+	profile := d.StrategyProfile
+	if profile == "" {
+		profile = "стандартный"
+	}
+	fmt.Fprintf(&message, "Профиль стратегии — %s\nВерсия политики — %s", profile, d.PolicyVersion)
+	if d.AddOnlyCashReserveBPS > 0 {
+		fmt.Fprintf(&message, "\nРезерв кэша для ADD — %d.%02d%%", d.AddOnlyCashReserveBPS/100, d.AddOnlyCashReserveBPS%100)
+	}
+	return message.String()
 }
 
 func (c *PortfolioCommands) pollResearchNotifications(ctx context.Context) {
@@ -62,9 +96,9 @@ func (c *PortfolioCommands) pollResearchNotifications(ctx context.Context) {
 
 func (c *PortfolioCommands) sendResearchNotification(ctx context.Context, event researchNotification) error {
 	if event.Status == "leased" {
-		return c.sendRefreshStatus(ctx, event.JobID, "Начался новый анализ TradingAgents.")
+		return c.sendRefreshStatus(ctx, event.JobID, event.Details.startMessage())
 	}
-	job := researchRefreshJob{ID: event.JobID, Status: event.Status}
+	job := researchRefreshJob{ID: event.JobID, Status: event.Status, StopReason: event.StopReason}
 	if event.Status == "completed" {
 		var err error
 		job, err = c.research.requestRefresh(ctx, http.MethodGet, event.JobID, "")
@@ -90,7 +124,7 @@ func (c *researchClient) nextNotification(ctx context.Context) (researchNotifica
 	if resp.StatusCode != http.StatusOK {
 		return researchNotification{}, fmt.Errorf("TradingAgents notifications returned HTTP %d", resp.StatusCode)
 	}
-	raw, err := readBoundedBody(resp.Body, 1024)
+	raw, err := readBoundedBody(resp.Body, 2048)
 	var event researchNotification
 	if err != nil || !decodeResearchJSON(raw, &event) || event.Version != "1.0" ||
 		event.ID <= 0 || !researchUUID.MatchString(event.JobID) {

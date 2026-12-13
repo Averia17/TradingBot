@@ -1,4 +1,4 @@
-ARG GO_IMAGE=golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd
+ARG GO_IMAGE=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 FROM ${GO_IMAGE} AS build
 WORKDIR /src
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
@@ -11,7 +11,7 @@ RUN mkdir /out && go build -mod=readonly -trimpath -o /out/ \
     ./cmd/paper-thesis-outcome ./cmd/paper-shadow-outcome ./cmd/research-replay-export \
     ./cmd/research-budget ./cmd/research-usage-export ./cmd/research-schedule-coverage ./cmd/paper-quote-study
 
-FROM busybox:latest@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616
+FROM busybox:latest@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
 COPY --from=build /out/ /usr/local/bin/
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/trading-api"]

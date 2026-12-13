@@ -19,6 +19,7 @@ import (
 
 type Trade struct {
 	Owner               string
+	AssetMint           string `json:",omitempty"`
 	DecisionID          string
 	WalletSHA256        string
 	Slot                time.Time
@@ -28,6 +29,8 @@ type Trade struct {
 	IntentID            string
 	ReservationID       string
 	ExpiresAt           time.Time
+	ReviewAfterHours    int    `json:",omitempty"`
+	PositionBeforeRaw   string `json:",omitempty"`
 }
 
 type Attempt struct {
@@ -64,16 +67,19 @@ type Wallet struct {
 	USDCTokenSlot  uint64
 	NVDAxTokenSlot uint64
 	SOLSlot        uint64
+	assets         map[string]Wallet
 }
 
 type Signal struct {
 	ID                  string
+	AssetMint           string
 	Owner               string
 	SnapshotSHA256      string
 	Side                string
 	RawAmount           string
 	MaxExecutionCostBPS uint16
 	ExpiresAt           time.Time
+	ReviewAfterHours    int
 }
 
 type WalletReader func(context.Context) (Wallet, error)
@@ -98,6 +104,12 @@ type Runner struct {
 	control  *Control
 	clock    func() time.Time
 	report   func(context.Context, string, string)
+	reviews  *positionReviews
+}
+
+// EnablePositionReviews uses the durable journals to honor the model's next review time.
+func (r *Runner) EnablePositionReviews(store *Postgres, execution *jupiter_execution.Postgres) {
+	r.reviews = &positionReviews{store, execution}
 }
 
 func (r *Runner) EnableControl(control *Control) error {
@@ -165,6 +177,15 @@ func (r *Runner) Tick(ctx context.Context, slot time.Time) (string, error) {
 	if err != nil || !r.validWallet(wallet) {
 		return "wallet_unavailable", errors.New("could not read a fresh finalized wallet snapshot")
 	}
+	if r.reviews != nil && wallet.NVDAx != 0 {
+		due, err := r.reviews.due(ctx, wallet, now)
+		if err != nil {
+			return "review_schedule_unavailable", err
+		}
+		if !due {
+			return "review_scheduled", nil
+		}
+	}
 	signal, err := r.research(ctx, slot, wallet)
 	if errors.Is(err, ErrActionUnsupported) {
 		return "action_unsupported", nil
@@ -177,15 +198,26 @@ func (r *Runner) Tick(ctx context.Context, slot time.Time) (string, error) {
 		return "research_rejected", ErrRecommendation
 	}
 	if signal.Side == "HOLD" && signal.RawAmount == "" {
+		if r.reviews != nil && wallet.NVDAx != 0 && signal.ReviewAfterHours > 0 {
+			fresh, err := r.wallet(ctx)
+			if err != nil || !r.validWallet(fresh) || !walletUnchanged(wallet, fresh) || !r.clock().Before(signal.ExpiresAt) {
+				return "wallet_changed", ErrRecommendation
+			}
+			if err := r.reviews.saveHold(ctx, wallet, slot, signal, r.clock().UTC()); err != nil {
+				return "review_schedule_unavailable", err
+			}
+		}
 		return "hold", nil
 	}
+	target, known := wallet.forAsset(signal.AssetMint)
 	amount, valid := quotes.PositiveAmount(signal.RawAmount)
-	if !valid || signal.MaxExecutionCostBPS > 1000 || !fitsWallet(signal.Side, amount, wallet) {
+	if !known || !valid || signal.MaxExecutionCostBPS > 1000 || !fitsWallet(signal.Side, amount, target) {
 		return "research_rejected", ErrRecommendation
 	}
-	fresh, err := r.wallet(ctx)
-	if err != nil || !r.validWallet(fresh) || fresh.SnapshotSHA256 != wallet.SnapshotSHA256 ||
-		fresh.USDCTokenSlot < wallet.USDCTokenSlot || fresh.NVDAxTokenSlot < wallet.NVDAxTokenSlot || fresh.SOLSlot < wallet.SOLSlot ||
+	current, err := r.wallet(ctx)
+	fresh, known := current.forAsset(signal.AssetMint)
+	if err != nil || !known || !r.validWallet(fresh) || current.SnapshotSHA256 != wallet.SnapshotSHA256 ||
+		!walletUnchanged(target, fresh) ||
 		!r.clock().Before(signal.ExpiresAt) {
 		return "wallet_changed", ErrRecommendation
 	}
@@ -193,11 +225,18 @@ func (r *Runner) Tick(ctx context.Context, slot time.Time) (string, error) {
 	if side == "REDUCE" {
 		side = "SELL"
 	}
+	if side == "ADD" {
+		side = "BUY"
+	}
 	trade := Trade{
-		Owner: r.owner, DecisionID: signal.ID, WalletSHA256: fresh.SnapshotSHA256,
+		Owner: r.owner, AssetMint: signal.AssetMint, DecisionID: signal.ID, WalletSHA256: fresh.SnapshotSHA256,
 		Slot: slot, Side: side, RawAmount: signal.RawAmount, MaxExecutionCostBPS: signal.MaxExecutionCostBPS,
 		IntentID: occurrenceID(r.owner, signal.ID, "intent"), ReservationID: occurrenceID(r.owner, signal.ID, "reservation"),
 		ExpiresAt: signal.ExpiresAt.UTC().Truncate(time.Microsecond),
+	}
+	if signal.ReviewAfterHours > 0 && signal.Side != "SELL" {
+		trade.ReviewAfterHours = signal.ReviewAfterHours
+		trade.PositionBeforeRaw = strconv.FormatUint(target.NVDAx, 10)
 	}
 	if r.control == nil {
 		return r.execute(ctx, trade, r.executor.Prepare)
@@ -219,6 +258,12 @@ func (r *Runner) Tick(ctx context.Context, slot time.Time) (string, error) {
 	return r.control.automatic(ctx, mode, func() (string, error) {
 		return r.execute(ctx, trade, r.executor.Prepare)
 	})
+}
+
+func walletUnchanged(previous, current Wallet) bool {
+	return previous.SnapshotSHA256 == current.SnapshotSHA256 &&
+		current.USDCTokenSlot >= previous.USDCTokenSlot && current.NVDAxTokenSlot >= previous.NVDAxTokenSlot &&
+		current.SOLSlot >= previous.SOLSlot
 }
 
 func (r *Runner) DispatchApproved(ctx context.Context, id string) (string, error) {
@@ -330,6 +375,8 @@ func fitsWallet(side string, amount uint64, wallet Wallet) bool {
 	switch side {
 	case "BUY":
 		return wallet.NVDAx == 0 && amount <= wallet.USDC
+	case "ADD":
+		return wallet.NVDAx > 0 && amount <= wallet.USDC
 	case "SELL":
 		return wallet.NVDAx > 0 && amount == wallet.NVDAx
 	case "REDUCE":

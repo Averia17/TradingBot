@@ -17,16 +17,33 @@ import (
 )
 
 func evaluate(source *jupiter_autotrade.ResearchSource, market *jupiter.Client,
-	accounts *jupiter_signing.PostgresReservations, config jupiter_autotrade.ResearchConfig) jupiter_autotrade.Evaluate {
+	accounts *jupiter_signing.PostgresReservations, config jupiter_autotrade.ResearchConfig,
+	observe func(context.Context, jupiter_autotrade.ResearchJob, <-chan jupiter_autotrade.ResearchPoll)) jupiter_autotrade.Evaluate {
 	return func(ctx context.Context, slot time.Time, wallet jupiter_autotrade.Wallet) (jupiter_autotrade.Signal, error) {
 		job, err := walletResearchJob(ctx, market, accounts, config, slot, wallet)
 		if err != nil {
 			return jupiter_autotrade.Signal{}, err
 		}
+		result := jupiter_autotrade.ResearchPoll{Status: "start_failed"}
+		if observe != nil {
+			outcome := make(chan jupiter_autotrade.ResearchPoll, 1)
+			observe(ctx, job, outcome)
+			defer func() { outcome <- result }()
+		}
 		if err := source.Start(ctx, job); err != nil {
 			return jupiter_autotrade.Signal{}, err
 		}
-		return waitForResearch(ctx, source, job)
+		result, err = waitForResearch(ctx, source, job)
+		if err != nil {
+			return jupiter_autotrade.Signal{}, err
+		}
+		if result.Signal == nil {
+			return jupiter_autotrade.Signal{}, jupiter_autotrade.ErrActionUnsupported
+		}
+		if result.Signal.AssetMint != "" {
+			result.ExecutionWalletSHA = wallet.AssetSnapshotSHA256(result.Signal.AssetMint)
+		}
+		return *result.Signal, nil
 	}
 }
 
@@ -40,19 +57,26 @@ func walletResearchJob(ctx context.Context, market *jupiter.Client, accounts *ju
 	if err != nil {
 		return jupiter_autotrade.ResearchJob{}, errors.New("USDC USD mark unavailable")
 	}
-	xstock, err := rawXStockMark(ctx, market, config.AssetMint(), usdc, false)
-	now := time.Now().UTC()
-	if err != nil || !currentPrice(usdc, jupiter_autotrade.USDCMint, 6, wallet.SOLSlot, now) {
-		return jupiter_autotrade.ResearchJob{}, errors.New("fresh USD marks for the wallet are unavailable")
-	}
 	priceAsOf := usdc.ObservedAt
-	if xstock.ObservedAt.Before(priceAsOf) {
-		priceAsOf = xstock.ObservedAt
+	var mark string
+	if wallet.NVDAx != 0 {
+		xstock, err := rawXStockMark(ctx, market, config.AssetMint(), usdc, false)
+		if err != nil {
+			return jupiter_autotrade.ResearchJob{}, errors.New("a fresh USD mark for the held position is unavailable")
+		}
+		if xstock.ObservedAt.Before(priceAsOf) {
+			priceAsOf = xstock.ObservedAt
+		}
+		mark = xstock.USDPrice
+	}
+	now := time.Now().UTC()
+	if !currentPrice(usdc, jupiter_autotrade.USDCMint, 6, wallet.SOLSlot, now) {
+		return jupiter_autotrade.ResearchJob{}, errors.New("a fresh USDC USD mark is unavailable")
 	}
 	return jupiter_autotrade.BuildResearchJob(config, jupiter_autotrade.ResearchSnapshot{
 		Owner: wallet.Owner, SnapshotSHA256: wallet.SnapshotSHA256, Slot: slot, AsOf: now,
 		MarkObservedAt: priceAsOf, USDC: wallet.USDC, ReservedUSDC: reserved, NVDAx: wallet.NVDAx,
-		USDCUSD: usdc.USDPrice, MarkUSD: xstock.USDPrice,
+		USDCUSD: usdc.USDPrice, MarkUSD: mark,
 	})
 }
 
@@ -94,15 +118,12 @@ func writeWalletResearchPortfolio(ctx context.Context, getenv func(string) strin
 	if len(mints) == 0 {
 		mints = []string{jupiter_autotrade.NVDAxMint}
 	}
-	wallet, err := jupiter_autotrade.SelectWallet(snapshot, mints, slot)
+	wallet, err := jupiter_autotrade.PortfolioWallet(snapshot, mints)
 	if err != nil {
 		return err
 	}
-	profile, err := config.profileForMint(wallet.AssetMint)
+	research, err := portfolioResearchConfig(config, wallet)
 	if err != nil {
-		return err
-	}
-	if err := readMarketReference(config.ArchiveRoot, config.MarketInputRef, &profile.Research); err != nil {
 		return err
 	}
 	key, err := secret_file.Value(getenv, jupiter.APIKeyEnv)
@@ -111,7 +132,7 @@ func writeWalletResearchPortfolio(ctx context.Context, getenv func(string) strin
 	}
 	market := jupiter.New(key)
 	defer market.CloseIdleConnections()
-	job, err := walletResearchJob(ctx, market, accounts, profile.Research, slot, wallet)
+	job, err := walletResearchJob(ctx, market, accounts, research, slot, wallet)
 	if err != nil {
 		return err
 	}
@@ -119,28 +140,29 @@ func writeWalletResearchPortfolio(ctx context.Context, getenv func(string) strin
 }
 
 func waitForResearch(ctx context.Context, source *jupiter_autotrade.ResearchSource,
-	job jupiter_autotrade.ResearchJob) (jupiter_autotrade.Signal, error) {
+	job jupiter_autotrade.ResearchJob) (jupiter_autotrade.ResearchPoll, error) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		result, err := source.Result(ctx, job, time.Now().UTC(), 12*time.Minute)
 		if err != nil {
-			return jupiter_autotrade.Signal{}, err
+			status := "poll_failed"
+			if ctx.Err() != nil {
+				status = "research_interrupted"
+			}
+			return jupiter_autotrade.ResearchPoll{Status: status}, err
 		}
 		switch result.Status {
 		case "completed":
-			if result.Signal == nil {
-				return jupiter_autotrade.Signal{}, jupiter_autotrade.ErrActionUnsupported
-			}
-			return *result.Signal, nil
+			return result, nil
 		case "queued", "leased":
 			select {
 			case <-ctx.Done():
-				return jupiter_autotrade.Signal{}, ctx.Err()
+				return jupiter_autotrade.ResearchPoll{Status: "research_interrupted"}, ctx.Err()
 			case <-ticker.C:
 			}
 		default:
-			return jupiter_autotrade.Signal{}, errors.New("scheduled research did not produce a usable result")
+			return result, errors.New("scheduled research did not produce a usable result")
 		}
 	}
 }

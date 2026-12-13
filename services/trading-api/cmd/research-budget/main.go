@@ -40,7 +40,7 @@ func run(ctx context.Context, dsn string, args []string, output io.Writer) error
 	day := flags.String("day", "", "UTC day YYYY-MM-DD (show defaults to the database's current UTC date)")
 	var maxCalls int64
 	if args[0] == "set" {
-		flags.Int64Var(&maxCalls, "max-calls", -1, "immutable research permit limit for the day; may be zero")
+		flags.Int64Var(&maxCalls, "max-calls", -1, "legacy UTC quota record; does not control new calls")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		return err

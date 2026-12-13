@@ -45,6 +45,9 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 			return reconcile(ctx, getenv, accountDSN, executionDSN, report)
 		})
 	})
+	reconciliation.Go(func() {
+		observeShadowExits(reconcileCtx, getenv, accountDSN)
+	})
 	for waitForResearchWindow(ctx) {
 		startup, cancel := context.WithTimeout(ctx, time.Minute)
 		err := scheduled(startup, getenv, accountDSN, executionDSN, true, nil, report)

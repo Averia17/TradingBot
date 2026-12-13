@@ -29,6 +29,8 @@ ADAPTER_CONTRACT = "tradingagents-worker/1"
 _MIN_NODE_MAJOR = 22
 _BUILT_ENTRY_POINTS = (
     "cli/main.js",
+    "compute/portfolio.js",
+    "compute/risk.js",
     "engine/engine.js",
     "tools/index.js",
     "contracts/limits.js",

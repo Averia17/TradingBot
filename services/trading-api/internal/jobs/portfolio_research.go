@@ -135,6 +135,8 @@ type portfolioResearchMatch struct {
 
 // Position zero selects the portfolio-wide result. Remaining positions select
 // their newest exact match by immutable snapshot cutoff, then durable receipt.
+// PostgreSQL 17 preserves the sort order of the materialized candidates, so
+// each target can stop at its first match without sorting the archive again.
 const selectPortfolioResearchIDs = `WITH candidates AS MATERIALIZED (
 	SELECT j.id, r.completed_at, (convert_from(s.payload, 'UTF8')::jsonb->>'as_of')::timestamptz AS snapshot_at,
 		convert_from(j.request, 'UTF8')::jsonb->'security_bindings' AS securities,
@@ -144,18 +146,22 @@ const selectPortfolioResearchIDs = `WITH candidates AS MATERIALIZED (
 	JOIN research_snapshots s ON s.id = j.snapshot_id
 	JOIN research_job_results r ON r.job_id = j.id AND r.attempt = j.attempt_count
 	WHERE d.account_id = $1 AND j.identity_registry_sha256 = $2 AND j.analysis_mode = $4 AND j.status = 'completed'
-), requested AS (
-	SELECT 0::bigint AS position, '{}'::jsonb AS target
+	ORDER BY snapshot_at DESC, r.completed_at DESC, j.id DESC
+), requested AS MATERIALIZED (
+	SELECT 0::bigint AS position, false AS held, NULL::jsonb AS binding
 	UNION ALL
-	SELECT ordinality, target FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS item(target, ordinality)
+	SELECT ordinality, target ? 'instrument_id',
+		CASE WHEN target ? 'instrument_id' THEN jsonb_build_array(jsonb_build_object('instrument', target))
+			ELSE jsonb_build_array(target - 'decimals') END
+	FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS item(target, ordinality)
 )
 SELECT t.position, match.id::text FROM requested t
 JOIN LATERAL (
 	SELECT c.id FROM candidates c
 	WHERE CASE
 		WHEN t.position = 0 THEN true
-		WHEN t.target ? 'instrument_id' THEN c.instruments @> jsonb_build_array(jsonb_build_object('instrument', t.target))
-		ELSE c.securities @> jsonb_build_array(t.target - 'decimals')
+		WHEN t.held THEN c.instruments @> t.binding
+		ELSE c.securities @> t.binding
 	END
 	ORDER BY c.snapshot_at DESC, c.completed_at DESC, c.id DESC
 	LIMIT 1

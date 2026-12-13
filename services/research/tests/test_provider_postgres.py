@@ -77,8 +77,9 @@ def setup_entry(root, account, scheduled):
         "kind": "news", "record_id": "pre-entry-news",
         "payload": {"security_id": "fixture-current", "headline": "Fixture opening catalyst"},
     })
+    screening.pop("max_llm_calls")
     screening.update(
-        analysis_mode="prepared_provider", max_llm_calls=1,
+        analysis_mode="prepared_provider",
         data_manifest=put(root, archive_name, archive),
     )
     marks = bundle["snapshot_context"]["marks"]
@@ -132,7 +133,7 @@ def setup_review(root, owner, order_id, cutoff, archive, marks):
         **{key: owner[key] for key in ("policy", "identity_registry", "quote_tape")},
         "occurrences": [{
             "opening_order_id": order_id, "as_of": captured, "release_at": captured,
-            "max_lateness_seconds": 120, "max_llm_calls": 1, "event": event,
+            "max_lateness_seconds": 120, "event": event,
             "data_manifest": put(root, "review-market.json", archive | {"records": records}),
             "marks": put(root, "review-marks.json", marks),
         }],

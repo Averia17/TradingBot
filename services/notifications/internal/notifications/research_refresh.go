@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
@@ -20,18 +21,25 @@ const (
 )
 
 var (
-	researchUUID                = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
-	errResearchInputUnavailable = errors.New("current TradingAgents inputs are unavailable")
-	errWatchlistRefreshPending  = errors.New("TradingAgents job for a previous watchlist is active")
-	errResearchJobNotFound      = errors.New("TradingAgents job not found")
-	errInvalidResearchRefresh   = errors.New("TradingAgents refresh response was invalid")
+	researchUUID                  = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+	errResearchInputUnavailable   = errors.New("current TradingAgents inputs are unavailable")
+	errResearchNoTargets          = errors.New("no research targets in the watchlist or PAPER account")
+	errResearchAccountUnavailable = errors.New("current PAPER account state is unavailable")
+	errResearchMarketUnavailable  = errors.New("current research market data is unavailable")
+	errResearchAdmissionStale     = errors.New("research input expired before admission")
+	errWatchlistRefreshPending    = errors.New("TradingAgents job for a previous watchlist is active")
+	errResearchJobNotFound        = errors.New("TradingAgents job not found")
+	errInvalidResearchRefresh     = errors.New("TradingAgents refresh response was invalid")
 )
 
 type researchRefreshJob struct {
-	SchemaVersion string          `json:"schema_version"`
-	Status        string          `json:"status"`
-	ID            string          `json:"job_id"`
-	Report        *researchReport `json:"-"`
+	SchemaVersion string                   `json:"schema_version"`
+	Status        string                   `json:"status"`
+	ID            string                   `json:"job_id"`
+	Report        *researchReport          `json:"-"`
+	Details       *researchAnalysisDetails `json:"details"`
+	Stage         string                   `json:"stage"`
+	StopReason    string                   `json:"stop_reason"`
 }
 
 // ConfigureResearchRefresh enables owner-initiated research before Run starts.
@@ -69,15 +77,23 @@ func (c *PortfolioCommands) researchRequestID(event string) string {
 
 func (c *PortfolioCommands) startResearch(ctx context.Context, event string) error {
 	job, err := c.research.requestRefresh(ctx, http.MethodPost, "", c.researchRequestID(event))
-	if errors.Is(err, errResearchInputUnavailable) {
-		return c.telegram.Send(ctx, "Актуальные данные для запуска TradingAgents пока недоступны.")
-	}
-	if errors.Is(err, errWatchlistRefreshPending) {
+	switch {
+	case errors.Is(err, errResearchNoTargets):
+		return c.telegram.Send(ctx, "Список наблюдения пуст, открытых позиций PAPER нет. Выберите бумагу через /papers available и добавьте её через /papers add.")
+	case errors.Is(err, errResearchAccountUnavailable):
+		return c.telegram.Send(ctx, "TradingAgents не получил актуальное состояние счёта PAPER. Проверьте Accounts через /health.")
+	case errors.Is(err, errResearchMarketUnavailable):
+		return c.telegram.Send(ctx, "Для выбранных бумаг нет актуальных данных в архиве. Проверьте публикацию рыночных данных, затем запустите /research.")
+	case errors.Is(err, errResearchAdmissionStale):
+		return c.telegram.Send(ctx, "Снимок счёта устарел, пока создавалось задание. Запустите /research ещё раз, чтобы взять свежий снимок.")
+	case errors.Is(err, errResearchInputUnavailable):
+		return c.telegram.Send(ctx, "Актуальные данные для запуска TradingAgents пока недоступны. Проверьте счёт PAPER и обновление архива рыночных данных.")
+	case errors.Is(err, errWatchlistRefreshPending):
 		return c.telegram.Send(ctx, "TradingAgents ещё анализирует предыдущий список бумаг. После завершения запустите /research снова.")
 	}
 	if err != nil {
 		slog.Warn("TradingAgents refresh was not confirmed", "error", err)
-		return c.telegram.Send(ctx, "Подтверждение запуска анализа TradingAgents сейчас недоступно.")
+		return c.telegram.Send(ctx, "Подтверждение запуска анализа TradingAgents сейчас недоступно. Проверьте Trading API через /health. Задание могло попасть в очередь.")
 	}
 	if job.Status == "completed" {
 		return c.sendResearchJobStatus(ctx, job.ID)
@@ -94,6 +110,10 @@ func (c *researchClient) refreshRequest(ctx context.Context, method, path string
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.refreshToken)
+	if method == http.MethodGet {
+		req.Header.Set("X-TradingBot-Research-Details", "1")
+		req.Header.Set("X-TradingBot-Research-Stop-Reason", "1")
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -119,13 +139,27 @@ func (c *researchClient) requestRefresh(ctx context.Context, method, jobID, requ
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && (method != http.MethodPost || resp.StatusCode != http.StatusAccepted) {
 		var failure struct {
-			Code string `json:"error"`
+			Code   string `json:"error"`
+			Reason string `json:"reason"`
 		}
-		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict {
+		if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusNotFound ||
+			resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusUnprocessableEntity {
 			raw, err := readBoundedBody(resp.Body, 4<<10)
 			if err == nil && json.Unmarshal(raw, &failure) == nil {
 				if resp.StatusCode == http.StatusServiceUnavailable && failure.Code == "research_input_unavailable" {
+					switch failure.Reason {
+					case "research_account_unavailable":
+						return researchRefreshJob{}, errResearchAccountUnavailable
+					case "research_market_unavailable":
+						return researchRefreshJob{}, errResearchMarketUnavailable
+					case "research_admission_stale":
+						return researchRefreshJob{}, errResearchAdmissionStale
+					}
 					return researchRefreshJob{}, errResearchInputUnavailable
+				}
+				if resp.StatusCode == http.StatusUnprocessableEntity && failure.Code == "research_input_unavailable" &&
+					failure.Reason == "research_no_targets" {
+					return researchRefreshJob{}, errResearchNoTargets
 				}
 				if resp.StatusCode == http.StatusNotFound && failure.Code == "refresh_job_not_found" {
 					return researchRefreshJob{}, errResearchJobNotFound
@@ -193,11 +227,19 @@ func (c *PortfolioCommands) sendRefreshJob(ctx context.Context, job researchRefr
 	case "queued":
 		return c.sendRefreshStatus(ctx, job.ID, "Анализ TradingAgents в очереди.")
 	case "leased":
-		return c.sendRefreshStatus(ctx, job.ID, "TradingAgents выполняет анализ.")
+		return c.sendRefreshStatus(ctx, job.ID, job.progressMessage())
 	case "failed":
-		return c.telegram.Send(ctx, "Анализ TradingAgents завершился ошибкой.")
+		message := "Анализ TradingAgents завершился ошибкой. Причина в записи задания отсутствует."
+		if job.StopReason == "research_attempts_exhausted" {
+			message = "Анализ TradingAgents завершился ошибкой. Все попытки исчерпаны без подтверждённого результата."
+		}
+		return c.telegram.Send(ctx, message+"\nНайдите последнее уведомление worker или журнал по этому заданию.\n\nЗадание — "+job.ID)
 	case "expired":
-		return c.telegram.Send(ctx, "Истёк срок выполнения анализа TradingAgents.")
+		message := "Истёк срок выполнения анализа TradingAgents."
+		if job.StopReason == "research_snapshot_expired" {
+			message = "Истёк срок актуальности снимка портфеля для анализа TradingAgents."
+		}
+		return c.telegram.Send(ctx, message+"\nЗапустите /research на свежих данных.\n\nЗадание — "+job.ID)
 	case "completed":
 		sum := sha256.Sum256([]byte(job.ID + ":" + job.Report.ID))
 		key := base64.RawURLEncoding.EncodeToString(sum[:12])
@@ -205,6 +247,26 @@ func (c *PortfolioCommands) sendRefreshJob(ctx context.Context, job researchRefr
 	default:
 		return errors.New("unknown TradingAgents job status")
 	}
+}
+
+func (j researchRefreshJob) progressMessage() string {
+	message := "TradingAgents выполняет анализ."
+	switch j.Stage {
+	case "preparing_inputs":
+		message = "TradingAgents готовит данные для запроса к модели."
+	case "awaiting_provider":
+		message = "Вызов модели разрешён. Ожидается ответ."
+	case "provider_finished":
+		message = "Вызов модели завершён. Ожидается итог анализа."
+	case "lease_expired":
+		message = "Время обработки этой попытки истекло. Ожидается обновление статуса задания."
+	}
+	if d := j.Details; d != nil {
+		elapsed := int(max(0, time.Since(d.StartedAt)).Seconds())
+		message += fmt.Sprintf("\nБумаги (%d) — %s\nСтарт — %s\nС начала прошло %d мин %d с",
+			len(d.Symbols), strings.Join(d.Symbols, ", "), timestamp(&d.StartedAt), elapsed/60, elapsed%60)
+	}
+	return message
 }
 
 func (c *PortfolioCommands) sendRefreshStatus(ctx context.Context, jobID, message string) error {

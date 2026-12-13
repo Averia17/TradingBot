@@ -61,36 +61,53 @@ func (o *Outbox) AlertHandler(token string, producer *kgo.Client) (http.Handler,
 	mux.HandleFunc("POST /v1/operations/alerts", func(w http.ResponseWriter, r *http.Request) {
 		auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || subtle.ConstantTimeCompare([]byte(auth), []byte(token)) != 1 {
-			w.WriteHeader(http.StatusUnauthorized)
+			writeAlertProblem(w, http.StatusUnauthorized, "alert_unauthorized", "access",
+				"Trade Events rejected the producer credentials.", "Check the operations outbox token configured for this producer.")
 			return
 		}
 		select {
 		case slots <- struct{}{}:
 			defer func() { <-slots }()
 		default:
-			w.WriteHeader(http.StatusServiceUnavailable)
+			writeAlertProblem(w, http.StatusServiceUnavailable, "alert_ingest_busy", "dependency",
+				"The alert outbox has reached its concurrent request limit.", "Retry with the original source, code and reference.")
 			return
 		}
 		event, err := decodeAlert(http.MaxBytesReader(w, r.Body, 1024))
 		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+			writeAlertProblem(w, http.StatusBadRequest, "invalid_alert", "validation",
+				"The operational alert did not match the v1 envelope or exceeded its size limit.", "Check the schema version, source, code and reference.")
 			return
 		}
 		payload, err := json.Marshal(event)
 		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+			writeAlertProblem(w, http.StatusInternalServerError, "alert_encoding_failed", "server",
+				"Trade Events could not encode the validated event.", "Check the Trade Events logs.")
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := o.handoff(ctx, alertQueueName, event.id(), payload); err != nil {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			writeAlertProblem(w, http.StatusServiceUnavailable, "alert_handoff_unconfirmed", "dependency",
+				"Trade Events could not confirm durable acceptance of the alert.", "Check the outbox database and retry using the original source, code and reference.")
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("GET /readyz", Readiness(o, producer, AlertTopic, nil))
 	return mux, nil
+}
+
+func writeAlertProblem(w http.ResponseWriter, status int, code, category, detail, action string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Code     string `json:"error"`
+		Category string `json:"category"`
+		Detail   string `json:"detail"`
+		Action   string `json:"action"`
+	}{code, category, detail, action})
 }
 
 func (o *Outbox) RelayAlerts(ctx context.Context, producer *kgo.Client) error {

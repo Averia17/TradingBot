@@ -28,10 +28,11 @@ def _require_specified_research_setting(value):
     return value
 
 
-_SwingProfile = Literal["swing_3d_v1", "swing_3d_early_entry_v1"]
+JUPITER_PORTFOLIO_PROFILE = "jupiter_portfolio_v1"
+_ResearchProfile = Literal["swing_3d_v1", "swing_3d_early_entry_v1", "jupiter_portfolio_v1"]
 StrategyProfile = Annotated[
-    _SwingProfile | None,
-    BeforeValidator(_require_specified_research_setting, json_schema_input_type=_SwingProfile),
+    _ResearchProfile | None,
+    BeforeValidator(_require_specified_research_setting, json_schema_input_type=_ResearchProfile),
 ]
 _ReserveBasisPoints = Annotated[int, Field(strict=True, ge=1, le=9999)]
 AddOnlyCashReserveBPS = Annotated[
@@ -124,6 +125,10 @@ class PortfolioSnapshot(Contract):
 class Horizon(Contract):
     min_hours: Annotated[int, Field(gt=0, strict=True)]
     max_hours: Annotated[int, Field(gt=0, strict=True)]
+    review_after_hours: Annotated[
+        Annotated[int, Field(ge=1, le=8_760, strict=True)] | None,
+        WithJsonSchema({"type": "integer", "minimum": 1, "maximum": 8_760}, mode="serialization"),
+    ] = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def ordered(self) -> Self:
@@ -238,7 +243,22 @@ def add_only_cash_limits(portfolio: PortfolioSnapshot, reserve_bps: int) -> AddO
 
 def validate_strategy_horizons(
     proposals: tuple[IntentProposal, ...], profile: StrategyProfile,
+    portfolio: PortfolioSnapshot | None = None,
 ) -> None:
+    if profile == JUPITER_PORTFOLIO_PROFILE:
+        actionable = [p for p in proposals if p.action != "HOLD"]
+        if len(actionable) > 1 or (
+            actionable and actionable[0].action == "BUY" and portfolio is not None and portfolio.positions
+        ):
+            raise ValueError("Jupiter requires at most one action and allows one open position")
+        holdings = {p.symbol for p in portfolio.positions} if portfolio is not None else set()
+        for proposal in proposals:
+            keeps_position = proposal.action in {"BUY", "ADD", "REDUCE"} or (
+                proposal.action == "HOLD" and proposal.symbol in holdings
+            )
+            if keeps_position and proposal.horizon.review_after_hours is None:
+                raise ValueError("Jupiter requires the next review time for a position")
+        return
     if profile is not None and any(
         p.action in {"BUY", "ADD"} and p.horizon.max_hours > SWING_MAX_ENTRY_HOURS
         for p in proposals

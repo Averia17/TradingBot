@@ -1,45 +1,37 @@
 services:
   postgres:
-    restart: unless-stopped
+    restart: ${TRADINGBOT_DESKTOP_RESTART_POLICY:-unless-stopped}
 
   accounts-postgres:
-    restart: unless-stopped
+    restart: ${TRADINGBOT_DESKTOP_RESTART_POLICY:-unless-stopped}
 
   trading-api-accounts:
-    restart: unless-stopped
+    restart: ${TRADINGBOT_DESKTOP_RESTART_POLICY:-unless-stopped}
 
   trading-api:
-    restart: unless-stopped
+    restart: ${TRADINGBOT_DESKTOP_RESTART_POLICY:-unless-stopped}
     networks: [market-collection]
     depends_on:
       trading-api-accounts:
         condition: service_healthy
 
   research-worker:
-    restart: unless-stopped
+    restart: ${TRADINGBOT_DESKTOP_RESTART_POLICY:-unless-stopped}
 
   market-publisher:
-    image: tradingbot-market-publisher:local
+    image: ${TRADINGBOT_MARKET_PUBLISHER_IMAGE:-tradingbot-market-publisher:local}
     build:
       context: ../../services/research
       target: market-publisher
       additional_contexts:
         trading-api-src: ../../services/trading-api
       args:
-        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
+        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f}
     command:
       - --archive-root
       - /archive
       - --watchlist-token-file
       - /run/secrets/research_refresh_token
-      - --portfolio-descriptor
-      - ${TRADINGBOT_MARKET_PORTFOLIO_DESCRIPTOR:?set the production descriptor relative to the archive}
-      - --portfolio-registry-ref
-      - ${TRADINGBOT_MARKET_PORTFOLIO_REGISTRY_REF:?set the pinned production registry path}
-      - --portfolio-registry-sha256
-      - ${TRADINGBOT_MARKET_PORTFOLIO_REGISTRY_SHA256:?set the pinned production registry SHA-256}
-      - --portfolio-watchlist
-      - ${TRADINGBOT_MARKET_PORTFOLIO_WATCHLIST:?set the production SYMBOL=security-id pairs}
       - --sec-contact-file
       - /run/secrets/sec_contact
     depends_on:
@@ -58,7 +50,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     init: true
-    restart: unless-stopped
+    restart: ${TRADINGBOT_DESKTOP_RESTART_POLICY:-unless-stopped}
 
 networks:
   market-collection:

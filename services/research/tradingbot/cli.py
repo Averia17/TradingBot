@@ -276,7 +276,7 @@ def main(argv=None) -> int:
     for reference in ("data-manifest", "identity-registry", "quote-tape"):
         identity_review.add_argument(f"--{reference}-ref", required=True)
         identity_review.add_argument(f"--{reference}-sha256", required=True)
-    identity_review.add_argument("--max-llm-calls", type=int, required=True)
+    identity_review.add_argument("--max-llm-calls", type=int, help="Required for offline review jobs")
     prepared = commands.add_parser(
         "prepare-research", help="Collect equity prices and merge pinned issuer archives"
     )
@@ -306,7 +306,7 @@ def main(argv=None) -> int:
     real.add_argument("--config", type=Path)
     real.add_argument("--data-archive", type=Path, help="Read market, filing and news evidence from a local archive")
     real.add_argument("--data-sha256", help="SHA-256 of the exact prepared archive bytes")
-    real.add_argument("--max-calls", type=int, default=64)
+    real.add_argument("--max-calls", type=int, help="Optional ceiling for an experiment")
     real.add_argument("--output", type=Path, required=True)
     real.add_argument("--usage-output", type=Path, help="Write local model-callback evidence")
     upstream_report = commands.add_parser(
@@ -320,7 +320,9 @@ def main(argv=None) -> int:
     perp.add_argument("--study", type=Path, required=True)
     perp.add_argument("--screen-binary", type=Path, required=True)
     perp.add_argument("--config", type=Path)
-    perp.add_argument("--max-calls", type=int, choices=range(1, 65), default=64, metavar="1-64")
+    perp.add_argument(
+        "--max-calls", type=int, choices=range(1, 65), metavar="1-64", help="Optional ceiling for an experiment"
+    )
     perp.add_argument("--usage-output", type=Path)
     equity = commands.add_parser("equity-theses", help="Forecast underlying equities for route research")
     equity.add_argument("--route-binary", type=Path, required=True)

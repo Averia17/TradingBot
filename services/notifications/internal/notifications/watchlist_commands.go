@@ -85,13 +85,13 @@ func (c *PortfolioCommands) sendWatchlist(ctx context.Context, available bool, p
 		case errors.Is(err, watchlistFailure("security_unavailable")):
 			return c.telegram.Send(ctx, "Для "+change.Symbol+" нет однозначной записи в реестре или нужных архивных данных. Доступные бумаги можно посмотреть через /papers available.")
 		case errors.Is(err, watchlistFailure("watchlist_full")):
-			return c.telegram.Send(ctx, "Достигнут лимит в 30 бумаг с учётом позиций PAPER. Текущий список доступен через /papers.")
+			return c.telegram.Send(ctx, "Достигнут лимит в 30 бумаг с учётом позиций PAPER. Откройте /papers и уберите из списка бумагу, которую больше не отслеживаете.")
 		default:
 			slog.Warn("Telegram watchlist request failed", "error", err)
 			if change != nil {
 				return c.telegram.Send(ctx, "Изменение не подтверждено. Текущий список можно проверить через /papers.")
 			}
-			return c.telegram.Send(ctx, "Список бумаг сейчас недоступен.")
+			return c.telegram.Send(ctx, "Список бумаг сейчас недоступен. Проверьте Trading API через /health.")
 		}
 	}
 	title := "Список наблюдения TradingAgents"
@@ -171,7 +171,7 @@ func (c *researchClient) requestWatchlist(ctx context.Context, available bool, p
 		var failure struct {
 			Code string `json:"error"`
 		}
-		if change != nil && decodeResearchJSON(raw, &failure) &&
+		if change != nil && json.Unmarshal(raw, &failure) == nil &&
 			((resp.StatusCode == http.StatusUnprocessableEntity && failure.Code == "security_unavailable") ||
 				(resp.StatusCode == http.StatusConflict && failure.Code == "watchlist_full")) {
 			return watchlistReply{}, watchlistFailure(failure.Code)

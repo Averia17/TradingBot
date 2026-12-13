@@ -128,8 +128,6 @@ func (h jobHTTP) authorizeCall(w http.ResponseWriter, r *http.Request, jobID str
 		writeError(w, http.StatusConflict, "lease_conflict")
 	case errors.Is(err, jobs.ErrConflict):
 		writeError(w, http.StatusConflict, "call_conflict")
-	case errors.Is(err, jobs.ErrBudgetExhausted):
-		writeError(w, http.StatusUnprocessableEntity, "budget_exhausted")
 	case err != nil:
 		writeError(w, http.StatusServiceUnavailable, "storage_unavailable")
 	default:
@@ -137,7 +135,7 @@ func (h jobHTTP) authorizeCall(w http.ResponseWriter, r *http.Request, jobID str
 			JobID     string `json:"job_id"`
 			CallID    string `json:"call_id"`
 			Attempt   int    `json:"attempt"`
-			Remaining int    `json:"remaining_llm_calls"`
+			Remaining *int   `json:"remaining_llm_calls,omitempty"`
 		}{JobID: permit.JobID, CallID: permit.CallID, Attempt: permit.Attempt, Remaining: permit.Remaining})
 	}
 }

@@ -29,7 +29,7 @@ type EntrySchedule struct {
 	ID              string          `json:"schedule_id"`
 	At              time.Time       `json:"scheduled_at"`
 	MaxLateness     int             `json:"max_lateness_seconds"`
-	Budget          int             `json:"max_job_llm_calls"`
+	Budget          int             `json:"max_job_llm_calls,omitempty"`
 	Context         SnapshotContext `json:"snapshot_context"`
 	SelectionSHA256 string          `json:"selection_sha256"`
 	Identity        *OwnerIdentity  `json:"identity_binding,omitempty"`
@@ -107,7 +107,7 @@ func ScheduleEntryWithRegistry(ctx context.Context, research EntryJobStore, pape
 		return status, nil
 	}
 	job := *selection.Job
-	if job.PolicyVersion != config.Context.Policy.Version || job.MaxLLMCalls > config.Budget ||
+	if job.PolicyVersion != config.Context.Policy.Version || job.AnalysisMode != jobs.ProviderAnalysisMode && job.MaxLLMCalls > config.Budget ||
 		!uuidPattern.MatchString(strings.ToLower(job.ID)) || contract.CheckSymbols(job.RequestedSymbols) != nil {
 		return EntryReceipt{}, fmt.Errorf("%w: screened job exceeds its owner binding", ErrInvalid)
 	}
@@ -228,7 +228,8 @@ func (c EntrySchedule) valid() bool {
 	identity := c.Version == IdentityVersion && c.Identity != nil && validArchiveReference(c.Identity.Registry) &&
 		validArchiveReference(c.Identity.QuoteTape) && independentEntryRefs(c.Identity.Registry, c.Identity.QuoteTape)
 	return (c.Version == Version && c.Identity == nil || identity) && scheduleName.MatchString(c.ID) && !c.At.IsZero() &&
-		c.MaxLateness >= 1 && c.MaxLateness <= 3600 && c.Budget >= 1 && c.Budget <= 64 &&
+		c.MaxLateness >= 1 && c.MaxLateness <= 3600 && c.Budget <= 64 &&
+		(c.Budget >= 1 || c.Budget == 0 && c.Version == IdentityVersion) &&
 		uuidPattern.MatchString(c.Context.AccountID) && c.Context.SnapshotVersion >= 1 &&
 		scheduleName.MatchString(c.Context.Policy.Version) && c.Context.Policy.Validate() == nil
 }

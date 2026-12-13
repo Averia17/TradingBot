@@ -15,6 +15,10 @@ from tradingbot.snapshots import MAX_ARCHIVE_BYTES, ArchiveRecord, _Archive
 DISCLOSURE_REFRESH = timedelta(days=1)
 
 
+class DisclosureCaptureError(ValueError):
+    """The SEC collector could not complete its upstream capture."""
+
+
 def _read_archive(path: Path) -> _Archive:
     with path.open("rb") as source:
         raw = source.read(MAX_ARCHIVE_BYTES + 1)
@@ -48,7 +52,7 @@ def _bind_disclosures(
 
 
 def collect_disclosures(
-    root: Path, executable: Path, contact_file: Path, entries: Sequence[RegistryEntry],
+    root: Path, executable: Path, contact_file: Path, entries: Sequence[RegistryEntry], *, urgent: set[str] | None = None,
 ) -> list[ArchiveRecord]:
     with contact_file.open("r", encoding="utf-8") as source:
         contact = source.read(513).strip()
@@ -60,7 +64,7 @@ def collect_disclosures(
     paths: dict[str, Path] = {}
     due: dict[str, RegistryEntry] = {}
     result: list[ArchiveRecord] = []
-    oldest = datetime.now(UTC) - DISCLOSURE_REFRESH
+    now = datetime.now(UTC)
     for entry in entries:
         if entry.sec_cik is None:
             raise ValueError(f"{entry.symbol}: no SEC CIK in the pinned registry")
@@ -69,6 +73,8 @@ def collect_disclosures(
         paths[entry.symbol] = path
         if path.is_file():
             saved = _read_archive(path)
+            refresh = timedelta(minutes=45) if urgent and entry.symbol in urgent else DISCLOSURE_REFRESH
+            oldest = now - refresh
             if saved.records and min(r.ingested_at for r in saved.records) >= oldest:
                 result.extend(_bind_disclosures(saved.records, entry))
                 continue
@@ -88,7 +94,7 @@ def collect_disclosures(
                 stdout=subprocess.DEVNULL, check=True,
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            raise ValueError("SEC capture failed for " + ", ".join(due)) from exc
+            raise DisclosureCaptureError("SEC capture failed for " + ", ".join(due)) from exc
 
         grouped: dict[str, list[ArchiveRecord]] = defaultdict(list)
         for record in _read_archive(draft).records:

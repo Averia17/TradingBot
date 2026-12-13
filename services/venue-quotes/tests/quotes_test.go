@@ -83,7 +83,16 @@ func TestQuotes_ProviderError(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			server := setupQuotes(t, providerResponse(tt.status, tt.body))
-			expectCode(t, server, http.MethodPost, "/v1/quotes", quoteJSON, false, tt.want, tt.code)
+			problem := adapterCall[struct{ Code, Category, Detail, Action string }](t, t.Context(), server,
+				http.MethodPost, "/v1/quotes", quoteJSON, false, tt.want)
+			category := "dependency"
+			if tt.want == http.StatusTooManyRequests {
+				category = "limit"
+			}
+			if problem.Code != tt.code || problem.Category != category || problem.Detail == "" ||
+				problem.Action == "" || strings.Contains(problem.Detail, "private upstream response") {
+				t.Fatalf("unexpected quote problem: %+v", problem)
+			}
 		})
 	}
 }

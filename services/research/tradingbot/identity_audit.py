@@ -5,7 +5,7 @@ import binascii
 import hashlib
 import json
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -22,6 +22,7 @@ from tradingbot.contracts import (
     add_only_cash_limits,
     validate_strategy_horizons,
 )
+from tradingbot.portfolio_trade_risk import AvailableTradeRisk, TradeRisk
 from tradingbot.prepared_analysis import REPORTS_BY_KIND, build_prepared_reports
 from tradingbot.security_identity import (
     SecurityBinding,
@@ -93,7 +94,7 @@ class _OfflineJob(_IdentityJobFields):
 class _PreparedJob(_IdentityJobFields):
     job_schema_version: Literal["0.3"]
     analysis_mode: Literal["prepared_provider"]
-    max_llm_calls: _SingleCall
+    max_llm_calls: _SingleCall | None = None
     strategy_profile: StrategyProfile = None
     add_only_cash_reserve_bps: AddOnlyCashReserveBPS = None
 
@@ -145,6 +146,7 @@ class _PreparedMetadata(_WorkerMetadataFields):
     source_mode: Literal["prepared_archive_research"]
     llm_calls: _SingleCall
     provenance: _PreparedProvenance
+    portfolio_trade_risk: TradeRisk | None = None
 
 
 class _ResultFields(Contract):
@@ -250,15 +252,23 @@ def _validate_record(row: _ExportRow, job: _Job, result: _Result, owner: Archive
         or metadata.alpha_measured
         or metadata.intraday_pit_verified
         or prepared and proof.model_id == "scripted-offline-v1"
-        or not metadata.missing_usage_calls <= metadata.llm_calls <= job.max_llm_calls
+        or metadata.missing_usage_calls > metadata.llm_calls
+        or isinstance(job, _OfflineJob) and metadata.llm_calls > job.max_llm_calls
         or metadata.missing_usage_calls == metadata.llm_calls
         and (metadata.input_tokens or metadata.output_tokens)
     ):
         raise ValueError("stored result provenance differs from the accepted job or attempt")
 
     batch = result.batch
+    if isinstance(metadata, _PreparedMetadata) and metadata.portfolio_trade_risk is not None:
+        comparison = metadata.portfolio_trade_risk
+        has_trade = any(intent.action != "HOLD" for intent in batch.intents)
+        if (has_trade == (comparison.status == "no_proposed_trade") or (
+            isinstance(comparison, AvailableTradeRisk) and comparison.to_date > batch.as_of.astimezone(UTC).date()
+        )):
+            raise ValueError("stored portfolio risk comparison differs from the accepted batch")
     if isinstance(job, _PreparedJob):
-        validate_strategy_horizons(batch.intents, job.strategy_profile)
+        validate_strategy_horizons(batch.intents, job.strategy_profile, job.portfolio)
         if job.add_only_cash_reserve_bps is not None:
             add_only_cash_limits(job.portfolio, job.add_only_cash_reserve_bps).validate(batch.intents)
     if (

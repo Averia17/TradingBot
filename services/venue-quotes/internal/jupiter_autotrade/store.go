@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +15,7 @@ import (
 
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/quotes"
+	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 var (
@@ -40,12 +42,31 @@ var tradeControlMigration string
 //go:embed 003_manual_price_limits.sql
 var manualPriceLimitsMigration string
 
+//go:embed 004_research_shadow_windows.sql
+var researchShadowWindowsMigration string
+
+//go:embed 005_research_shadow_outcomes.sql
+var researchShadowOutcomesMigration string
+
+//go:embed 006_research_shadow_checkpoints.sql
+var researchShadowCheckpointsMigration string
+
+//go:embed 007_shadow_entry_variants.sql
+var researchShadowVariantsMigration string
+
+//go:embed 008_trade_asset_mint.sql
+var tradeAssetMintMigration string
+
+//go:embed 009_position_reviews.sql
+var positionReviewsMigration string
+
 const (
 	storeAttemptColumns = `owner, slot_utc, decision_id, intent_id::text, reservation_id::text,
-		side, raw_amount, expires_at, wallet_sha256, max_execution_cost_bps, signature`
+		side, raw_amount, expires_at, wallet_sha256, max_execution_cost_bps, asset_mint, review_after_hours, position_before_raw, signature`
 	storeExactTrade = `owner = $1 AND slot_utc = $2 AND decision_id = $3 AND intent_id = $4
 		AND reservation_id = $5 AND side = $6 AND raw_amount = $7 AND expires_at = $8
-		AND wallet_sha256 = $9 AND max_execution_cost_bps = $10`
+		AND wallet_sha256 = $9 AND max_execution_cost_bps = $10 AND asset_mint = $11
+		AND review_after_hours = $12 AND position_before_raw = $13`
 )
 
 // Postgres preserves the autonomous account writer's decisions and the
@@ -85,6 +106,24 @@ func MigratePostgres(ctx context.Context, databaseURL string) error {
 	if _, err := tx.Exec(ctx, manualPriceLimitsMigration); err != nil {
 		return storeDatabaseError(err)
 	}
+	if _, err := tx.Exec(ctx, researchShadowWindowsMigration); err != nil {
+		return storeDatabaseError(err)
+	}
+	if _, err := tx.Exec(ctx, researchShadowOutcomesMigration); err != nil {
+		return storeDatabaseError(err)
+	}
+	if _, err := tx.Exec(ctx, researchShadowCheckpointsMigration); err != nil {
+		return storeDatabaseError(err)
+	}
+	if _, err := tx.Exec(ctx, researchShadowVariantsMigration); err != nil {
+		return storeDatabaseError(err)
+	}
+	if _, err := tx.Exec(ctx, tradeAssetMintMigration); err != nil {
+		return storeDatabaseError(err)
+	}
+	if _, err := tx.Exec(ctx, positionReviewsMigration); err != nil {
+		return storeDatabaseError(err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return storeDatabaseError(err)
 	}
@@ -105,6 +144,10 @@ func OpenPostgres(ctx context.Context, databaseURL string) (*Postgres, error) {
 	if err := checkStoreConstraints(ctx, pool); err != nil {
 		pool.Close()
 		return nil, err
+	}
+	if _, err := pool.Exec(ctx, "SELECT review_at FROM jupiter_position_review_deferrals LIMIT 0"); err != nil {
+		pool.Close()
+		return nil, storeDatabaseError(err)
 	}
 	return &Postgres{pool: pool}, nil
 }
@@ -170,8 +213,10 @@ func (store *Postgres) Claim(ctx context.Context, trade Trade) (bool, error) {
 		return false, err
 	}
 	tag, err := store.pool.Exec(ctx, `INSERT INTO jupiter_autotrade_attempts
-		(owner, slot_utc, decision_id, intent_id, reservation_id, side, raw_amount, expires_at, wallet_sha256, max_execution_cost_bps)
-		SELECT $1::text, $2::timestamptz, $3::text, $4::uuid, $5::uuid, $6::text, $7::text, $8::timestamptz, $9::text, $10::smallint
+		(owner, slot_utc, decision_id, intent_id, reservation_id, side, raw_amount, expires_at, wallet_sha256,
+		 max_execution_cost_bps, asset_mint, review_after_hours, position_before_raw)
+		SELECT $1::text, $2::timestamptz, $3::text, $4::uuid, $5::uuid, $6::text, $7::text, $8::timestamptz, $9::text,
+			$10::smallint, $11::text, $12::integer, $13::text
 		WHERE $2::timestamptz <= statement_timestamp() AND $8::timestamptz > statement_timestamp()
 		ON CONFLICT DO NOTHING`, storeTradeArgs(trade)...)
 	if err != nil {
@@ -208,8 +253,8 @@ func (store *Postgres) RecordSignature(ctx context.Context, trade Trade, signatu
 	if err != nil || !validStoreSignature(signature) {
 		return ErrStoreInvalid
 	}
-	tag, err := store.pool.Exec(ctx, `UPDATE jupiter_autotrade_attempts SET signature = $11 WHERE `+
-		storeExactTrade+` AND outcome IS NULL AND (signature IS NULL OR signature = $11)`,
+	tag, err := store.pool.Exec(ctx, `UPDATE jupiter_autotrade_attempts SET signature = $14 WHERE `+
+		storeExactTrade+` AND outcome IS NULL AND (signature IS NULL OR signature = $14)`,
 		append(storeTradeArgs(trade), signature)...)
 	if err != nil {
 		return storeDatabaseError(err)
@@ -228,8 +273,8 @@ func (store *Postgres) Finish(ctx context.Context, trade Trade, outcome string) 
 		return ErrStoreInvalid
 	}
 	tag, err := store.pool.Exec(ctx, `UPDATE jupiter_autotrade_attempts
-		SET outcome = $11, finished_at = COALESCE(finished_at, clock_timestamp()) WHERE `+
-		storeExactTrade+` AND (outcome IS NULL OR outcome = $11) AND (signature IS NULL) = ($11 = 'cancelled')`,
+		SET outcome = $14, finished_at = COALESCE(finished_at, clock_timestamp()) WHERE `+
+		storeExactTrade+` AND (outcome IS NULL OR outcome = $14) AND (signature IS NULL) = ($14 = 'cancelled')`,
 		append(storeTradeArgs(trade), outcome)...)
 	if err != nil {
 		return storeDatabaseError(err)
@@ -245,7 +290,8 @@ func scanStoreAttempt(row pgx.Row) (Attempt, error) {
 	var signature *string
 	var maxExecutionCostBPS int16
 	err := row.Scan(&attempt.Owner, &attempt.Slot, &attempt.DecisionID, &attempt.IntentID,
-		&attempt.ReservationID, &attempt.Side, &attempt.RawAmount, &attempt.ExpiresAt, &attempt.WalletSHA256, &maxExecutionCostBPS, &signature)
+		&attempt.ReservationID, &attempt.Side, &attempt.RawAmount, &attempt.ExpiresAt, &attempt.WalletSHA256,
+		&maxExecutionCostBPS, &attempt.AssetMint, &attempt.ReviewAfterHours, &attempt.PositionBeforeRaw, &signature)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Attempt{}, err
 	}
@@ -265,9 +311,14 @@ func scanStoreAttempt(row pgx.Row) (Attempt, error) {
 
 func normalizeStoreTrade(trade Trade) (Trade, error) {
 	_, amountOK := quotes.PositiveAmount(trade.RawAmount)
+	position, positionErr := strconv.ParseUint(trade.PositionBeforeRaw, 10, 64)
 	trade.Slot = trade.Slot.UTC()
 	trade.ExpiresAt = trade.ExpiresAt.UTC().Truncate(time.Microsecond)
 	if !validStoreOwner(trade.Owner) || !storeDecisionID.MatchString(trade.DecisionID) || !storeWalletHash.MatchString(trade.WalletSHA256) ||
+		(trade.AssetMint != "" && !solana_balance.IsXStockMint(trade.AssetMint)) ||
+		trade.ReviewAfterHours < 0 || trade.ReviewAfterHours > 8760 ||
+		(trade.ReviewAfterHours == 0 && trade.PositionBeforeRaw != "") ||
+		(trade.ReviewAfterHours > 0 && (trade.AssetMint == "" || positionErr != nil || strconv.FormatUint(position, 10) != trade.PositionBeforeRaw)) ||
 		trade.Slot.IsZero() || trade.Slot != trade.Slot.Truncate(time.Minute) || !trade.ExpiresAt.After(trade.Slot) ||
 		(trade.Side != "BUY" && trade.Side != "SELL") || !amountOK || trade.MaxExecutionCostBPS > 1000 ||
 		!jupiter_execution.ValidID(trade.IntentID) || !jupiter_execution.ValidID(trade.ReservationID) || trade.IntentID == trade.ReservationID {
@@ -278,7 +329,8 @@ func normalizeStoreTrade(trade Trade) (Trade, error) {
 
 func storeTradeArgs(trade Trade) []any {
 	return []any{trade.Owner, trade.Slot, trade.DecisionID, trade.IntentID, trade.ReservationID,
-		trade.Side, trade.RawAmount, trade.ExpiresAt, trade.WalletSHA256, int16(trade.MaxExecutionCostBPS)}
+		trade.Side, trade.RawAmount, trade.ExpiresAt, trade.WalletSHA256, int16(trade.MaxExecutionCostBPS),
+		trade.AssetMint, trade.ReviewAfterHours, trade.PositionBeforeRaw}
 }
 
 func validStoreOwner(owner string) bool {

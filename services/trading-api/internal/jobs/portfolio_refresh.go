@@ -27,6 +27,9 @@ type PortfolioRefreshReceipt struct {
 	Result     Result
 	SnapshotAt time.Time
 	MarketAsOf time.Time
+	StartedAt  time.Time
+	Stage      string
+	StopReason string
 }
 
 // StartPortfolioRefresh commits a research-only job and its request binding
@@ -135,17 +138,18 @@ func insertPortfolioRefreshJob(ctx context.Context, tx pgx.Tx, input RefreshInpu
 // GetPortfolioRefresh allows lookup of a refresh receipt only within the
 // configured account and registry. Completed payloads come from the job result
 // for this exact receipt.
-func (s *Store) GetPortfolioRefresh(ctx context.Context, accountID, registrySHA, jobID string) (Job, Result, time.Time, error) {
+func (s *Store) GetPortfolioRefresh(ctx context.Context, accountID, registrySHA, jobID string) (PortfolioRefreshReceipt, error) {
 	if !paperDispatchUUID.MatchString(accountID) || !paperDispatchUUID.MatchString(jobID) || !registryDigest.MatchString(registrySHA) {
-		return Job{}, Result{}, time.Time{}, ErrNotFound
+		return PortfolioRefreshReceipt{}, ErrNotFound
 	}
 	var receipt PortfolioRefreshReceipt
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
 		var marketAsOf, snapshotAt time.Time
-		err := tx.QueryRow(ctx, `SELECT p.market_as_of, p.snapshot_at
+		var stopReason string
+		err := tx.QueryRow(ctx, `SELECT p.market_as_of, p.snapshot_at, coalesce(j.stop_reason, '')
 			FROM research_jobs j JOIN research_portfolio_refresh p ON p.job_id=j.id
 			WHERE j.id=$1 AND j.identity_registry_sha256=$2 AND j.analysis_mode=$3 AND p.account_id=$4
-			LIMIT 1`, jobID, registrySHA, ProviderAnalysisMode, accountID).Scan(&marketAsOf, &snapshotAt)
+			LIMIT 1`, jobID, registrySHA, ProviderAnalysisMode, accountID).Scan(&marketAsOf, &snapshotAt, &stopReason)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -153,9 +157,23 @@ func (s *Store) GetPortfolioRefresh(ctx context.Context, accountID, registrySHA,
 			return err
 		}
 		receipt, err = readPortfolioRefreshReceipt(ctx, tx, jobID, snapshotAt, marketAsOf)
-		return err
+		receipt.StopReason = stopReason
+		if err != nil || receipt.Job.Status != "leased" {
+			return err
+		}
+		return tx.QueryRow(ctx, `SELECT first_attempt.started_at,
+			CASE WHEN a.expires_at <= statement_timestamp() THEN 'lease_expired'
+			     WHEN u.call_id IS NOT NULL THEN 'provider_finished'
+			     WHEN p.call_id IS NOT NULL THEN 'awaiting_provider'
+			     ELSE 'preparing_inputs' END
+			FROM research_jobs j
+			JOIN research_job_attempts first_attempt ON first_attempt.job_id = j.id AND first_attempt.attempt = 1
+			JOIN research_job_attempts a ON a.job_id = j.id AND a.attempt = j.attempt_count
+			LEFT JOIN research_call_permits p ON p.job_id = a.job_id AND p.attempt = a.attempt
+			LEFT JOIN research_call_usage u ON u.job_id = p.job_id AND u.call_id = p.call_id
+			WHERE j.id = $1`, jobID).Scan(&receipt.StartedAt, &receipt.Stage)
 	})
-	return receipt.Job, receipt.Result, receipt.MarketAsOf, err
+	return receipt, err
 }
 
 func readPortfolioRefreshReceipt(ctx context.Context, tx pgx.Tx, jobID string, snapshotAt, marketAsOf time.Time) (PortfolioRefreshReceipt, error) {

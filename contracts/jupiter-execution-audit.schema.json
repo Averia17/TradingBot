@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradingbot.local/jupiter-execution-audit.schema.json",
+  "title": "Jupiter execution audit (one JSONL row)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "slot_utc", "decision_id", "intent_id", "side", "outcome", "proof_status", "quote_status"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "slot_utc": {"$ref": "#/$defs/instant"},
+    "decision_id": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$"},
+    "intent_id": {"type": "string", "format": "uuid"},
+    "side": {"enum": ["BUY", "SELL"]},
+    "outcome": {"enum": ["pending", "settled", "failed", "cancelled"]},
+    "proof_status": {"enum": ["not_submitted", "unavailable", "identity_mismatch", "outcome_unconfirmed", "finalized_fill", "finalized_failure_fee"]},
+    "quote_status": {"enum": ["not_applicable", "unmatched_signal", "quote_unavailable", "size_mismatch", "quote_after_submission_claim", "quote_stale_at_submission_claim", "matched_indicative"]},
+    "submission_claimed_at": {"$ref": "#/$defs/instant"},
+    "finalized_observation_at": {"$ref": "#/$defs/instant"},
+    "input_mint": {"$ref": "#/$defs/mint"},
+    "output_mint": {"$ref": "#/$defs/mint"},
+    "actual_input_raw": {"$ref": "#/$defs/raw"},
+    "actual_output_raw": {"$ref": "#/$defs/raw"},
+    "signed_min_output_raw": {"$ref": "#/$defs/raw"},
+    "actual_fee_lamports": {"$ref": "#/$defs/raw"},
+    "indicative_quote": {"$ref": "https://tradingbot.local/jupiter-research-shadow.schema.json#/$defs/observation"},
+    "actual_output_vs_indicative_bps": {"type": "string", "pattern": "^-?[0-9]+[.][0-9]{4}$"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"proof_status": {"const": "finalized_fill"}}},
+      "then": {"required": ["actual_input_raw", "actual_output_raw", "actual_fee_lamports", "finalized_observation_at"]},
+      "else": {"not": {"anyOf": [{"required": ["actual_input_raw"]}, {"required": ["actual_output_raw"]}]}}
+    },
+    {
+      "if": {"properties": {"proof_status": {"const": "finalized_failure_fee"}}},
+      "then": {"required": ["actual_fee_lamports", "finalized_observation_at"]}
+    },
+    {
+      "if": {"properties": {"quote_status": {"const": "matched_indicative"}}},
+      "then": {"required": ["indicative_quote", "actual_output_vs_indicative_bps"], "properties": {"proof_status": {"const": "finalized_fill"}}},
+      "else": {"not": {"anyOf": [{"required": ["indicative_quote"]}, {"required": ["actual_output_vs_indicative_bps"]}]}}
+    }
+  ],
+  "$defs": {
+    "instant": {"type": "string", "format": "date-time"},
+    "raw": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+    "mint": {"type": "string", "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"}
+  }
+}

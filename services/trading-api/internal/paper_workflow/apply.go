@@ -63,7 +63,7 @@ type storedJob struct {
 	RequestedSymbols []string                            `json:"requested_symbols"`
 	DataManifest     research_scheduler.ArchiveReference `json:"data_manifest"`
 	PolicyVersion    string                              `json:"policy_version"`
-	MaxLLMCalls      int                                 `json:"max_llm_calls"`
+	MaxLLMCalls      int                                 `json:"max_llm_calls,omitempty"`
 	AnalysisMode     string                              `json:"analysis_mode,omitempty"`
 	IdentityRegistry *ArchiveReference                   `json:"identity_registry,omitempty"`
 	SecurityBindings []ResearchSecurityBinding           `json:"security_bindings,omitempty"`

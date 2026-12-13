@@ -77,6 +77,7 @@ class IdentitySelectionRequest(RosterSelectionRequest):
     schema_version: Literal["0.3"]
     identity_registry: ArchiveReference
     analysis_mode: Literal["prepared_provider"] | None = None
+    max_llm_calls: Annotated[int, Field(strict=True, ge=1, le=64)] | None = None
 
 
 SELECTION_INPUT = TypeAdapter(
@@ -244,8 +245,8 @@ def plan_research(
         raise ValueError("duplicate research candidate symbol")
     identity_bound = isinstance(config, IdentitySelectionRequest)
     provider_bound = identity_bound and config.analysis_mode == "prepared_provider"
-    if provider_bound and config.max_llm_calls != 1:
-        raise ValueError("prepared provider screening requires one model call per job")
+    if not provider_bound and config.max_llm_calls is None:
+        raise ValueError("offline screening requires max_llm_calls")
     roster_guarded = isinstance(config, RosterSelectionRequest) and not identity_bound
     registry = load_identity_registry(root, config.identity_registry) if identity_bound else None
     if registry is not None and registry.universe_provider != config.universe_provider:
@@ -347,8 +348,9 @@ def plan_research(
             "portfolio": config.portfolio.model_dump(mode="json"),
             "data_manifest": config.data_manifest.model_dump(mode="json"),
             "requested_symbols": selected,
-            "max_llm_calls": ALLOCATION_CALLS + len(selected) * config.calls_per_symbol,
         }
+        if not provider_bound:
+            job["max_llm_calls"] = ALLOCATION_CALLS + len(selected) * config.calls_per_symbol
         if identity_projection is not None:
             bindings = tuple(
                 SecurityBinding(symbol=row["symbol"], security_id=row["security_id"])
@@ -364,7 +366,6 @@ def plan_research(
                 job |= {
                     "job_schema_version": "0.3",
                     "analysis_mode": "prepared_provider",
-                    "max_llm_calls": ALLOCATION_CALLS,
                 }
     return {
         "selection_schema_version": "0.2" if identity_bound else "0.1",

@@ -120,12 +120,6 @@ func readRequest(w http.ResponseWriter, r *http.Request) (quotes.Request, error)
 	return request, request.Validate()
 }
 
-func writeError(w http.ResponseWriter, status int, code string) {
-	writeJSON(w, status, struct {
-		Code string `json:"code"`
-	}{Code: code})
-}
-
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

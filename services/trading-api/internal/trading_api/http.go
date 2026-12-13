@@ -82,7 +82,7 @@ func newHandler(maxResearchAge time.Duration, now func() time.Time, store jobSto
 			"research_validation":           true,
 			"durable_jobs":                  store != nil,
 			"research_job_leases":           store != nil,
-			"research_job_call_budget":      store != nil,
+			"research_job_call_budget":      false,
 			"research_job_results":          store != nil,
 			"ledger":                        false,
 			"execution":                     false,
@@ -250,21 +250,6 @@ func hasExactKeys(parts map[string]json.RawMessage, keys ...string) bool {
 		}
 	}
 	return true
-}
-
-func writeError(w http.ResponseWriter, status int, code string) {
-	if response, ok := w.(*operationResponse); ok {
-		if status >= 500 {
-			response.code = code
-		} else {
-			switch code {
-			case "budget_exhausted", "paper_insufficient_funds", "paper_snapshot_stale",
-				"paper_quote_expired", "paper_conflict", "lease_conflict", "call_conflict":
-				response.code = code
-			}
-		}
-	}
-	writeJSON(w, status, map[string]string{"error": code})
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

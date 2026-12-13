@@ -180,7 +180,7 @@ func (j lockedJob) insertCompletion(ctx context.Context, payload json.RawMessage
 	if !inserted {
 		return Result{}, errors.New("research result insert did not return a receipt")
 	}
-	if err := j.setStatus(ctx, "completed"); err != nil {
+	if err := j.setStatus(ctx, "completed", ""); err != nil {
 		return Result{}, err
 	}
 	if _, err := j.tx.Exec(ctx, `INSERT INTO research_outbox (job_id, event_type, created_at) VALUES ($1, 'research_job.completed', $2)`,

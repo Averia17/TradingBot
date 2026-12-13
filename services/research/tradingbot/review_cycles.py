@@ -74,7 +74,7 @@ class ReviewWindow(Contract):
     max_lateness_seconds: Annotated[int, Field(strict=True, ge=1, le=3600)]
     data_manifest: ArchiveReference
     marks: ArchiveReference
-    max_llm_calls: Annotated[int, Field(strict=True, ge=1, le=64)]
+    max_llm_calls: Annotated[int, Field(strict=True, ge=1, le=64)] | None = None
     event: ReviewEvent | None = None
 
     @property

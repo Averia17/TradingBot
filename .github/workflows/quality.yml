@@ -51,9 +51,9 @@ jobs:
         run: sh tests/integration/deploy_prod_test.sh
 
       - name: Install uv and Python
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.11.32"
+          version: "0.13.15"
           python-version: "3.12"
           enable-cache: false
 
@@ -62,7 +62,7 @@ jobs:
         run: uv run --no-project python tests/integration/prod_config_lock_test.py
 
       - name: Set up the worker's Node.js runtime
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           package-manager-cache: false
@@ -111,7 +111,7 @@ jobs:
       GO_MODULES: services/trading-api services/trade-events services/notifications services/portfolio-analytics services/venue-quotes services/short-execution
     services:
       postgres:
-        image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+        image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
         env:
           POSTGRES_DB: tradingbot
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -153,7 +153,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: services/trading-api/go.mod
           cache-dependency-path: |
@@ -215,14 +215,14 @@ jobs:
           done
 
       - name: Install uv and Python for the paper provider rehearsal
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.11.32"
+          version: "0.13.15"
           python-version: "3.12"
           enable-cache: false
 
       - name: Set up Node.js for the paper provider rehearsal
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           package-manager-cache: false

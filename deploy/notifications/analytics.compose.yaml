@@ -1,7 +1,7 @@
 services:
   postgres:
     profiles: [analytics]
-    image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     environment:
       POSTGRES_DB: notifications
       POSTGRES_USER: notifications
@@ -35,7 +35,7 @@ services:
 
   analytics-postgres:
     profiles: [analytics]
-    image: postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
     environment:
       POSTGRES_DB: portfolio_analytics
       POSTGRES_USER: portfolio_analytics
@@ -55,7 +55,7 @@ services:
     build:
       context: ../../services/trade-events
       args:
-        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
+        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f}
     command: [-paper-account]
     environment:
       TRADINGBOT_DATABASE_URL: postgresql://notifications@postgres:5432/notifications?sslmode=disable
@@ -83,7 +83,7 @@ services:
     build:
       context: ../../services/portfolio-analytics
       args:
-        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd}
+        GO_IMAGE: ${TRADINGBOT_GO_BUILD_IMAGE:-golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f}
     environment:
       TRADINGBOT_ANALYTICS_DATABASE_URL: postgresql://portfolio_analytics@analytics-postgres:5432/portfolio_analytics?sslmode=disable
       TRADINGBOT_ANALYTICS_BROKERS: kafka:9092

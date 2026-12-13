@@ -40,6 +40,23 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string) error {
+	if len(args) > 0 && (args[0] == "--shadow-observations" || args[0] == "--shadow-summary" || args[0] == "--execution-audit") {
+		if len(args) > 2 {
+			return usageError()
+		}
+		var before *time.Time
+		if len(args) == 2 {
+			instant, err := time.Parse(time.RFC3339, args[1])
+			if err != nil {
+				return errors.New("report cursor must be an RFC3339 timestamp")
+			}
+			before = &instant
+		}
+		if args[0] == "--execution-audit" {
+			return writeExecutionAudit(ctx, getenv, os.Stdout, before)
+		}
+		return writeShadowObservations(ctx, getenv, os.Stdout, before, args[0] == "--shadow-summary")
+	}
 	if len(args) > 0 && args[0] == "--inspect-build-route" {
 		if len(args) != 5 && len(args) != 6 {
 			return usageError()
@@ -134,7 +151,7 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS]")
+	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --shadow-observations [BEFORE_UTC] | --shadow-summary [BEFORE_UTC] | --execution-audit [BEFORE_UTC] | --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS]")
 }
 
 func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, report alertReporter) error {
@@ -251,26 +268,22 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		if err != nil {
 			return jupiter_autotrade.Wallet{}, err
 		}
-		if len(scope) == 0 {
-			return jupiter_autotrade.WalletFromSnapshot(snapshot)
-		}
-		return jupiter_autotrade.SelectWallet(snapshot, scope, slot)
+		return jupiter_autotrade.PortfolioWallet(snapshot, scope)
 	}
 	if checkOnly {
-		for _, profile := range config.Profiles {
-			if err := readMarketReference(config.ArchiveRoot, config.MarketInputRef, &profile.Research); err != nil {
-				return err
-			}
-			if err := jupiter_autotrade.ValidateResearchConfig(profile.Research, time.Now().UTC()); err != nil {
-				return err
-			}
-		}
 		if err := signer.Check(ctx); err != nil {
 			return err
 		}
 		wallet, err := selector(ctx, true)
 		if err != nil || wallet.SOL == 0 || (wallet.USDC == 0 && wallet.NVDAx == 0) {
 			return errors.New("the trading wallet needs finalized canonical accounts and funds")
+		}
+		research, err := portfolioResearchConfig(config, wallet)
+		if err != nil {
+			return err
+		}
+		if err := jupiter_autotrade.ValidateResearchConfig(research, time.Now().UTC()); err != nil {
+			return err
 		}
 		slog.Info("autotrade local configuration and finalized wallet checked", "owner", wallet.Owner)
 		return nil
@@ -299,17 +312,22 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
-	profile, err := config.profileForMint(wallet.AssetMint)
-	if err != nil {
-		return err
-	}
-	build, err := buildForAsset(market, chain, profile)
-	if err != nil {
-		return err
-	}
-	executor, err := jupiter_autotrade.NewExecution(policy, profile.Buy, profile.Sell, build, chain, accounts, signer, sender, approval, priceCostCheck(market, chain), scope...)
-	if err != nil {
-		return err
+	executor := portfolioExecution{executions: make(map[string]*jupiter_autotrade.Execution, len(config.Profiles))}
+	for _, routeProfile := range config.Profiles {
+		build, err := buildForAsset(market, chain, routeProfile)
+		if err != nil {
+			return err
+		}
+		execution, err := jupiter_autotrade.NewExecution(policy, routeProfile.Buy, routeProfile.Sell, build,
+			chain, accounts, signer, sender, approval, priceCostCheck(market, chain), scope...)
+		if err != nil {
+			return err
+		}
+		executor.executions[routeProfile.Research.AssetMint()] = execution
+		if executor.Execution == nil {
+			// Submission and reconciliation share the same owner and journals for every route.
+			executor.Execution = execution
+		}
 	}
 	firstRead := true
 	readWallet := func(ctx context.Context) (jupiter_autotrade.Wallet, error) {
@@ -322,18 +340,21 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		}
 		return fresh, err
 	}
+	observe, closeObserver := newShadowObserver(journal, config, getenv, market, chain)
+	defer closeObserver()
 	evaluateWallet := func(ctx context.Context, slot time.Time, wallet jupiter_autotrade.Wallet) (jupiter_autotrade.Signal, error) {
-		research := profile.Research
-		if err := readMarketReference(research.ArchiveRoot, config.MarketInputRef, &research); err != nil {
+		research, err := portfolioResearchConfig(config, wallet)
+		if err != nil {
 			return jupiter_autotrade.Signal{}, err
 		}
-		return evaluate(source, market, accounts, research)(ctx, slot, wallet)
+		return evaluate(source, market, accounts, research, observe)(ctx, slot, wallet)
 	}
 	runner, err := jupiter_autotrade.NewRunner(policy.Owner(), readWallet, evaluateWallet, journal, executor)
 	if err != nil {
 		return err
 	}
 	runner.ReportFailures(report)
+	runner.EnablePositionReviews(journal, submissions)
 	if err := runner.EnableControl(control); err != nil {
 		return err
 	}

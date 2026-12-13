@@ -56,13 +56,15 @@ def test_worker_runtime_checks_source_and_build_before_returning_provenance(
     dist = source / "dist"
     for path in (
         "cli/main.js",
+        "compute/portfolio.js",
+        "compute/risk.js",
         "engine/engine.js",
         "tools/index.js",
         "contracts/limits.js",
         "models/providers.js",
     ):
         entry = dist / path
-        entry.parent.mkdir(parents=True)
+        entry.parent.mkdir(parents=True, exist_ok=True)
         entry.write_text("export {}", encoding="utf-8")
     zod = source / "node_modules" / "zod"
     zod.mkdir(parents=True)

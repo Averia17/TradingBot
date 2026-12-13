@@ -6,7 +6,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
+from tradingbot.adapters.tradingagents_worker import WorkerDiagnostic
 from tradingbot.contracts import (
+    JUPITER_PORTFOLIO_PROFILE,
     SWING_MAX_ENTRY_HOURS,
     AddOnlyCashReserveBPS,
     DecisionBatch,
@@ -64,6 +66,25 @@ _RUSSIAN_BRIEF = (
     "Give any additional evidence in separate thesis elements. Write ticker symbols, action "
     "enums and evidence IDs as defined by the schema."
 )
+_ARCHIVED_MARKET_CONTEXT = (
+    "\nHistorical market_context is computed over archived Yahoo adjusted daily closes. "
+    "Dates and return counts describe the available sample. Portfolio figures assume constant snapshot "
+    "weights and zero-yield cash. These are historical estimates, not forward forecasts or executable prices. "
+    "Treat an unavailable status or null metric as missing information. Cite the corresponding market_report "
+    "evidence when using these figures, or the held instruments' market reports for portfolio figures. "
+    "SPY is a broad U.S. equity comparison. Yahoo earnings dates are tentative; two dates are the bounds "
+    "of a possible reporting window and the publication time is unknown. Use these events when assessing "
+    "the proposed horizon, and consider how any proposed size changes concentration and portfolio risk. "
+    "When frozen earnings estimates and reported EPS are present, compare the same release and check how "
+    "much price has moved since the frozen reference. Use the issuer's attached SEC release excerpt for "
+    "reported revenue and guidance when it explicitly supports the relevant period and units. Treat older "
+    "periodic statements and missing guidance as separate evidence. Never infer a revenue surprise by "
+    "matching different quarters, or treat a retrospective vendor estimate as known before release. "
+    "When the evidence supports evaluating a new BUY over 24 hours, set both horizon bounds to 24 and "
+    "estimate gross return for that window. Use a different horizon when the thesis needs it and never "
+    "extrapolate across horizons just to make a comparable forecast. "
+    "The historical risk of exact proposed trades is calculated separately from your output."
+)
 
 
 def create_decisions(
@@ -74,6 +95,8 @@ def create_decisions(
     strategy_profile: StrategyProfile = None,
     add_only_cash_reserve_bps: AddOnlyCashReserveBPS = None,
     russian_brief: bool = False,
+    prompt_reports: dict[str, dict[str, str]] | None = None,
+    market_context: dict | None = None,
 ) -> DecisionBatch:
     hashes = {
         f"{symbol}:{field}": hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -92,8 +115,10 @@ def create_decisions(
             str(portfolio.available_cash_usd) if cash_limits is None else format(cash_limits.available_cash_usd, "f")
         ),
         "evidence_ids": list(hashes),
-        "reports": reports,
+        "reports": reports if prompt_reports is None else prompt_reports,
     }
+    if market_context is not None:
+        payload["market_context"] = market_context
     if cash_limits is not None:
         payload["add_only_cash_reserve"] = {
             "target_bps": add_only_cash_reserve_bps,
@@ -119,30 +144,43 @@ def create_decisions(
                 "never hold just to recover entry price. No tools, keys, token selection or execution. "
                 "Use evidence timestamps and coverage as supplied; intraday PIT is not independently verified. "
                 "Real executable quotes are unavailable: do not claim cost-adjusted alpha or fills."
-            ) + (_SWING_PROFILE if strategy_profile is not None else "")
+            ) + (
+                "\nCompare the full set of eligible instruments and the option of keeping cash. "
+                "Choose at most one non-HOLD intent for the whole account. If a position exists, review that "
+                "position or hold. Opening another position requires the account to already be flat. "
+                "Choose the holding horizon and thesis review conditions from the evidence. "
+                "Set horizon.review_after_hours to the wait until the next review for a new or remaining "
+                "position (BUY, ADD, REDUCE, or HOLD on an open position). Use null for cash and full exits."
+                if strategy_profile == JUPITER_PORTFOLIO_PROFILE else
+                _SWING_PROFILE if strategy_profile is not None else ""
+            )
             + (_SWING_EARLY_ENTRY if strategy_profile == "swing_3d_early_entry_v1" else "")
             + (_ADD_ONLY_CASH_RESERVE if cash_limits is not None else "")
-            + (_RUSSIAN_BRIEF if russian_brief else ""),
+            + (_RUSSIAN_BRIEF if russian_brief else "")
+            + (_ARCHIVED_MARKET_CONTEXT if market_context is not None else ""),
         },
         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
     ]
     # Unlike upstream's graceful fallback, our boundary fails closed on schema failure.
     try:
         parsed = model.with_structured_output(IntentProposals).invoke(prompt)
+    except WorkerDiagnostic as exc:
+        raise DecisionError(f"typed portfolio output failed; {exc}") from exc
     except Exception as exc:
         raise DecisionError("typed portfolio output failed; no intent produced") from exc
     if not isinstance(parsed, IntentProposals):
         raise DecisionError("model did not return typed portfolio output")
     try:
         validate_proposals(parsed.intents, portfolio, list(reports))
-        validate_strategy_horizons(parsed.intents, strategy_profile)
+        validate_strategy_horizons(parsed.intents, strategy_profile, portfolio)
         if cash_limits is not None:
             cash_limits.validate(parsed.intents)
         for intent in parsed.intents:
             if any(evidence not in hashes for evidence in intent.evidence_ids):
                 raise ValueError("unknown evidence reference")
     except ValueError as exc:
-        raise DecisionError(str(exc)) from exc
+        diagnostic = WorkerDiagnostic("decision_validation_failed", True)
+        raise DecisionError(str(exc)) from diagnostic
     created = datetime.now(UTC)
     return DecisionBatch(
         run_id=uuid4(),

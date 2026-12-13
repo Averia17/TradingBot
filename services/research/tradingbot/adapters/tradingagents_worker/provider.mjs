@@ -1,9 +1,24 @@
-import { runBridge, upstreamModule } from "./protocol.mjs";
+import { setTimeout as wait } from "node:timers/promises";
+import { BridgeFailure, runBridge, upstreamModule } from "./protocol.mjs";
 
 const RESPONSES = "https://api.openai.com/v1/responses";
 const AUTH_KEYS = "https://auth.openai.com/.well-known/jwks.json";
 const AUTH_REFRESH = "https://auth.openai.com/api/accounts/oauth/token";
 const MAX_REPLY_BYTES = 1024 * 1024;
+
+async function fetchSigningKeys(input, options) {
+    // The signing keys are a read. Refresh tokens rotate and model requests may be billable.
+    for (const delay of [500, 1000]) {
+        const response = await fetch(input, options).catch((error) => {
+            if (options.signal.aborted || !(error instanceof TypeError)) throw error;
+            return null;
+        });
+        if (response && ![408, 500, 502, 503, 504].includes(response.status)) return response;
+        await response?.body?.cancel().catch(() => {});
+        await wait(delay, undefined, { signal: options.signal });
+    }
+    return fetch(input, options);
+}
 
 await runBridge(async (request, callParent, source) => {
     const { providerOf } = await upstreamModule(source, "models/providers.js");
@@ -16,33 +31,111 @@ await runBridge(async (request, callParent, source) => {
     }
 
     const timeout = AbortSignal.timeout(request.timeout_ms);
+    let dispatchRequested = false;
     let dispatched = false;
+    let modelStatus = null;
+    let authFailure = null;
+    let networkFailure = false;
+    const fail = (code, status = null) => new BridgeFailure(code, dispatched, status);
+    const streamFailure = (kind) => {
+        if (timeout.aborted) return fail("provider_timeout");
+        if (authFailure) return fail(authFailure.code, authFailure.status);
+        if (modelStatus === 401 || modelStatus === 403) return fail("provider_auth_rejected", modelStatus);
+        if (kind === "context") return fail("provider_context_limit", modelStatus);
+        if (kind === "rate_limited" || modelStatus === 429) return fail("provider_rate_limit", modelStatus);
+        if (modelStatus === 404) return fail("provider_model_unavailable", modelStatus);
+        if (modelStatus !== null) return fail("provider_http_error", modelStatus);
+        if (networkFailure) return fail("provider_network_error");
+        if (kind === "auth") {
+            return fail(dispatched ? "provider_auth_rejected" : "chatgpt_sign_in_required");
+        }
+        return fail("provider_incomplete_stream");
+    };
     const fetchOnce = async (input, init) => {
         const url = input instanceof Request ? input.url : String(input);
         const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
         const signal = AbortSignal.any([timeout, ...(init?.signal ? [init.signal] : [])]);
         signal.throwIfAborted();
-        if (url === RESPONSES && method === "POST") {
-            if (dispatched) throw new Error("provider call budget exhausted");
-            dispatched = true;
+        const modelRequest = url === RESPONSES && method === "POST";
+        const signingKeys = url === AUTH_KEYS && method === "GET";
+        const refresh = url === AUTH_REFRESH && method === "POST";
+        if (modelRequest) {
+            if (dispatchRequested) throw new Error("duplicate dispatch for the same provider invocation");
+            dispatchRequested = true;
             const reply = await callParent({ kind: "authorize_model_call" });
             if (reply.authorized !== true) throw new Error("provider call was not authorized");
-        } else if (provider !== "chatgpt" || !(
-            (url === AUTH_KEYS && method === "GET") || (url === AUTH_REFRESH && method === "POST")
-        )) {
+        } else if (provider !== "chatgpt" || !(signingKeys || refresh)) {
             throw new Error("unexpected provider destination");
         }
         signal.throwIfAborted();
-        return fetch(input, { ...init, signal, redirect: "error" });
+        if (modelRequest) dispatched = true;
+        let response;
+        try {
+            const options = { ...init, signal, redirect: "error" };
+            response = signingKeys ? await fetchSigningKeys(input, options) : await fetch(input, options);
+        } catch (error) {
+            if (modelRequest) networkFailure = true;
+            else authFailure = { code: "chatgpt_auth_unavailable", status: null };
+            throw error;
+        }
+        if (!response.ok && response.status >= 400 && response.status <= 599) {
+            if (modelRequest) modelStatus = response.status;
+            else authFailure = {
+                code: refresh && [400, 401, 403].includes(response.status)
+                    ? "chatgpt_refresh_rejected" : "chatgpt_auth_unavailable",
+                status: response.status,
+            };
+        }
+        return response;
     };
     const client = providerOf(route).client({
         fetch: fetchOnce,
+        stallMs: request.timeout_ms,
         ...(provider === "chatgpt" ? { chatgptAuthPath: request.chatgpt_auth_path } : {}),
     });
 
     let text = "";
     let bytes = 0;
     let usage;
+    if (request.portfolio_agent) {
+        const { runAgent } = await upstreamModule(source, "agents/loop.js");
+        const { ToolRegistry } = await upstreamModule(source, "tools/registry.js");
+        const outcome = await runAgent({
+            name: "main",
+            system: request.system,
+            tools: [],
+            caps: { steps: 1 },
+            sampling: { thinking: true },
+            maxOutputTokens: request.max_output_tokens,
+        }, request.prompt, {
+            client: {
+                keepsReasoning: client.keepsReasoning,
+                async *stream(modelRequest, signal) {
+                    if (dispatchRequested) throw streamFailure(null);
+                    for await (const chunk of client.stream({
+                        ...modelRequest,
+                        responseFormat: { name: "IntentProposals", schema: request.schema },
+                    }, signal)) {
+                        if (chunk.type === "text") {
+                            bytes += Buffer.byteLength(chunk.text, "utf8");
+                            if (bytes > MAX_REPLY_BYTES) throw fail("provider_response_too_large");
+                        } else if (chunk.type === "finish" && chunk.reason === "stop") {
+                            usage = chunk.usage;
+                        }
+                        yield chunk;
+                    }
+                },
+            },
+            registry: new ToolRegistry([]),
+            emit() {},
+            signal: timeout,
+        });
+        if (outcome.finish === "length") throw fail("provider_output_limit");
+        if (outcome.finish === "content-filter") throw fail("provider_output_filtered");
+        if (!dispatched || outcome.status !== "completed" || outcome.finish !== "stop" ||
+            !outcome.answer || usage === undefined) throw streamFailure(outcome.error?.kind);
+        return { text: outcome.answer, usage };
+    }
     for await (const chunk of client.stream({
         system: request.system,
         messages: [{ role: "user", text: request.prompt }],
@@ -51,17 +144,21 @@ await runBridge(async (request, callParent, source) => {
         maxOutputTokens: request.max_output_tokens,
         responseFormat: { name: "IntentProposals", schema: request.schema },
     }, timeout)) {
-        if (usage !== undefined) throw new Error("provider produced data after its terminal event");
+        if (usage !== undefined) throw fail("provider_incomplete_stream");
         if (chunk.type === "text") {
             bytes += Buffer.byteLength(chunk.text, "utf8");
-            if (bytes > MAX_REPLY_BYTES) throw new Error("provider response exceeded its limit");
+            if (bytes > MAX_REPLY_BYTES) throw fail("provider_response_too_large");
             text += chunk.text;
         } else if (chunk.type === "finish" && chunk.reason === "stop") {
             usage = chunk.usage;
+        } else if (chunk.type === "finish" && chunk.reason === "length") {
+            throw fail("provider_output_limit");
+        } else if (chunk.type === "finish" && chunk.reason === "content-filter") {
+            throw fail("provider_output_filtered");
         } else if (chunk.type !== "reasoning") {
-            throw new Error("provider did not return a completed structured response");
+            throw streamFailure(chunk.type === "error" ? chunk.error?.kind : null);
         }
     }
-    if (!dispatched || !text || usage === undefined) throw new Error("incomplete provider response");
+    if (!dispatched || !text || usage === undefined) throw streamFailure(null);
     return { text, usage };
 });

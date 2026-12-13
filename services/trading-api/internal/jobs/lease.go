@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	leaseTTL             = time.Minute
-	maxAttemptDuration   = 15 * time.Minute
-	maxAttempts          = 3
-	maxClaimCandidates   = 16
-	offlineAnalysisMode  = "offline"
-	ProviderAnalysisMode = "prepared_provider"
+	leaseTTL                   = time.Minute
+	maxAttemptDuration         = 15 * time.Minute
+	maxProviderAttemptDuration = 30 * time.Minute
+	maxAttempts                = 3
+	maxClaimCandidates         = 16
+	offlineAnalysisMode        = "offline"
+	ProviderAnalysisMode       = "prepared_provider"
 )
 
 var (
@@ -159,7 +160,7 @@ func (j lockedJob) claim(ctx context.Context, workerID, claimID string, maxSnaps
 		}
 	}
 	if j.attempt >= maxAttempts {
-		return Lease{}, j.setStatus(ctx, "failed")
+		return Lease{}, j.setStatus(ctx, "failed", stopAttemptsExhausted)
 	}
 	inputs, err := readJobInputs(ctx, j.tx, j.id)
 	if err != nil {
@@ -172,19 +173,23 @@ func (j lockedJob) claim(ctx context.Context, workerID, claimID string, maxSnaps
 	}
 	cutoff := inputs.snapshotAt.Add(maxSnapshotAge)
 	if !now.Before(cutoff) {
-		return Lease{}, j.setStatus(ctx, "expired")
+		return Lease{}, j.setStatus(ctx, "expired", stopSnapshotExpired)
 	}
 	if now.Before(inputs.snapshotAt) {
 		// A request admitted by the control clock may briefly be ahead of the
 		// database. Leave it queued and try another poll after clocks converge.
 		return Lease{}, pgx.ErrNoRows
 	}
+	attemptDuration := maxAttemptDuration
+	if inputs.analysisMode == ProviderAnalysisMode {
+		attemptDuration = maxProviderAttemptDuration
+	}
 	lease := Lease{
 		Job:      inputs.Job,
 		WorkerID: workerID,
 		ClaimID:  claimID,
 		Attempt:  j.attempt + 1,
-		Deadline: minTime(now.Add(maxAttemptDuration), cutoff),
+		Deadline: minTime(now.Add(attemptDuration), cutoff),
 	}
 	lease.ExpiresAt = minTime(now.Add(leaseTTL), lease.Deadline)
 	err = j.tx.QueryRow(ctx, `WITH new_attempt AS (
@@ -203,10 +208,9 @@ func (j lockedJob) claim(ctx context.Context, workerID, claimID string, maxSnaps
 }
 
 type registryBinding struct {
-	Version    string        `json:"job_schema_version"`
-	Mode       string        `json:"analysis_mode"`
-	CallBudget jobCallBudget `json:"max_llm_calls"`
-	Registry   *struct {
+	Version  string `json:"job_schema_version"`
+	Mode     string `json:"analysis_mode"`
+	Registry *struct {
 		SHA256 string `json:"sha256"`
 	} `json:"identity_registry"`
 }
@@ -222,9 +226,6 @@ func researchClaimScope(raw []byte) (claimScope, error) {
 func (binding registryBinding) scope() (claimScope, error) {
 	if binding.Version == "0.2" || binding.Version == "0.3" {
 		isProvider := binding.Version == "0.3"
-		if isProvider && (binding.CallBudget.invalid || binding.CallBudget.limit != 1) {
-			return claimScope{}, errors.New("prepared provider jobs require exactly one call")
-		}
 		if binding.Registry != nil && registryDigest.MatchString(binding.Registry.SHA256) &&
 			(isProvider && binding.Mode == ProviderAnalysisMode || !isProvider && binding.Mode == "") {
 			mode := offlineAnalysisMode

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -54,6 +55,14 @@ func configurePortfolioRefresh(mux *http.ServeMux, accountID, registrySHA string
 			}
 			prepared, err := preparer.Prepare(ctx, ledger, accountID, time.Now(), watch.Securities)
 			if err != nil {
+				switch {
+				case errors.Is(err, paper_workflow.ErrNoInteractiveResearchTargets):
+					return trading_api.PortfolioRefreshInput{}, trading_api.ErrRefreshNoTargets
+				case errors.Is(err, paper_workflow.ErrInteractiveAccountUnavailable):
+					return trading_api.PortfolioRefreshInput{}, fmt.Errorf("%w: %w", trading_api.ErrRefreshAccountUnavailable, err)
+				case errors.Is(err, paper_workflow.ErrInteractiveMarketUnavailable):
+					return trading_api.PortfolioRefreshInput{}, fmt.Errorf("%w: %w", trading_api.ErrRefreshMarketUnavailable, err)
+				}
 				return trading_api.PortfolioRefreshInput{}, err
 			}
 			securities := make([]jobs.ReportTarget, len(prepared.Bindings))

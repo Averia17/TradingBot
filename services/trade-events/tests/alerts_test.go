@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -29,11 +30,12 @@ func TestOperationalAlertOutbox(t *testing.T) {
 	for _, step := range []struct {
 		token, payload string
 		status         int
+		category       string
 	}{
-		{"wrong", payload, http.StatusUnauthorized},
-		{token, strings.Replace(payload, "job-1", "secret with spaces", 1), http.StatusBadRequest},
-		{token, payload, http.StatusAccepted},
-		{token, payload, http.StatusAccepted},
+		{"wrong", payload, http.StatusUnauthorized, "access"},
+		{token, strings.Replace(payload, "job-1", "secret with spaces", 1), http.StatusBadRequest, "validation"},
+		{token, payload, http.StatusAccepted, ""},
+		{token, payload, http.StatusAccepted, ""},
 	} {
 		req, err := http.NewRequestWithContext(run.ctx, http.MethodPost, server.URL+"/v1/operations/alerts", strings.NewReader(step.payload))
 		if err != nil {
@@ -44,7 +46,17 @@ func TestOperationalAlertOutbox(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
+		if step.category != "" {
+			var problem struct{ Category, Detail, Action string }
+			err := json.NewDecoder(resp.Body).Decode(&problem)
+			resp.Body.Close()
+			if err != nil || problem.Category != step.category || problem.Action == "" ||
+				strings.Contains(problem.Detail, "secret with spaces") {
+				t.Fatalf("unexpected alert problem: %+v, %v", problem, err)
+			}
+		} else {
+			resp.Body.Close()
+		}
 		if resp.StatusCode != step.status {
 			t.Fatalf("got HTTP %d, want %d", resp.StatusCode, step.status)
 		}

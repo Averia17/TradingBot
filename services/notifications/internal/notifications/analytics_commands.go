@@ -196,12 +196,15 @@ func (c *PortfolioCommands) handlePortfolioCommand(ctx context.Context, args []s
 		return c.telegram.Send(ctx, portfolioHelp)
 	}
 	if c.analytics == nil {
-		return c.sendPortfolioUnavailable(ctx, view)
+		return c.sendPortfolioUnavailable(ctx, view, "Отчёт PAPER сейчас недоступен. Для бота не настроен источник Portfolio Analytics.")
 	}
 	report, err := c.analytics.fetch(ctx, period)
+	if errors.Is(err, errPortfolioHistoryMissing) {
+		return c.sendPortfolioUnavailable(ctx, view, "В Portfolio Analytics пока нет истории счёта PAPER. Проверьте выбранный счёт и поток событий Accounts через /health.")
+	}
 	if err != nil {
 		slog.Warn("paper portfolio report unavailable", "error", err)
-		return c.sendPortfolioUnavailable(ctx, view)
+		return c.sendPortfolioUnavailable(ctx, view, "Отчёт PAPER сейчас недоступен. Проверьте Portfolio Analytics через /health.")
 	}
 	sum := sha256.Sum256([]byte(report.ID))
 	key := base64.RawURLEncoding.EncodeToString(sum[:12])
@@ -297,8 +300,7 @@ func (c *PortfolioCommands) sendView(ctx context.Context, view string, page int,
 	return c.telegram.sendMessage(ctx, content, &telegramKeyboard{Rows: rows})
 }
 
-func (c *PortfolioCommands) sendPortfolioUnavailable(ctx context.Context, view string) error {
-	const message = "Отчёт PAPER сейчас недоступен."
+func (c *PortfolioCommands) sendPortfolioUnavailable(ctx context.Context, view, message string) error {
 	if c.research != nil && view == "portfolio" {
 		return c.telegram.sendMessage(ctx, message, &telegramKeyboard{Rows: [][]telegramButton{{c.portfolioResearchButton()}}})
 	}

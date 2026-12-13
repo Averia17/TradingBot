@@ -167,6 +167,7 @@ func (e *Execution) prepareReservation(ctx context.Context, trade Trade, approve
 	}
 	amount, amountOK := quotes.PositiveAmount(trade.RawAmount)
 	if !e.policy.AllowsAutomation() || trade.Owner != e.policy.Owner() || !amountOK ||
+		(trade.AssetMint != "" && trade.AssetMint != e.buy.OutputMint) ||
 		!jupiter_execution.ValidID(trade.IntentID) || !jupiter_execution.ValidID(trade.ReservationID) || trade.WalletSHA256 == "" ||
 		(trade.Side != "BUY" && trade.Side != "SELL") || !time.Now().Before(trade.ExpiresAt) {
 		return rejected("invalid automatic trade")
@@ -241,11 +242,25 @@ func (e *Execution) prepareReservation(ctx context.Context, trade Trade, approve
 	}
 	wallet, err := WalletFromSnapshot(snapshot)
 	if len(e.scope) > 0 {
-		wallet, err = SelectWallet(snapshot, e.scope, trade.Slot)
+		if trade.AssetMint == "" {
+			wallet, err = SelectWallet(snapshot, e.scope, trade.Slot)
+		} else {
+			wallet, err = PortfolioWallet(snapshot, e.scope)
+			if err == nil {
+				var known bool
+				wallet, known = wallet.forAsset(trade.AssetMint)
+				if !known {
+					return rejected("the selected asset conflicts with the current portfolio")
+				}
+			}
+		}
 	}
 	fee, validFee := quotes.PositiveAmount(route.MaximumFeeLamports)
 	// Runner distinguishes full SELL and REDUCE, both encoded as SELL at the venue.
 	fits := fitsWallet("BUY", amount, wallet)
+	if trade.AssetMint != "" && trade.Side == "BUY" {
+		fits = amount <= wallet.USDC
+	}
 	if trade.Side == "SELL" {
 		fits = amount <= wallet.NVDAx
 	}

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -25,13 +24,10 @@ import (
 // TestJupiterPaperFillsReachTelegram consumes the exact outbox of the
 // scheduled or provider-backed paper rehearsal through the isolated HTTP outbox.
 func TestJupiterPaperFillsReachTelegram(t *testing.T) {
-	dsn, raw := os.Getenv("TRADINGBOT_TEST_JUPITER_NOTIFICATION_DSN"), os.Getenv("TRADINGBOT_TEST_JUPITER_NOTIFICATION_EVENTS")
+	raw := os.Getenv("TRADINGBOT_TEST_JUPITER_NOTIFICATION_EVENTS")
 	source, token := os.Getenv("TRADINGBOT_TEST_JUPITER_NOTIFICATION_ACCOUNTS_URL"), os.Getenv("TRADINGBOT_TEST_JUPITER_NOTIFICATION_TOKEN")
-	if dsn == "" && raw == "" && source == "" && token == "" {
+	if raw == "" && source == "" && token == "" {
 		t.Skip("run through an opt-in scheduled or provider-backed Control rehearsal")
-	}
-	if !validNotificationDatabase(dsn) {
-		t.Fatal("notification rehearsal requires an isolated loopback paper rehearsal schema")
 	}
 	accountsURL, err := url.Parse(source)
 	if err != nil || accountsURL.Scheme != "http" || !numericNotificationLoopback(accountsURL.Host) ||
@@ -73,7 +69,7 @@ func TestJupiterPaperFillsReachTelegram(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer observer.Close()
-	startPaperNotificationRelay(t, ctx, dsn, source, token, brokers)
+	startPaperNotificationRelay(t, ctx, source, token, brokers)
 
 	deliveries := make(chan string, 3)
 	telegram := rehearsalTelegram(t, expected, deliveries)
@@ -113,20 +109,6 @@ func TestJupiterPaperFillsReachTelegram(t *testing.T) {
 	t.Log("the two exact committed ledger fills reached Kafka and Telegram and were acknowledged")
 }
 
-var paperNotificationSchema = regexp.MustCompile(`^trade_delivery_[a-z0-9]+$`)
-
-func validNotificationDatabase(dsn string) bool {
-	uri, err := url.Parse(dsn)
-	if err != nil || (uri.Scheme != "postgresql" && uri.Scheme != "postgres") ||
-		!numericNotificationLoopback(uri.Host) || uri.User == nil || uri.User.Username() == "" ||
-		uri.Opaque != "" || uri.Fragment != "" || strings.Count(uri.Path, "/") != 1 || len(uri.Path) < 2 {
-		return false
-	}
-	params, err := url.ParseQuery(uri.RawQuery)
-	return err == nil && len(params) == 2 && len(params["sslmode"]) == 1 && params.Get("sslmode") == "disable" &&
-		len(params["search_path"]) == 1 && paperNotificationSchema.MatchString(params.Get("search_path"))
-}
-
 func numericNotificationLoopback(address string) bool {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || (host != "127.0.0.1" && host != "::1") {
@@ -136,7 +118,7 @@ func numericNotificationLoopback(address string) bool {
 	return err == nil && number > 0
 }
 
-func startPaperNotificationRelay(t *testing.T, ctx context.Context, dsn, source, token string, brokers []string) {
+func startPaperNotificationRelay(t *testing.T, ctx context.Context, source, token string, brokers []string) {
 	t.Helper()
 	name := "paper-notification-relay"
 	if runtime.GOOS == "windows" {
@@ -149,7 +131,7 @@ func startPaperNotificationRelay(t *testing.T, ctx context.Context, dsn, source,
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build paper outbox relay: %v\n%s", err, output)
 	}
-	relay := exec.CommandContext(ctx, binary, "-paper-ledger")
+	relay := exec.CommandContext(ctx, binary, "-paper-ledger-direct")
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
 		name = strings.ToUpper(name)
@@ -157,8 +139,7 @@ func startPaperNotificationRelay(t *testing.T, ctx context.Context, dsn, source,
 			relay.Env = append(relay.Env, entry)
 		}
 	}
-	relay.Env = append(relay.Env, "TRADINGBOT_DATABASE_URL="+dsn,
-		"TRADINGBOT_ACCOUNTS_URL="+source, "TRADINGBOT_ACCOUNTS_OUTBOX_TOKEN="+token,
+	relay.Env = append(relay.Env, "TRADINGBOT_ACCOUNTS_URL="+source, "TRADINGBOT_ACCOUNTS_OUTBOX_TOKEN="+token,
 		"TRADINGBOT_KAFKA_BROKERS="+strings.Join(brokers, ","), "TRADINGBOT_TRADE_TOPIC="+fill_event.PaperTopic)
 	relay.Stdout, relay.Stderr = os.Stdout, os.Stderr
 	if err := relay.Start(); err != nil {

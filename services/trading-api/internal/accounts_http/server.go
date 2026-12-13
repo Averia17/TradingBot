@@ -202,6 +202,10 @@ func writeResult(w http.ResponseWriter, result any, err error) {
 		writeError(w, http.StatusConflict, "paper_snapshot_stale")
 	case errors.Is(err, accounts.ErrExpired):
 		writeError(w, http.StatusConflict, "paper_quote_expired")
+	case errors.Is(err, accounts.ErrInsufficientCash):
+		writeError(w, http.StatusConflict, "paper_insufficient_cash")
+	case errors.Is(err, accounts.ErrInsufficientQuantity):
+		writeError(w, http.StatusConflict, "paper_insufficient_quantity")
 	case errors.Is(err, accounts.ErrInsufficient):
 		writeError(w, http.StatusConflict, "paper_insufficient_funds")
 	case errors.Is(err, accounts.ErrConflict):
@@ -209,10 +213,6 @@ func writeResult(w http.ResponseWriter, result any, err error) {
 	default:
 		writeError(w, http.StatusServiceUnavailable, "paper_storage_unavailable")
 	}
-}
-
-func writeError(w http.ResponseWriter, status int, code string) {
-	writeJSON(w, status, map[string]string{"error": code})
 }
 
 func writeJSON(w http.ResponseWriter, status int, result any) {

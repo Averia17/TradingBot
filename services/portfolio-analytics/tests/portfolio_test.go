@@ -3,15 +3,23 @@ package tests
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"tradingbot/portfolio-analytics/internal/analytics"
 )
@@ -88,6 +96,99 @@ func TestPortfolio_ValuationSuccess(t *testing.T) {
 	}
 }
 
+func TestPortfolio_ClosedPositionHistory(t *testing.T) {
+	cfg := setupService(t, true)
+	run := cfg.start(t)
+	day := time.Now().UTC().Truncate(24 * time.Hour)
+	start := day.AddDate(0, 0, -2).Add(14 * time.Hour)
+	events := scenario(cfg.account, start)
+	events[5].Position.ReservedQuantityRaw = "4"
+	close := &events[6]
+	close.RecordedAt = close.RecordedAt.AddDate(0, 0, 1)
+	close.Fill.ObservedAt = close.RecordedAt.Add(-time.Minute)
+	close.Fill.QuantityRaw = "4"
+	close.Position.QuantityRaw = "0"
+	cfg.publishEvents(t, events)
+	cfg.publish(t, analytics.HeadTopic, head(cfg.account, 7))
+	publishValuations(t, cfg, valuationRecords(t, cfg.account, day, start))
+
+	report, raw := run.waitReport(t, func(r analytics.Report) bool {
+		return r.AccountVersion == 7 && r.Performance.BenchmarkStatus == "complete"
+	})
+	if report.Status != "complete" || len(report.Positions) != 0 || report.NAVUSD == nil || *report.NAVUSD != "947.5" ||
+		report.Performance.Status != "complete" || report.Performance.Observations != 3 ||
+		report.Performance.MaxDrawdownPct == nil || *report.Performance.MaxDrawdownPct == "0" {
+		t.Fatalf("closed position did not contribute to historical NAV: %s", raw)
+	}
+}
+
+func TestValuationArchive_Batches(t *testing.T) {
+	cfg := setupService(t, true)
+	binary := filepath.Join(t.TempDir(), "portfolio-analytics.exe")
+	buildCtx, cancelBuild := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancelBuild()
+	build := exec.CommandContext(buildCtx, filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-mod=readonly", "-o", binary, "./cmd/portfolio-analytics")
+	build.Dir = ".."
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build valuation archive publisher: %v\n%s", err, output)
+	}
+
+	day := time.Now().UTC().Truncate(24 * time.Hour)
+	mark := valuationRecords(t, cfg.account, day, day.AddDate(0, 0, -2))[0]
+	rows := make([]analytics.Valuation, 300)
+	for i := range rows {
+		rows[i] = mark
+		rows[i].ID = fmt.Sprintf("archive-%d", i)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	publish := func(path string) ([]byte, error) {
+		command := exec.CommandContext(ctx, binary, "--publish-valuation", path)
+		command.Env = append(os.Environ(),
+			"TRADINGBOT_ANALYTICS_ACCOUNT_ID="+cfg.account,
+			"TRADINGBOT_ANALYTICS_BROKERS="+strings.Join(cfg.brokers, ","))
+		return command.CombinedOutput()
+	}
+	start := valuationEndOffset(t, ctx, cfg)
+	path, raw := valuationArchive(t, rows)
+	output, err := publish(path)
+	if err != nil || !bytes.Contains(output, fmt.Appendf(nil, "count=%d sha256=%x", len(rows), sha256.Sum256(raw))) {
+		t.Fatalf("publish archive across batches: %v\n%s", err, output)
+	}
+	if published := valuationEndOffset(t, ctx, cfg) - start; published != int64(len(rows)) {
+		t.Fatalf("Kafka received %d records, want %d", published, len(rows))
+	}
+
+	path, _ = valuationArchive(t, append(rows, rows[0]))
+	output, err = publish(path)
+	if err == nil || !bytes.Contains(output, fmt.Appendf(nil, "invalid or repeated valuation record at index %d", len(rows))) {
+		t.Fatalf("publish archive with duplicate in final batch: %v\n%s", err, output)
+	}
+	if published := valuationEndOffset(t, ctx, cfg) - start; published != int64(len(rows)) {
+		t.Fatalf("rejected archive changed Kafka record count to %d", published)
+	}
+}
+
+func valuationEndOffset(t *testing.T, ctx context.Context, cfg service) int64 {
+	t.Helper()
+	request := kmsg.NewPtrListOffsetsRequest()
+	topic := kmsg.NewListOffsetsRequestTopic()
+	topic.Topic = analytics.ValuationTopic
+	partition := kmsg.NewListOffsetsRequestTopicPartition()
+	partition.Timestamp = -1
+	topic.Partitions = append(topic.Partitions, partition)
+	request.Topics = append(request.Topics, topic)
+	response, err := request.RequestWith(ctx, cfg.client)
+	if err != nil || len(response.Topics) != 1 || len(response.Topics[0].Partitions) != 1 {
+		t.Fatalf("list valuation offset: %v", err)
+	}
+	end := response.Topics[0].Partitions[0]
+	if err := kerr.ErrorForCode(end.ErrorCode); err != nil {
+		t.Fatalf("list valuation partition offset: %v", err)
+	}
+	return end.Offset
+}
+
 func TestPortfolio_RequestError(t *testing.T) {
 	run := setupService(t, false).start(t)
 	for _, tt := range []struct {
@@ -121,6 +222,41 @@ func TestPortfolio_ConflictingRecord(t *testing.T) {
 	retained, _ := run.waitReport(t, func(r analytics.Report) bool { return r.AccountVersion == 1 })
 	if retained.CashUSD != "1000" || retained.NAVUSD != nil {
 		t.Fatalf("conflicting Kafka event changed the portfolio: %+v", retained)
+	}
+}
+
+func TestPortfolio_RejectedBatchSuffix(t *testing.T) {
+	cfg := setupService(t, true)
+	events := scenario(cfg.account, time.Now().UTC().Add(-4*time.Hour))
+	conflict := events[0]
+	conflict.CashUSD = "1001"
+	var records []*kgo.Record
+	for _, event := range []analytics.AccountEvent{events[0], conflict, events[1]} {
+		raw, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, &kgo.Record{Topic: analytics.AccountTopic, Key: []byte(cfg.account), Value: raw})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := cfg.client.ProduceSync(ctx, records...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+
+	run := cfg.start(t)
+	if err := waitRejectedRecord(t, run); !errors.Is(err, analytics.ErrConflict) {
+		t.Fatalf("consumer rejected batch suffix with %v", err)
+	}
+	run.stop()
+
+	run = cfg.start(t)
+	if err := waitRejectedRecord(t, run); !errors.Is(err, analytics.ErrConflict) {
+		t.Fatalf("consumer restart skipped the conflicting record: %v", err)
+	}
+	retained, _ := run.waitReport(t, func(r analytics.Report) bool { return r.AccountVersion == 1 })
+	if retained.CashUSD != "1000" || retained.ReservedCashUSD != "0" {
+		t.Fatalf("rejected batch changed the portfolio after version 1: %+v", retained)
 	}
 }
 
@@ -168,6 +304,16 @@ func head(account string, version int64) analytics.AccountHead {
 
 func publishValuations(t *testing.T, cfg service, rows []analytics.Valuation) {
 	t.Helper()
+	path, _ := valuationArchive(t, rows)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if count, digest, err := analytics.PublishArchive(ctx, cfg.brokers, cfg.account, path); err != nil || count != len(rows) || len(digest) != 64 {
+		t.Fatalf("publish valuation archive: count=%d, digest=%q, error=%v", count, digest, err)
+	}
+}
+
+func valuationArchive(t *testing.T, rows []analytics.Valuation) (string, []byte) {
+	t.Helper()
 	raw, err := json.Marshal(rows)
 	if err != nil {
 		t.Fatal(err)
@@ -176,11 +322,7 @@ func publishValuations(t *testing.T, cfg service, rows []analytics.Valuation) {
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	if count, digest, err := analytics.PublishArchive(ctx, cfg.brokers, cfg.account, path); err != nil || count != len(rows) || len(digest) != 64 {
-		t.Fatalf("publish valuation archive: count=%d, digest=%q, error=%v", count, digest, err)
-	}
+	return path, raw
 }
 
 func reportSchema(t *testing.T) *jsonschema.Schema {

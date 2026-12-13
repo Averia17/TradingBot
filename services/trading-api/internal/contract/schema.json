@@ -12,6 +12,13 @@
           "exclusiveMinimum": 0,
           "title": "Max Hours",
           "type": "integer"
+        },
+        "review_after_hours": {
+          "default": null,
+          "maximum": 8760,
+          "minimum": 1,
+          "title": "Review After Hours",
+          "type": "integer"
         }
       },
       "required": [

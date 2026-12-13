@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+from tradingbot.adapters.tradingagents_worker import WorkerDiagnostic
+from tradingbot.failures import ResearchFailure, ResearchFailureCode
 from tradingbot.llm_usage import LLMCall
 from tradingbot.operations import AlertReporter, worker_readiness
 from tradingbot.prepared_analysis import MAX_PREPARED_COMPLETION_BYTES
@@ -30,8 +32,9 @@ _MAX_PROVIDER_CONFIG_BYTES = 4096
 _MAX_REQUEST_BYTES = 256 * 1024
 _MAX_RESPONSE_BYTES = 512 * 1024
 _MAX_COMPLETION_RESPONSE_BYTES = MAX_PREPARED_COMPLETION_BYTES + 4096
+_CONTROL_ALERT_DELAY_SECONDS = 30
 _RESULT_KEYS = {"result_schema_version", "batch", "reports", "metadata"}
-_PERMIT_KEYS = {"job_id", "call_id", "attempt", "remaining_llm_calls"}
+_PERMIT_KEYS = {"job_id", "call_id", "attempt"}
 _USAGE_KEYS = {"job_id", "call_id", "attempt", "recorded_at"}
 _LEASE_KEYS = {
     "job_id",
@@ -47,12 +50,26 @@ Analyzer = Callable[[dict, int, datetime, Event], dict]
 
 
 class ControlError(RuntimeError):
-    def __init__(self, *, status: int | None = None, retryable: bool = False):
+    def __init__(
+        self, *, status: int | None = None, retryable: bool = False, operation: str = "",
+        reason: str = "",
+    ):
         self.status = status
         self.retryable = retryable
-        super().__init__(
-            f"Trading API returned HTTP {status}" if status else "Trading API response unavailable"
-        )
+        self.operation = operation
+        message = f"Trading API returned HTTP {status}" if status else "Trading API response unavailable"
+        super().__init__(f"{message} ({reason})" if reason else message)
+
+    def attempt_code(self) -> str:
+        if self.operation in {"authorize-call", "record-call", "complete", "heartbeat"}:
+            outcome = "unconfirmed" if self.retryable or self.status is None else "refused"
+            return f"research_{self.operation.replace('-', '_')}_{outcome}"
+        return "research_control_unavailable"
+
+
+class CallBudgetDenied(ControlError):
+    def __init__(self):
+        super().__init__(status=422)
 
 
 def _encode(value: dict) -> bytes:
@@ -118,6 +135,7 @@ class ControlClient:
         self._timeout = timeout
         self._worker_token = worker_token
         self.last_progress: float | None = None
+        self.unavailable_since: float | None = None
         self.last_alert: float | None = None
 
     def post(
@@ -128,7 +146,11 @@ class ControlClient:
         )
         if len(body) > limit:
             raise ValueError("Trading API request exceeds body limit")
-        return self._request("POST", _JOBS_PATH + endpoint, body, expected, timeout)
+        try:
+            return self._request("POST", _JOBS_PATH + endpoint, body, expected, timeout)
+        except ControlError as exc:
+            exc.operation = endpoint.rsplit("/", 1)[-1]
+            raise
 
     def get(self, path: str) -> dict | None:
         return self._request("GET", path, None, (200,), None)
@@ -158,6 +180,14 @@ class ControlClient:
             with connection.getresponse() as response:
                 status = response.status
                 if status not in expected:
+                    if status == 422 and path.endswith("/authorize-call"):
+                        payload = response.read(129)
+                        try:
+                            denial = json.loads(payload, object_pairs_hook=_object)
+                        except (ValueError, RecursionError):
+                            denial = None
+                        if denial == {"error": "budget_exhausted"}:
+                            raise CallBudgetDenied()
                     raise ControlError(
                         status=status,
                         retryable=status in (408, 429) or status >= 500 or 200 <= status < 300,
@@ -171,8 +201,8 @@ class ControlClient:
             if not isinstance(decoded, dict):
                 raise ControlError(retryable=True)
             return decoded
-        except (OSError, HTTPException, ValueError, RecursionError):
-            raise ControlError(retryable=True) from None
+        except (OSError, HTTPException, ValueError, RecursionError) as exc:
+            raise ControlError(retryable=True, reason=type(exc).__name__) from None
         finally:
             connection.close()
 
@@ -267,22 +297,29 @@ class _Worker:
     def run(self) -> None:
         if not self.wait_for_call_usage():
             return
+        _LOG.info(
+            "Research worker ready provider=%s model=%s",
+            self.provider_config.llm_provider,
+            self.provider_config.deep_think_llm,
+        )
         claim_id = str(uuid4())
         while not self.stop.is_set():
             try:
                 claimed = self.claim(claim_id)
             except ControlError as exc:
                 if exc.status == 409:
+                    self.report_control_recovery()
                     claim_id = str(uuid4())
                 elif not exc.retryable:
                     self.alerts.send("claim_refused", _control_incident())
                     raise
                 else:
-                    _LOG.warning("Research claim response unavailable: %s", exc)
+                    _LOG.warning("Research claim response unavailable claim_id=%s: %s", claim_id, exc)
                     self.report_control_failure("claim_unavailable")
                 # The acknowledgement may have been lost. Replay its claim ID.
                 self.stop.wait(self.poll_interval)
                 continue
+            self.report_control_recovery()
             if claimed is None:
                 self.stop.wait(self.poll_interval)
             else:
@@ -319,15 +356,49 @@ class _Worker:
         try:
             self.process(lease, request)
         except Exception as exc:
-            # Incomplete attempts recover after expiry. Log only the error type.
+            diagnostic = None
+            control_error = None
+            failure = None
+            cause = exc
+            for _ in range(6):
+                if isinstance(cause, WorkerDiagnostic):
+                    diagnostic = cause
+                    break
+                if isinstance(cause, ResearchFailure):
+                    failure = cause
+                    break
+                if isinstance(cause, ControlError):
+                    control_error = cause
+                    break
+                cause = cause.__cause__
+                if cause is None:
+                    break
+            code, status = "research_internal_error", None
+            if diagnostic:
+                code, status = diagnostic.code, diagnostic.http_status
+            elif failure:
+                code = failure.code
+            elif control_error:
+                code, status = control_error.attempt_code(), control_error.status
             _LOG.warning(
-                "Research attempt incomplete job=%s attempt=%d error=%s",
+                "Research attempt incomplete job=%s attempt=%d provider=%s model=%s "
+                "error=%s model_dispatched=%s http_status=%s code=%s",
                 lease.job_id,
                 lease.attempt,
+                self.provider_config.llm_provider,
+                self.provider_config.deep_think_llm,
                 type(exc).__name__,
+                diagnostic.model_dispatched if diagnostic is not None else None,
+                status,
+                code,
             )
-            status = f"_{exc.status}" if isinstance(exc, ControlError) and exc.status else ""
-            self.alerts.send("research_attempt_failed" + status, f"{lease.job_id}:{lease.attempt}")
+            # Trading API already reports the cause of a budget denial to operations.
+            if code != "research_call_budget_denied":
+                # The outbox deduplicates recurring connectivity failures by job and code.
+                reference = lease.job_id
+                if code not in {"chatgpt_auth_unavailable", "provider_network_error"}:
+                    reference = f"{lease.job_id}:{lease.attempt}"
+                self.alerts.send(code, reference)
             if isinstance(exc, ControlError) and exc.status == 404:
                 return self.wait_for_call_usage()
         return True
@@ -351,6 +422,7 @@ class _Worker:
                     and isinstance(results, list) and "0.4" in results
                 ):
                     raise RuntimeError("Trading API does not advertise prepared-provider research")
+                self.report_control_recovery()
                 return True
             message = "Trading API does not advertise durable research call usage"
             _LOG.error(message)
@@ -384,8 +456,10 @@ class _Worker:
 
     def process(self, lease: _Lease, request: dict) -> None:
         active = self.renew(lease)
-        if active is None or self.stop.is_set():
+        if self.stop.is_set():
             return
+        if active is None:
+            raise ResearchFailure(ResearchFailureCode.ATTEMPT_ENDED)
         watchdog = _LeaseWatchdog(active.expires)
         try:
             analyze = self.attempt_analyzer(active, watchdog)
@@ -401,10 +475,17 @@ class _Worker:
         finally:
             watchdog.close()
         if completed is None:
+            if not self.stop.is_set():
+                # The analyzer may have stopped on a specific control failure
+                # while the heartbeat loop was leaving the expired lease.
+                pending.result()
+                raise ResearchFailure(ResearchFailureCode.ATTEMPT_ENDED)
             return
         active, result = completed
-        if self.stop.is_set() or watchdog.cancelled.is_set() or _remaining(active.expires) <= 0:
+        if self.stop.is_set():
             return
+        if watchdog.cancelled.is_set() or _remaining(active.expires) <= 0:
+            raise ResearchFailure(ResearchFailureCode.ATTEMPT_ENDED)
         self.publish(active, result)
 
     def attempt_analyzer(self, lease: _Lease, watchdog: _LeaseWatchdog) -> Analyzer:
@@ -447,17 +528,32 @@ class _Worker:
         )
 
     def authorize_call(self, lease: _Lease, watchdog: _LeaseWatchdog, run_id: UUID) -> None:
-        self._post_call(
-            lease, watchdog, "/authorize-call", run_id, {"call_id": str(run_id)}, _valid_permit
-        )
+        try:
+            self._post_call(
+                lease, watchdog, "/authorize-call", run_id, {"call_id": str(run_id)}, _valid_permit
+            )
+        except CallBudgetDenied as exc:
+            raise WorkerDiagnostic("research_call_budget_denied", False, exc.status) from exc
 
     def report_control_failure(self, code: str) -> None:
-        # A long control outage needs one signal per five minutes, not one per poll.
         now = monotonic()
+        since = self.control.unavailable_since
+        if since is None:
+            self.control.unavailable_since = now
+            return
+        if now - since < _CONTROL_ALERT_DELAY_SECONDS:
+            return
+        # A sustained outage needs one signal per five minutes.
         last = self.control.last_alert
         if last is None or now - last >= 300:
             self.control.last_alert = now
             self.alerts.send(code, _control_incident())
+
+    def report_control_recovery(self) -> None:
+        since = self.control.unavailable_since
+        if since is not None:
+            self.control.unavailable_since = None
+            _LOG.info("Research control API recovered after %.1f seconds", monotonic() - since)
 
     def record_call(self, lease: _Lease, watchdog: _LeaseWatchdog, call: LLMCall) -> None:
         self._post_call(
@@ -482,9 +578,10 @@ class _Worker:
         validate: Callable[[dict], bool],
     ) -> None:
         body = _encode(fields | {"worker_id": self.worker_id, "lease_token": lease.token})
+        operation = suffix[1:]
         for transmission in range(3):
             if self.stop.is_set() or (remaining := watchdog.remaining()) <= 0:
-                raise ControlError()
+                raise ResearchFailure(ResearchFailureCode.ATTEMPT_ENDED)
             try:
                 response = self.control.post(lease.job_id + suffix, body, (200, 201), remaining)
                 if (
@@ -495,16 +592,23 @@ class _Worker:
                     or response.get("attempt") != lease.attempt
                     or not validate(response)
                 ):
-                    raise ControlError(retryable=True)
+                    raise ControlError(retryable=True, operation=operation)
             except ControlError as exc:
+                terminal = not exc.retryable or transmission == 2
+                if terminal:
+                    _LOG.warning(
+                        "Research call control failed job=%s attempt=%d call_id=%s operation=%s "
+                        "http_status=%s",
+                        lease.job_id, lease.attempt, run_id, suffix[1:], exc.status,
+                    )
                 if exc.status in (404, 409):
                     watchdog.cancelled.set()
-                if not exc.retryable or transmission == 2:
+                if terminal:
                     raise
                 watchdog.cancelled.wait(min(self.poll_interval, watchdog.remaining()))
             else:
                 if self.stop.is_set() or watchdog.remaining() <= 0:
-                    raise ControlError()
+                    raise ResearchFailure(ResearchFailureCode.ATTEMPT_ENDED)
                 return
 
     def publish(self, lease: _Lease, result: dict) -> None:
@@ -513,12 +617,12 @@ class _Worker:
             or result.keys() != _RESULT_KEYS
             or result["result_schema_version"] != "0.4"
         ):
-            raise ValueError("invalid research result envelope")
+            raise ResearchFailure(ResearchFailureCode.RESULT_INVALID)
         expected = _encode(result)
         body = _encode(result | {"worker_id": self.worker_id, "lease_token": lease.token})
         remaining = _remaining(lease.expires)
         if remaining <= 0:
-            return
+            raise ResearchFailure(ResearchFailureCode.ATTEMPT_ENDED)
         for transmission in range(3):
             if self.stop.is_set():
                 return
@@ -539,7 +643,7 @@ class _Worker:
                     or response["attempt"] != lease.attempt
                     or not _valid_receipt(response, expected)
                 ):
-                    raise ControlError(retryable=True)
+                    raise ControlError(retryable=True, operation="complete")
             except ControlError as exc:
                 if not exc.retryable or transmission == 2:
                     raise
@@ -558,11 +662,10 @@ def _valid_receipt(response: dict, expected: bytes) -> bool:
 
 
 def _valid_permit(response: dict) -> bool:
-    return (
-        response.keys() == _PERMIT_KEYS
-        and type(response["remaining_llm_calls"]) is int
-        and 0 <= response["remaining_llm_calls"] < 64
-    )
+    if response.keys() == _PERMIT_KEYS:
+        return True
+    remaining = response.get("remaining_llm_calls")
+    return response.keys() == _PERMIT_KEYS | {"remaining_llm_calls"} and type(remaining) is int and 0 <= remaining < 64
 
 
 def _valid_usage_receipt(response: dict) -> bool:

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -42,15 +43,17 @@ func Consume(ctx context.Context, store *Store, brokers []string, group, account
 		return fmt.Errorf("check analytics Kafka connection: %w", err)
 	}
 	for ctx.Err() == nil {
-		if err := consumeRecord(ctx, client, store, accountID, ready); err != nil {
+		if err := consumeBatch(ctx, client, store, accountID, ready); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func consumeRecord(ctx context.Context, client *kgo.Client, store *Store, accountID string, ready func()) error {
-	fetches := client.PollRecords(ctx, 1)
+func consumeBatch(ctx context.Context, client *kgo.Client, store *Store, accountID string, ready func()) error {
+	// 32 records at the per-record timeout leave room for the commit within
+	// the consumer's five-minute max poll interval.
+	fetches := client.PollRecords(ctx, 32)
 	defer client.AllowRebalance()
 	if ctx.Err() != nil {
 		return nil
@@ -58,36 +61,56 @@ func consumeRecord(ctx context.Context, client *kgo.Client, store *Store, accoun
 	if err := fetches.Err(); err != nil {
 		return fmt.Errorf("fetch analytics record: %w", err)
 	}
-	iterator := fetches.RecordIter()
-	if iterator.Done() {
-		return nil
-	}
-	record := iterator.Next()
-	position := fmt.Sprintf("%s[%d]@%d", record.Topic, record.Partition, record.Offset)
-	key := string(record.Key)
-	if !ValidAccountID(key) {
-		return fmt.Errorf("invalid account key at %s", position)
-	}
-	if key == accountID {
-		apply, cancel := context.WithTimeout(ctx, 8*time.Second)
-		err := ingest(apply, store, accountID, record.Topic, record.Value)
-		cancel()
+	records := fetches.Records()
+	var applyErr error
+	accepted := 0
+	sawAccount := false
+	for _, record := range records {
 		if ctx.Err() != nil {
-			return nil
+			break
 		}
-		if err != nil {
-			return fmt.Errorf("apply Kafka record %s: %w", position, err)
+		var ownRecord bool
+		ownRecord, applyErr = consumeRecord(ctx, store, accountID, record)
+		if ctx.Err() != nil {
+			applyErr = nil
+			break
 		}
+		if applyErr != nil {
+			break
+		}
+		sawAccount = sawAccount || ownRecord
+		accepted++
 	}
+	if accepted == 0 {
+		return applyErr
+	}
+	// CommitRecords takes the highest offset per partition. Only the durable
+	// prefix is eligible, including when a later record fails or is canceled.
 	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := client.CommitRecords(commit, record); err != nil && ctx.Err() == nil {
-		return fmt.Errorf("commit analytics Kafka offset at %s: %w", position, err)
+	if err := client.CommitRecords(commit, records[:accepted]...); err != nil && ctx.Err() == nil {
+		return errors.Join(applyErr, fmt.Errorf("commit analytics Kafka offsets: %w", err))
 	}
-	if ready != nil && key == accountID && ctx.Err() == nil {
+	if ready != nil && sawAccount && applyErr == nil && ctx.Err() == nil {
 		ready()
 	}
-	return nil
+	return applyErr
+}
+
+func consumeRecord(ctx context.Context, store *Store, accountID string, record *kgo.Record) (bool, error) {
+	key := string(record.Key)
+	if !ValidAccountID(key) {
+		return false, fmt.Errorf("invalid account key at %s[%d]@%d", record.Topic, record.Partition, record.Offset)
+	}
+	if key != accountID {
+		return false, nil
+	}
+	apply, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	if err := ingest(apply, store, accountID, record.Topic, record.Value); err != nil {
+		return false, fmt.Errorf("apply Kafka record %s[%d]@%d: %w", record.Topic, record.Partition, record.Offset, err)
+	}
+	return true, nil
 }
 
 func ingest(ctx context.Context, store *Store, accountID, topic string, value []byte) error {
@@ -117,9 +140,12 @@ func ingestAccountRecord(incoming, expected string, err error, apply func() erro
 }
 
 // PublishArchive validates an entire immutable JSON array before publishing.
-// A retry is safe because record IDs and payload digests are stable.
+// On error, the count is the confirmed prefix. Other records in the failed
+// batch may already be durable. Retrying the whole archive is safe because
+// record IDs and payload digests are stable.
 func PublishArchive(ctx context.Context, brokers []string, accountID, path string) (int, string, error) {
 	const maxArchiveBytes = 16 * 1024 * 1024
+	const publishBatchSize = 256
 	file, err := os.Open(path)
 	if err != nil {
 		return 0, "", errors.New("could not open valuation archive")
@@ -147,11 +173,30 @@ func PublishArchive(ctx context.Context, brokers []string, accountID, path strin
 		return 0, "", fmt.Errorf("configure valuation Kafka publisher: %w", err)
 	}
 	defer client.Close()
-	for i, data := range entries {
-		if err := client.ProduceSync(ctx, &kgo.Record{Topic: ValuationTopic, Key: []byte(accountID), Value: data}).FirstErr(); err != nil {
-			return i, "", fmt.Errorf("publish valuation record %d: %w", i, err)
+	key := []byte(accountID)
+	count := 0
+	for chunk := range slices.Chunk(entries, publishBatchSize) {
+		records := make([]*kgo.Record, len(chunk))
+		for i, data := range chunk {
+			records[i] = &kgo.Record{Topic: ValuationTopic, Key: key, Value: data}
 		}
+		results := client.ProduceSync(ctx, records...)
+		firstFailed := len(records)
+		var firstErr error
+		for _, result := range results {
+			if result.Err != nil {
+				// The client returns results in callback order.
+				if i := slices.Index(records, result.Record); i < firstFailed {
+					firstFailed, firstErr = i, result.Err
+				}
+			}
+		}
+		if firstErr != nil {
+			index := count + firstFailed
+			return index, "", fmt.Errorf("publish valuation record %d: %w", index, firstErr)
+		}
+		count += len(records)
 	}
 	digest := sha256.Sum256(body)
-	return len(entries), hex.EncodeToString(digest[:]), nil
+	return count, hex.EncodeToString(digest[:]), nil
 }

@@ -35,8 +35,9 @@ var (
 )
 
 type Horizon struct {
-	Min int `json:"min_hours"`
-	Max int `json:"max_hours"`
+	Min              int  `json:"min_hours"`
+	Max              int  `json:"max_hours"`
+	ReviewAfterHours *int `json:"review_after_hours,omitempty"`
 }
 type Intent struct {
 	Symbol       string   `json:"symbol"`
@@ -264,7 +265,8 @@ func (b Batch) checkDecisions() error {
 		symbols[i.Symbol] = true
 		ids[decisionID] = true
 		positiveNotional := nonzeroWireAmount(i.Notional)
-		if i.Horizon.Min > i.Horizon.Max {
+		if i.Horizon.Min > i.Horizon.Max ||
+			(i.Horizon.ReviewAfterHours != nil && (*i.Horizon.ReviewAfterHours < 1 || *i.Horizon.ReviewAfterHours > 8760)) {
 			return errors.New("invalid horizon")
 		}
 		if i.Action == "HOLD" {

@@ -96,7 +96,11 @@ func (h jobHTTP) complete(w http.ResponseWriter, r *http.Request, jobID string) 
 		writeError(w, http.StatusConflict, "lease_conflict")
 	case errors.Is(err, jobs.ErrConflict):
 		writeError(w, http.StatusConflict, "result_conflict")
-	case errors.Is(err, errInvalidResult), errors.Is(err, jobs.ErrResultExpired), errors.Is(err, jobs.ErrCallPermitMismatch):
+	case errors.Is(err, jobs.ErrResultExpired):
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_result", "research_result_expired")
+	case errors.Is(err, jobs.ErrCallPermitMismatch):
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_result", "research_result_usage_mismatch")
+	case errors.Is(err, errInvalidResult):
 		writeError(w, http.StatusUnprocessableEntity, "invalid_result")
 	case err != nil:
 		writeError(w, http.StatusServiceUnavailable, "storage_unavailable")
@@ -219,7 +223,7 @@ func (d resultDocument) validate(job jobs.Job, dbNow time.Time, maxAge time.Dura
 	}
 	switch request.Version {
 	case providerJobSchemaVersion:
-		if request.AnalysisMode != jobs.ProviderAnalysisMode || request.MaxLLMCalls != 1 {
+		if request.AnalysisMode != jobs.ProviderAnalysisMode {
 			return errInvalidStoredJob
 		}
 		if d.SchemaVersion != providerResultVersion {
@@ -247,7 +251,8 @@ func (d resultDocument) validate(job jobs.Job, dbNow time.Time, maxAge time.Dura
 	if metadata, ok := d.Metadata.(workerResultMetadata); ok {
 		provenance := metadata.Provenance
 		if provenance.JobID != job.ID || provenance.PolicyVersion != request.PolicyVersion ||
-			provenance.DataManifest != request.DataManifest || metadata.LLMCalls > request.MaxLLMCalls {
+			provenance.DataManifest != request.DataManifest ||
+			request.Version != providerJobSchemaVersion && metadata.LLMCalls > request.MaxLLMCalls {
 			return errInvalidResult
 		}
 		if bound && (*provenance.IdentityRegistry != *request.IdentityRegistry ||
@@ -263,6 +268,10 @@ func (d resultDocument) validate(job jobs.Job, dbNow time.Time, maxAge time.Dura
 		!d.checkedBatch.Expires.Equal(d.ExpiresAt) ||
 		contract.CheckAllocationWithReserve(d.checkedBatch, portfolio, request.RequestedSymbols, request.AddOnlyCashReserveBPS) != nil ||
 		!request.StrategyProfile.AllowsEntries(d.checkedBatch) {
+		return errInvalidResult
+	}
+	if metadata, ok := d.Metadata.(workerResultMetadata); ok && metadata.PortfolioTradeRisk != nil &&
+		!metadata.PortfolioTradeRisk.MatchesBatch(d.checkedBatch, portfolio) {
 		return errInvalidResult
 	}
 	if len(d.Reports) != len(request.RequestedSymbols) {

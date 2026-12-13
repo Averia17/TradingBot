@@ -2,6 +2,7 @@ package outbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -41,4 +42,24 @@ func publishOnePaperFill(ctx context.Context, producer *kgo.Client, source *Pape
 		return false, err
 	}
 	return true, nil
+}
+
+func nextPaperFill(ctx context.Context, source *PaperSource) (*fill_event.PaperEvent, []byte, error) {
+	entry, err := source.next(ctx, "fills")
+	if err != nil || entry == nil {
+		return nil, nil, err
+	}
+	event, err := fill_event.DecodePaper(entry.Payload)
+	if err != nil || entry.AccountVersion != 0 || event.AccountID != entry.AccountID || event.FillEventID != entry.EventID {
+		return nil, nil, errors.New("invalid account outbox fill identity")
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode paper fill: %w", err)
+	}
+	return &event, payload, nil
+}
+
+func paperFillPath(event *fill_event.PaperEvent) string {
+	return "/fills/" + event.AccountID + "/" + event.FillEventID
 }

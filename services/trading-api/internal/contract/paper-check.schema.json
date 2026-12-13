@@ -31,7 +31,7 @@
         "max_llm_calls": {"type": "integer", "minimum": 1, "maximum": 64},
         "durable_permits": {"$ref": "#/$defs/count"},
         "unconfirmed_permits": {"$ref": "#/$defs/count"},
-        "guaranteed_remaining_llm_calls": {"$ref": "#/$defs/count"},
+        "guaranteed_remaining_llm_calls": {"$ref": "#/$defs/count", "deprecated": true},
         "legacy_budget_unknown": {"type": "boolean"},
         "completed_attempt": {"type": "integer", "minimum": 1},
         "reported_llm_calls": {"$ref": "#/$defs/count"},

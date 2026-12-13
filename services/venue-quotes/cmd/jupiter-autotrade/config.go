@@ -142,12 +142,17 @@ func readMarketReference(rootPath, ref string, config *jupiter_autotrade.Researc
 		MaxMarketAgeHours     int                                 `json:"max_market_age_hours"`
 		StrategyProfile       json.RawMessage                     `json:"strategy_profile"`
 		AddOnlyCashReserveBPS int                                 `json:"add_only_cash_reserve_bps"`
+		ResearchScope         *jupiter_autotrade.ResearchScope    `json:"research_scope"`
 	}
 	if readBoundedJSON(file, &pointer) != nil || pointer.Version != "0.1" || !fs.ValidPath(pointer.DataManifest.Ref) ||
 		pointer.DataManifest.Ref == "." || pointer.DataManifest.Ref == ref || len(pointer.DataManifest.SHA256) != 64 {
 		return errors.New("invalid autotrade market publication")
 	}
+	if pointer.ResearchScope == nil || !pointer.ResearchScope.Valid() {
+		return errors.New("market publication is missing a valid Trading API watchlist")
+	}
 	config.DataManifest = pointer.DataManifest
+	config.Scope = pointer.ResearchScope
 	return nil
 }
 

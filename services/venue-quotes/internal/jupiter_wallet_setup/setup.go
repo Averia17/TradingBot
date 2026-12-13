@@ -14,8 +14,9 @@ import (
 const BatchSize = 6
 
 type Account struct {
-	Mint    solana.PublicKey
-	Program solana.PublicKey
+	Mint      solana.PublicKey
+	Program   solana.PublicKey
+	setupOnly bool
 }
 
 func Accounts(mints []string) ([]Account, error) {
@@ -31,12 +32,26 @@ func XStockAccounts(mints []string) ([]Account, error) {
 	if len(mints) == 0 || len(mints) > 16 {
 		return nil, errors.New("wallet setup requires one to sixteen approved xStocks")
 	}
+	return xStockAccounts(mints, false)
+}
+
+func SetupOnlyAccounts(mints []string) ([]Account, error) {
+	if len(mints) == 0 {
+		return nil, errors.New("wallet setup requires at least one approved xStock")
+	}
+	return xStockAccounts(mints, true)
+}
+
+func xStockAccounts(mints []string, allowSetupOnly bool) ([]Account, error) {
 	accounts := make([]Account, 0, len(mints))
 	for i, mint := range mints {
-		if !solana_balance.IsXStockMint(mint) || slices.Contains(mints[:i], mint) {
+		setupOnly := allowSetupOnly && setupOnlySymbols[mint] != ""
+		if !(solana_balance.IsXStockMint(mint) || setupOnly) || slices.Contains(mints[:i], mint) {
 			return nil, errors.New("wallet setup only supports distinct approved xStocks")
 		}
-		accounts = append(accounts, Account{Mint: solana.MustPublicKeyFromBase58(mint), Program: solana.Token2022ProgramID})
+		accounts = append(accounts, Account{
+			Mint: solana.MustPublicKeyFromBase58(mint), Program: solana.Token2022ProgramID, setupOnly: setupOnly,
+		})
 	}
 	return accounts, nil
 }
@@ -49,8 +64,9 @@ func DraftTransaction(payer, owner solana.PublicKey, accounts []Account, blockha
 	instructions := make([]solana.Instruction, 0, len(accounts))
 	for i, account := range accounts {
 		mint := account.Mint.String()
+		xstock := solana_balance.IsXStockMint(mint) || (account.setupOnly && setupOnlySymbols[mint] != "")
 		if !((mint == jupiter_autotrade.USDCMint && account.Program == solana.TokenProgramID) ||
-			(solana_balance.IsXStockMint(mint) && account.Program == solana.Token2022ProgramID)) ||
+			(xstock && account.Program == solana.Token2022ProgramID)) ||
 			slices.Contains(accounts[:i], account) {
 			return "", errors.New("invalid mint or token program in wallet setup batch")
 		}

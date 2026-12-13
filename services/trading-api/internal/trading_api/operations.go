@@ -19,7 +19,7 @@ type operationResponse struct {
 
 func (w *operationResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// ObserveErrors uses the API's public error codes. Request validation, access
+// ObserveErrors reports operational failure codes. Request validation, access
 // denials and readiness polling are excluded from operational notifications.
 func ObserveErrors(next http.Handler, report func(context.Context, string, string)) http.Handler {
 	if report == nil {

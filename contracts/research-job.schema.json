@@ -85,7 +85,7 @@
     "ProviderJobRequest": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["job_schema_version", "analysis_mode", "job_id", "portfolio", "requested_symbols", "data_manifest", "policy_version", "max_llm_calls", "identity_registry", "security_bindings"],
+      "required": ["job_schema_version", "analysis_mode", "job_id", "portfolio", "requested_symbols", "data_manifest", "policy_version", "identity_registry", "security_bindings"],
       "properties": {
         "job_schema_version": {"const": "0.3"},
         "analysis_mode": {"const": "prepared_provider"},
@@ -94,10 +94,10 @@
         "requested_symbols": {"$ref": "#/$defs/IdentityJobRequest/properties/requested_symbols"},
         "data_manifest": {"$ref": "#/$defs/PinnedLocalReference"},
         "policy_version": {"$ref": "#/$defs/IdentityJobRequest/properties/policy_version"},
-        "max_llm_calls": {"const": 1},
+        "max_llm_calls": {"enum": [1, null], "deprecated": true, "description": "Historical field. Provider calls are not limited by this value."},
         "identity_registry": {"$ref": "#/$defs/PinnedLocalReference"},
         "security_bindings": {"$ref": "#/$defs/SecurityBindings"},
-        "strategy_profile": {"enum": ["swing_3d_v1", "swing_3d_early_entry_v1"]},
+        "strategy_profile": {"enum": ["swing_3d_v1", "swing_3d_early_entry_v1", "jupiter_portfolio_v1"]},
         "add_only_cash_reserve_bps": {"type": "integer", "minimum": 1, "maximum": 9999}
       }
     },
@@ -149,14 +149,15 @@
       "description": "One committed permit for the active attempt. An identical retry on the same active lease returns the original receipt.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["job_id", "call_id", "attempt", "remaining_llm_calls"],
+      "required": ["job_id", "call_id", "attempt"],
       "properties": {
         "job_id": {"$ref": "#/$defs/UUID"},
         "call_id": {"$ref": "#/$defs/UUID"},
         "attempt": {"type": "integer", "minimum": 1, "maximum": 3},
         "remaining_llm_calls": {
           "type": "integer", "minimum": 0, "maximum": 63,
-          "description": "Job budget remaining immediately after this grant. Later grants may reduce the current balance."
+          "deprecated": true,
+          "description": "Historical balance on a receipt issued before quotas were retired."
         }
       }
     },

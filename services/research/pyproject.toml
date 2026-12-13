@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -20,7 +20,7 @@ dependencies = [
 evaluation = ["nautilus_trader==1.231.0"]
 
 [dependency-groups]
-dev = ["curl-cffi>=0.16.3,<0.17", "pytest>=8,<10", "ruff>=0.12"]
+dev = ["curl-cffi>=0.17.1,<0.18", "pytest>=8,<10", "ruff>=0.12"]
 paper = ["pandas", "pydantic", "stockstats"]
 
 [project.scripts]

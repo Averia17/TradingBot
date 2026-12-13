@@ -237,13 +237,12 @@ def prepare_identity_review(
     data_manifest: ArchiveReference | dict,
     identity_registry: ArchiveReference | dict,
     quote_tape: ArchiveReference | dict,
-    max_llm_calls: int,
+    max_llm_calls: int | None = None,
 ) -> dict:
     """Build, but never submit, a Go review schedule from two consistent read receipts."""
     account = _UUID.validate_python(account)
     order = _UUID.validate_python(order)
     cutoff = _Clock.validate_python(as_of)
-    budget = _Budget.validate_python(max_llm_calls)
     market, registry, tape = (
         ArchiveReference.model_validate(reference)
         for reference in (data_manifest, identity_registry, quote_tape)
@@ -290,13 +289,14 @@ def prepare_identity_review(
         "snapshot_context": snapshot["snapshot_context"],
         "portfolio": snapshot["portfolio"],
         "data_manifest": market.model_dump(mode="json"),
-        "max_llm_calls": budget,
         "identity_binding": {
             "identity_registry": registry.model_dump(mode="json"),
             "quote_tape": tape.model_dump(mode="json"),
             "projected_snapshot_sha256": projection.sha256,
         },
     }
+    if max_llm_calls is not None:
+        schedule["max_llm_calls"] = _Budget.validate_python(max_llm_calls)
     if len(json.dumps(schedule, separators=(",", ":")).encode()) + 1 > MAX_DOCUMENT_BYTES:
         raise ValueError("prepared paper review exceeds Go's document limit")
     return schedule

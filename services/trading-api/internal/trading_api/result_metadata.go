@@ -29,15 +29,16 @@ type syntheticResultMetadata struct {
 }
 
 type workerResultMetadata struct {
-	SourceMode          string           `json:"source_mode"`
-	AlphaMeasured       bool             `json:"alpha_measured"`
-	IntradayPITVerified bool             `json:"intraday_pit_verified"`
-	LLMCalls            int              `json:"llm_calls"`
-	InputTokens         uint64           `json:"input_tokens"`
-	OutputTokens        uint64           `json:"output_tokens"`
-	MissingUsageCalls   int              `json:"missing_usage_calls"`
-	USDCost             *string          `json:"usd_cost"`
-	Provenance          workerProvenance `json:"provenance"`
+	SourceMode          string                       `json:"source_mode"`
+	AlphaMeasured       bool                         `json:"alpha_measured"`
+	IntradayPITVerified bool                         `json:"intraday_pit_verified"`
+	LLMCalls            int                          `json:"llm_calls"`
+	InputTokens         uint64                       `json:"input_tokens"`
+	OutputTokens        uint64                       `json:"output_tokens"`
+	MissingUsageCalls   int                          `json:"missing_usage_calls"`
+	USDCost             *string                      `json:"usd_cost"`
+	Provenance          workerProvenance             `json:"provenance"`
+	PortfolioTradeRisk  *contract.PortfolioTradeRisk `json:"portfolio_trade_risk,omitempty"`
 }
 
 type workerProvenance struct {
@@ -84,8 +85,16 @@ func parseWorkerResultMetadata(version string, raw json.RawMessage, fields map[s
 	if version == providerResultVersion {
 		sourceMode = providerSourceMode
 	}
-	if !hasExactKeys(fields, "source_mode", "alpha_measured", "intraday_pit_verified", "llm_calls",
-		"input_tokens", "output_tokens", "missing_usage_calls", "usd_cost", "provenance") ||
+	keys := []string{"source_mode", "alpha_measured", "intraday_pit_verified", "llm_calls",
+		"input_tokens", "output_tokens", "missing_usage_calls", "usd_cost", "provenance"}
+	if risk, exists := fields["portfolio_trade_risk"]; version == providerResultVersion && exists {
+		var comparison contract.PortfolioTradeRisk
+		if contract.Decode(risk, contract.PortfolioTradeRiskOutput, &comparison) != nil {
+			return workerResultMetadata{}, errInvalidResult
+		}
+		keys = append(keys, "portfolio_trade_risk")
+	}
+	if !hasExactKeys(fields, keys...) ||
 		!jsonLiteral(fields["intraday_pit_verified"], "false") || !jsonLiteral(fields["usd_cost"], "null") ||
 		json.Unmarshal(raw, &metadata) != nil || metadata.SourceMode != sourceMode ||
 		metadata.LLMCalls < 1 || metadata.LLMCalls > maxLLMCalls ||

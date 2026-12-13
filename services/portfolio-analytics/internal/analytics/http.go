@@ -41,22 +41,24 @@ func HTTPHandler(store *Store, accountID string, policy Policy, streamReady func
 	mux.HandleFunc("GET /v1/portfolio", func(w http.ResponseWriter, r *http.Request) {
 		query, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
-			http.Error(w, "invalid portfolio report query", http.StatusBadRequest)
+			writePortfolioProblem(w, http.StatusBadRequest, "invalid_report_query", "validation",
+				"The report query is malformed.", "Supply at most one period parameter using 7d, 30d or all.")
 			return
 		}
 		period := "30d"
 		if len(query) != 0 {
 			if values := query["period"]; len(query) != 1 || len(values) != 1 || !validPeriod(values[0]) {
-				http.Error(w, "period must be 7d, 30d or all", http.StatusBadRequest)
+				writePortfolioProblem(w, http.StatusBadRequest, "invalid_report_period", "validation",
+					"The report query has an invalid or repeated parameter.", "Use only period with one value of 7d, 30d or all.")
 				return
 			}
 			period = query.Get("period")
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		input, err := store.loadReport(ctx, accountID)
+		input, err := store.loadReport(ctx, accountID, policy.BenchmarkID)
 		if err != nil {
-			reportUnavailable(w, err)
+			reportUnavailable(w, err, "portfolio_storage_unavailable")
 			return
 		}
 		if streamReady != nil && !streamReady() {
@@ -64,7 +66,7 @@ func HTTPHandler(store *Store, accountID string, policy Policy, streamReady func
 		}
 		report, err := buildReport(input, policy, period)
 		if err != nil {
-			reportUnavailable(w, err)
+			reportUnavailable(w, err, "portfolio_projection_failed")
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -76,11 +78,32 @@ func HTTPHandler(store *Store, accountID string, policy Policy, streamReady func
 	return mux
 }
 
-func reportUnavailable(w http.ResponseWriter, err error) {
-	if !errors.Is(err, ErrNoAccount) {
-		slog.Warn("portfolio report unavailable", "error_type", errorType(err))
+func reportUnavailable(w http.ResponseWriter, err error, code string) {
+	if errors.Is(err, ErrNoAccount) {
+		writePortfolioProblem(w, http.StatusServiceUnavailable, "portfolio_history_missing", "precondition",
+			"Portfolio Analytics has no account history for the configured PAPER account.", "Verify the account and check the Accounts event stream.")
+		return
 	}
-	http.Error(w, "portfolio report unavailable", http.StatusServiceUnavailable)
+	slog.Warn("portfolio report unavailable", "code", code, "error_type", errorType(err))
+	if code == "portfolio_storage_unavailable" {
+		writePortfolioProblem(w, http.StatusServiceUnavailable, code, "dependency",
+			"Portfolio Analytics could not read the account projection.", "Check the Analytics database and /readyz.")
+		return
+	}
+	writePortfolioProblem(w, http.StatusServiceUnavailable, code, "server",
+		"Portfolio Analytics could not calculate the report from the saved projection.", "Check the Analytics logs and the projection for this account.")
+}
+
+func writePortfolioProblem(w http.ResponseWriter, status int, code, category, detail, action string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Code     string `json:"error"`
+		Category string `json:"category"`
+		Detail   string `json:"detail"`
+		Action   string `json:"action"`
+	}{code, category, detail, action})
 }
 
 func errorType(err error) string {

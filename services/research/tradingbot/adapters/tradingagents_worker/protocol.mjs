@@ -6,6 +6,13 @@ export function upstreamModule(source, relativeDistPath) {
     return import(pathToFileURL(resolve(source, "dist", relativeDistPath)).href);
 }
 
+export class BridgeFailure extends Error {
+    constructor(code, modelDispatched, httpStatus = null) {
+        super(code);
+        this.diagnostic = { code, model_dispatched: modelDispatched, http_status: httpStatus };
+    }
+}
+
 export async function runBridge(run) {
     const stream = createInterface({ input: process.stdin, crlfDelay: Infinity });
     const lines = stream[Symbol.asyncIterator]();
@@ -44,8 +51,11 @@ export async function runBridge(run) {
         const [, , source, version] = process.argv;
         const result = await run(first.request, callParent, source, version);
         await send({ type: "complete", result });
-    } catch {
-        // Raw runtime/model errors may contain credential or archive data.
+    } catch (error) {
+        // Only errors constructed at our boundary may cross it. Upstream text may contain secrets.
+        if (error instanceof BridgeFailure) {
+            await send({ type: "failure", ...error.diagnostic }).catch(() => {});
+        }
         process.exitCode = 1;
     } finally {
         stream.close();

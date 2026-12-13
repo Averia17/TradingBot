@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Trading API error response",
+  "description": "JSON error bodies on Trading API routes. HTTP status retains its transport meaning. Use error and, when provided, reason as stable codes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["error", "category", "detail", "action"],
+  "properties": {
+    "error": {"$ref": "#/$defs/Code"},
+    "category": {"enum": ["validation", "access", "not_found", "conflict", "precondition", "limit", "configuration", "dependency", "server"]},
+    "reason": {"$ref": "#/$defs/Code"},
+    "detail": {"type": "string", "minLength": 1},
+    "action": {"type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "Code": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"}
+  },
+  "examples": [
+    {
+      "error": "paper_insufficient_funds",
+      "category": "limit",
+      "reason": "paper_insufficient_cash",
+      "detail": "Available PAPER cash cannot cover the BUY reservation and its fees.",
+      "action": "Check free cash and existing reservations before changing the order size."
+    }
+  ]
+}

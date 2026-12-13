@@ -30,7 +30,7 @@ from smoke import (
 )
 
 POSTGRES_IMAGE = (
-    "postgres:17-alpine@sha256:d3244e8ce3f165ee3c93d9c4a4b1d0fe48b3a89e2287b717fdcbbde92d405065"
+    "postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"
 )
 DATABASE = "tradingbot"
 DUMP_PATH = "/tmp/tradingbot-restore-drill.dump"
@@ -288,8 +288,8 @@ def drill(binary, budget, archive):
             permit_path = pending_job_path + "/authorize-call"
             permit = request(origin, permit_path, 201, call)
             checked(
-                permit["remaining_llm_calls"] == pending["max_llm_calls"] - 1,
-                "wrong permit budget",
+                permit["call_id"] == call["call_id"] and "remaining_llm_calls" not in permit,
+                "new call registration carries an unexpected quota",
             )
             day = docker(
                 "exec", source, "psql", "-XAt", "-U", "postgres", "-d", DATABASE, "-c",
@@ -300,6 +300,7 @@ def drill(binary, budget, archive):
             daily = budget_command(budget, dsn, "set", "--day", day, "--max-calls", "1")
             checked(
                 daily["status"] == "exhausted"
+                and daily["enforced"] is False
                 and daily["recorded_permits"] == 1
                 and daily["remaining_permits"] == 0,
                 "daily budget did not include the committed permit",
@@ -1136,7 +1137,7 @@ def review_journal_drill(directory):
             health["status"] == "ok"
             and pipeline["selected_job_registered"] is True
             and review["stage"] == "queued"
-            and budget["guaranteed_remaining_llm_calls"] == first["max_llm_calls"]
+            and "guaranteed_remaining_llm_calls" not in budget
             and budget["durable_permits"] == 0,
             "paper-check did not verify the restored review queue and budget",
         )
@@ -1172,7 +1173,6 @@ def review_journal_drill(directory):
         "window_statuses": [original["status"], newer["status"]],
         "durable_review_jobs": before["jobs"] - baseline["jobs"],
         "restored_pipeline_stage": review["stage"],
-        "guaranteed_remaining_llm_calls": budget["guaranteed_remaining_llm_calls"],
         "restored_review_attempt": lease["attempt"],
     }
 

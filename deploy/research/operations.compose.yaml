@@ -24,11 +24,6 @@ services:
       operations:
         aliases: [paper-research-worker]
 
-  trade-events-paper-fill-relay:
-    environment:
-      TRADINGBOT_TRADE_EVENTS_HEALTH_LISTEN: '0.0.0.0:8086'
-    networks: [operations]
-
   trade-events-paper-fill-relay-direct:
     environment:
       TRADINGBOT_TRADE_EVENTS_HEALTH_LISTEN: '0.0.0.0:8086'

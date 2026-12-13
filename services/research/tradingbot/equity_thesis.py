@@ -370,7 +370,7 @@ def run_equity_theses(args) -> dict:
             raise ValueError("research config exceeds the byte limit")
         overrides = decode_pinned_json(raw)
 
-    budget = CallBudget(len(symbols))
+    budget = CallBudget(None)
     model = create_runtime(overrides, budget=budget)
     with capture_usage(args.usage_output, budget, "provider_reported"):
         with budget.role("portfolio_allocator"):

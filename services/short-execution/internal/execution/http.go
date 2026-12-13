@@ -89,14 +89,22 @@ func (s server) alert(ctx context.Context, code, id string) {
 }
 
 func (s server) venueAlert(w http.ResponseWriter, r *http.Request, code, id string, err error) {
-	fail(w, http.StatusUnprocessableEntity, code)
+	status, reason := http.StatusUnprocessableEntity, ""
 	switch {
 	case errors.Is(err, ErrFeeLimit):
-		code = "execution_fee_limit"
+		reason = "execution_fee_limit"
 	case errors.Is(err, ErrCollateralLimit):
-		code = "collateral_limit"
+		reason = "collateral_limit"
 	case errors.Is(err, ErrMinimumNotional):
-		code = "minimum_notional"
+		reason = "minimum_notional"
+	case errors.Is(err, ErrVenueDelegation):
+		reason = "venue_delegation_inactive"
+	case errors.Is(err, context.DeadlineExceeded):
+		status, reason = http.StatusGatewayTimeout, "venue_timeout"
+	}
+	writeShortProblem(w, status, code, reason)
+	if reason != "" {
+		code = reason
 	}
 	s.alert(r.Context(), code, id)
 }
@@ -337,10 +345,6 @@ func storageError(w http.ResponseWriter, err error) {
 	default:
 		fail(w, http.StatusServiceUnavailable, "journal_unavailable")
 	}
-}
-
-func fail(w http.ResponseWriter, status int, code string) {
-	writeJSON(w, status, map[string]string{"error": code})
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

@@ -204,12 +204,6 @@ func writeProviderResponse(w http.ResponseWriter, result any, err error, invalid
 	}
 }
 
-func writeError(w http.ResponseWriter, status int, code string) {
-	writeJSON(w, status, struct {
-		Code string `json:"code"`
-	}{Code: code})
-}
-
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

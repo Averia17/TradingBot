@@ -93,6 +93,8 @@ type portfolioClient struct {
 	endpoint url.URL
 }
 
+var errPortfolioHistoryMissing = errors.New("portfolio analytics has no account history")
+
 func newPortfolioClient(rawURL string) (*portfolioClient, error) {
 	endpoint, err := url.Parse(rawURL)
 	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Hostname() == "" ||
@@ -124,6 +126,15 @@ func (c *portfolioClient) fetch(ctx context.Context, period string) (portfolioRe
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			raw, err := readBoundedBody(resp.Body, 4096)
+			var problem struct {
+				Code string `json:"error"`
+			}
+			if err == nil && json.Unmarshal(raw, &problem) == nil && problem.Code == "portfolio_history_missing" {
+				return portfolioReport{}, errPortfolioHistoryMissing
+			}
+		}
 		return portfolioReport{}, fmt.Errorf("portfolio report returned HTTP %d", resp.StatusCode)
 	}
 	body, err := readBoundedBody(resp.Body, maxAnalyticsResponse)

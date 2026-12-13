@@ -60,6 +60,12 @@ var portfolioNotificationsMigration string
 //go:embed 014_portfolio_dispatch.sql
 var portfolioDispatchMigration string
 
+//go:embed 015_research_call_registration.sql
+var researchCallRegistrationMigration string
+
+//go:embed 016_research_stop_reason.sql
+var researchStopReasonMigration string
+
 type Store struct {
 	pool           *pgxpool.Pool
 	portfolioQueue *pgqueue.Queue
@@ -186,7 +192,8 @@ func (s *Store) migrate(ctx context.Context) error {
 		researchCalendarMigration, researchCallUsageMigration,
 		researchIdentityRegistryMigration, researchAnalysisModeMigration, portfolioRefreshMigration, portfolioWatchlistMigration,
 		portfolioNotificationsMigration,
-		pgqueueUp + "\n" + portfolioDispatchMigration,
+		pgqueueUp + "\n" + portfolioDispatchMigration, researchCallRegistrationMigration,
+		researchStopReasonMigration,
 	}
 	if version < 0 || version > len(migrations) {
 		return fmt.Errorf("unsupported research database schema version %d", version)

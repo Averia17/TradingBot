@@ -1,5 +1,5 @@
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -28,6 +28,7 @@ def source(monkeypatch):
             "High": [p + 2 for p in closes],
             "Low": [p - 2 for p in closes],
             "Close": closes,
+            "Adj Close": [p * 0.9 for p in closes],
             "Volume": [100_000] * len(dates),
         },
         index=dates,
@@ -63,6 +64,9 @@ def source(monkeypatch):
         def get_history_metadata(self):
             return deepcopy(metadata)
 
+        def get_calendar(self):
+            return {"Earnings Date": [date(2026, 11, 12), date(2026, 11, 20), date(2026, 11, 22)]}
+
     def ticker(_symbol):
         return Ticker()
 
@@ -88,6 +92,7 @@ def test_capture_uses_completed_history_and_exact_source_timestamps(source):
         20002,
         19998,
         20000,
+        15000,
         100000,
     ]
     price, technical = market_capture.capture_market("NVDA")
@@ -102,6 +107,13 @@ def test_capture_uses_completed_history_and_exact_source_timestamps(source):
     assert technical.event_time.date().isoformat() == "2026-11-17"
     assert technical.payload["row_count"] == 229
     assert technical.payload["close"] == "122.80"
+    adjusted = technical.payload["yahoo_adjusted_closes"]
+    assert len(adjusted) == 126
+    assert adjusted[-1] == ["2026-11-17", "110.52000000"]
+    assert technical.payload["earnings_calendar"] == {
+        "status": "provider_estimate", "dates": ["2026-11-20", "2026-11-22"],
+        "source_url": "https://finance.yahoo.com/calendar/earnings?symbol=NVDA",
+    }
     assert technical.payload["volume"] == 100000
     indicators = technical.payload["indicators"]
     assert set(indicators) == {"sma20", "sma50", "sma200", "rsi14", "macd", "macd_signal", "atr14"}
@@ -133,6 +145,24 @@ def test_capture_omits_indicators_without_their_full_warmup(source):
     _, technical = market_capture.capture_market("NVDA")
     assert technical.payload["row_count"] == 5
     assert technical.payload["indicators"] == {}
+
+
+def test_capture_keeps_ohlcv_when_the_adjusted_series_has_an_invalid_row(source):
+    history, _, _ = source
+    history.loc[history.index[-2], "Adj Close"] = float("nan")
+    _, technical = market_capture.capture_market("NVDA")
+    assert "yahoo_adjusted_closes" not in technical.payload
+    assert technical.payload["close"] == "122.80"
+
+
+def test_benchmark_uses_completed_adjusted_closes_and_no_issuer_calendar(source):
+    _, metadata, _ = source
+    metadata["symbol"] = "SPY"
+    benchmark = market_capture.capture_benchmark()
+    assert benchmark.kind == "macro" and benchmark.symbol is None
+    assert benchmark.payload["benchmark"] == "SPY"
+    assert benchmark.payload["yahoo_adjusted_closes"][-1] == ["2026-11-17", "110.52000000"]
+    assert "earnings_calendar" not in benchmark.payload
 
 
 def test_capture_accepts_yfinance_formatted_timestamps_and_unknown_session(source):

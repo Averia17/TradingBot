@@ -29,14 +29,28 @@ func WalletFromSnapshot(snapshot solana_balance.Snapshot) (Wallet, error) {
 	return walletForMint(snapshot, NVDAxMint)
 }
 
-// SelectWallet reviews an existing position first. A flat wallet rotates
-// between approved assets, with one decision and one journal per owner.
+// SelectWallet reconstructs the projection for a legacy approval created
+// before the decision and its mint were persisted together.
 func SelectWallet(snapshot solana_balance.Snapshot, mints []string, slot time.Time) (Wallet, error) {
 	if len(mints) == 0 || slot.IsZero() || slot.Unix() < 0 {
 		return Wallet{}, ErrWalletNotReady
 	}
 	next := int((slot.Unix() / int64(time.Hour/time.Second)) % int64(len(mints)))
+	return projectPortfolio(snapshot, mints, mints[next])
+}
+
+// PortfolioWallet uses a stable projection for a flat account. The selected
+// trade later resolves its own wallet projection using the model's mint.
+func PortfolioWallet(snapshot solana_balance.Snapshot, mints []string) (Wallet, error) {
+	if len(mints) == 0 {
+		return WalletFromSnapshot(snapshot)
+	}
+	return projectPortfolio(snapshot, mints, mints[0])
+}
+
+func projectPortfolio(snapshot solana_balance.Snapshot, mints []string, anchor string) (Wallet, error) {
 	var selected, held Wallet
+	assets := make(map[string]Wallet, len(mints))
 	for index, mint := range mints {
 		if !solana_balance.IsXStockMint(mint) || slices.Contains(mints[:index], mint) {
 			return Wallet{}, ErrWalletNotReady
@@ -51,14 +65,30 @@ func SelectWallet(snapshot solana_balance.Snapshot, mints []string, slot time.Ti
 			}
 			held = wallet
 		}
-		if index == next {
+		assets[mint] = wallet
+		if mint == anchor {
 			selected = wallet
 		}
 	}
 	if held.AssetMint != "" {
 		return held, nil
 	}
+	selected.assets = assets
 	return selected, nil
+}
+
+func (wallet Wallet) forAsset(mint string) (Wallet, bool) {
+	if mint == "" || mint == wallet.AssetMint {
+		return wallet, true
+	}
+	selected, ok := wallet.assets[mint]
+	return selected, ok
+}
+
+// AssetSnapshotSHA256 returns the frozen wallet projection for an eligible mint.
+func (wallet Wallet) AssetSnapshotSHA256(mint string) string {
+	selected, _ := wallet.forAsset(mint)
+	return selected.SnapshotSHA256
 }
 
 func walletForMint(snapshot solana_balance.Snapshot, mint string) (Wallet, error) {

@@ -16,8 +16,6 @@ func Readiness(queue *Outbox, producer *kgo.Client, topic string, source *PaperS
 	stream := "fills"
 	if topic == PaperAccountTopic {
 		queueName, stream = paperAccountQueue, "accounts"
-	} else if topic != AlertTopic {
-		queueName = paperQueueName
 	}
 	slots := make(chan struct{}, 2)
 	return func(w http.ResponseWriter, r *http.Request) {

@@ -208,23 +208,30 @@ func (c *Client) call(ctx context.Context, method, path string, input, result an
 
 func responseError(status int, raw []byte) error {
 	var response struct {
-		Error string `json:"error"`
+		Code   string `json:"error"`
+		Reason string `json:"reason"`
 	}
-	if contract.Decode(raw, nil, &response) == nil {
+	if json.Unmarshal(raw, &response) == nil {
 		switch status {
 		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType:
 			return accounts.ErrInvalid
 		case http.StatusNotFound:
-			if response.Error == "paper_record_not_found" {
+			if response.Code == "paper_record_not_found" {
 				return accounts.ErrNotFound
 			}
 		case http.StatusConflict:
-			switch response.Error {
+			switch response.Code {
 			case "paper_snapshot_stale":
 				return accounts.ErrStale
 			case "paper_quote_expired":
 				return accounts.ErrExpired
 			case "paper_insufficient_funds":
+				switch response.Reason {
+				case "paper_insufficient_cash":
+					return accounts.ErrInsufficientCash
+				case "paper_insufficient_quantity":
+					return accounts.ErrInsufficientQuantity
+				}
 				return accounts.ErrInsufficient
 			case "paper_conflict":
 				return accounts.ErrConflict

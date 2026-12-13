@@ -32,7 +32,7 @@ type ScheduleRequest struct {
 	Context        paper_workflow.SnapshotContext      `json:"snapshot_context"`
 	Portfolio      *contract.Portfolio                 `json:"portfolio,omitempty"`
 	Manifest       research_scheduler.ArchiveReference `json:"data_manifest"`
-	Budget         int                                 `json:"max_llm_calls"`
+	Budget         int                                 `json:"max_llm_calls,omitempty"`
 	Event          *research_scheduler.EventReference  `json:"event,omitempty"`
 	Identity       *ReviewIdentity                     `json:"identity_binding,omitempty"`
 }
@@ -72,7 +72,7 @@ type scheduledJob struct {
 	RequestedSymbols []string                                 `json:"requested_symbols"`
 	Manifest         research_scheduler.ArchiveReference      `json:"data_manifest"`
 	Policy           string                                   `json:"policy_version"`
-	Budget           int                                      `json:"max_llm_calls"`
+	Budget           int                                      `json:"max_llm_calls,omitempty"`
 	IdentityRegistry *paper_workflow.ArchiveReference         `json:"identity_registry,omitempty"`
 	SecurityBindings []paper_workflow.ResearchSecurityBinding `json:"security_bindings,omitempty"`
 	AnalysisMode     string                                   `json:"analysis_mode,omitempty"`
@@ -265,7 +265,8 @@ func (r ScheduleRequest) valid() bool {
 			reviewDigest.MatchString(r.Identity.ProjectedSnapshotSHA256)
 	return mode && scheduleUUID.MatchString(r.OpeningOrderID) && scheduleUUID.MatchString(r.Context.AccountID) &&
 		(r.Portfolio == nil && r.Context.SnapshotVersion == 0 || r.Portfolio != nil && r.Context.SnapshotVersion > 0) &&
-		r.Budget >= 1 && r.Budget <= 64 && jobPolicyID.MatchString(r.Context.Policy.Version) && r.Context.Policy.Validate() == nil
+		r.Budget <= 64 && (r.Budget >= 1 || r.Budget == 0 && r.Version == paper_workflow.IdentityVersion) &&
+		jobPolicyID.MatchString(r.Context.Policy.Version) && r.Context.Policy.Validate() == nil
 }
 
 func (r ScheduleRequest) allows(view View) bool {
@@ -318,10 +319,13 @@ func (r ScheduleRequest) enrollStable(archiveRoot string, view View, portfolio c
 	digest := sha256.Sum256(proof)
 	wire.Version, wire.IdentityRegistry, wire.SecurityBindings = paper_workflow.IdentityVersion, &identity.Registry, bindings
 	if opening.AnalysisMode == jobs.ProviderAnalysisMode {
-		if r.Budget != 1 {
-			return fmt.Errorf("%w: prepared provider review requires one model call", ErrInvalid)
-		}
 		wire.Version, wire.AnalysisMode = "0.3", jobs.ProviderAnalysisMode
+		// Keep the historical wire value for retries of an existing plan.
+		if wire.Budget != 1 {
+			wire.Budget = 0
+		}
+	} else if r.Budget == 0 {
+		return fmt.Errorf("%w: offline review requires max_llm_calls", ErrInvalid)
 	}
 	dispatch.Identity, dispatch.ReviewScheduleSHA256 = identity, hex.EncodeToString(digest[:])
 	dispatch.ReviewOrigin = &paper_workflow.ReviewOrigin{OpeningOrderID: view.OrderID, OpeningApplicationSHA256: opening.ApplicationSHA256}

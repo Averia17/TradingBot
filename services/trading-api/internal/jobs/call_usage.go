@@ -22,10 +22,7 @@ var (
 	ErrInvalidCallUsage   = errors.New("invalid research invocation usage")
 )
 
-const (
-	maxCallUsagePayload = 4096
-	maxJobCallPermits   = 64
-)
+const maxCallUsagePayload = 4096
 
 type RecordResearchCallUsage struct {
 	JobID    string

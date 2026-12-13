@@ -65,7 +65,7 @@ type jobRequest struct {
 	RequestedSymbols      []string                         `json:"requested_symbols"`
 	DataManifest          manifest                         `json:"data_manifest"`
 	PolicyVersion         string                           `json:"policy_version"`
-	MaxLLMCalls           int                              `json:"max_llm_calls"`
+	MaxLLMCalls           int                              `json:"max_llm_calls,omitempty"`
 	IdentityRegistry      *manifest                        `json:"identity_registry,omitempty"`
 	SecurityBindings      []securityBinding                `json:"security_bindings,omitempty"`
 	AnalysisMode          string                           `json:"analysis_mode,omitempty"`
@@ -141,7 +141,8 @@ func (h jobHTTP) create(w http.ResponseWriter, r *http.Request) {
 	}
 	request.ID = strings.ToLower(request.ID)
 	if (request.Version != jobSchemaVersion && request.Version != identityJobSchemaVersion && request.Version != providerJobSchemaVersion) || !jobUUID.MatchString(request.ID) ||
-		!policyVersion.MatchString(request.PolicyVersion) || request.MaxLLMCalls < 1 || request.MaxLLMCalls > maxLLMCalls ||
+		!policyVersion.MatchString(request.PolicyVersion) ||
+		request.Version != providerJobSchemaVersion && (request.MaxLLMCalls < 1 || request.MaxLLMCalls > maxLLMCalls) ||
 		!manifestRef.MatchString(request.DataManifest.Ref) || !sha256Hex.MatchString(request.DataManifest.SHA256) ||
 		contract.CheckSymbols(request.RequestedSymbols) != nil {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_job_request")

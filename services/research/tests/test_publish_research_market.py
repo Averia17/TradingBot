@@ -45,6 +45,7 @@ def source(tmp_path, monkeypatch):
             return NOW.astimezone(tz)
 
     monkeypatch.setattr(publisher, "datetime", FixedClock)
+    monkeypatch.setattr(publisher, "capture_benchmark", lambda: None)
     older = NOW - timedelta(minutes=45)
     identity = {"security_id": BINDING.security_id}
     listing = record(
@@ -154,6 +155,26 @@ def test_publish_success(source, monkeypatch):
     assert publish(path, registry).stdout == result.stdout
 
 
+def test_publish_pins_one_benchmark_without_adding_a_watchlist_security(source, monkeypatch):
+    path, _, registry, _, _ = source
+    at = NOW - timedelta(seconds=15)
+    monkeypatch.setattr(publisher, "capture_market", lambda symbol: observations(at))
+    benchmark = ArchiveRecord(
+        kind="macro", symbol=None, record_id="market-benchmark-spy", provider="yahoo-finance",
+        revision=1, event_time=at, available_at=at, ingested_at=at,
+        payload={"benchmark": "SPY", "currency": "USD", "event_time_basis": "daily_bar_label"},
+    )
+    monkeypatch.setattr(publisher, "capture_benchmark", lambda: benchmark)
+    result = publish(path, registry)
+    assert result.returncode == 0, result.stderr.decode()
+    snapshot = load_identity_snapshot(
+        path.parent, ArchiveReference.model_validate_json(result.stdout), registry, NOW, (BINDING,),
+    )
+    assert snapshot.symbols == ("NVDA",)
+    assert [row for row in snapshot.records if row.symbol is None] == [benchmark]
+    assert publish(path, registry).stdout == result.stdout
+
+
 def test_publish_merges_disclosures_without_retimestamping_replay(source, monkeypatch):
     path, _, registry, _, _ = source
     raw_registry = json.loads((path.parent / registry.ref).read_bytes())
@@ -166,7 +187,8 @@ def test_publish_merges_disclosures_without_retimestamping_replay(source, monkey
     filing = ArchiveRecord.model_validate(record("filing", "sec-edgar", "sec-quarter", published_at, issuer))
     news = ArchiveRecord.model_validate(record("news", "sec-edgar", "sec-event", published_at, issuer))
 
-    def disclosures(root, entries):
+    def disclosures(root, entries, urgent):
+        assert not urgent
         assert root == path.parent and [entry.sec_cik for entry in entries] == ["0001045810"]
         return (filing, news)
 
@@ -175,6 +197,37 @@ def test_publish_merges_disclosures_without_retimestamping_replay(source, monkey
     assert first == second
     snapshot = load_identity_snapshot(path.parent, first, registry, NOW, [BINDING])
     assert filing in snapshot.records and news in snapshot.records
+
+
+@pytest.mark.parametrize("with_filing", [False, True])
+def test_publish_checks_full_evidence_when_sec_capture_fails(source, monkeypatch, with_filing):
+    path, original, registry, archive, _ = source
+    if not with_filing:
+        raw = json.loads((path.parent / archive.ref).read_bytes())
+        raw["records"] = [row for row in raw["records"] if row["kind"] != "filing"]
+        original["data_manifest"] = dump(path.parent / archive.ref, raw).model_dump(mode="json")
+        dump(path, original)
+    monkeypatch.setattr(publisher, "capture_market", lambda symbol: observations(NOW))
+
+    def unavailable(_root, _entries, _urgent):
+        raise research_disclosures.DisclosureCaptureError("SEC capture failed")
+
+    def publish_current():
+        return publisher.publish_market(
+            path, registry, [BINDING], collect_sec=unavailable, check_collection=lambda: None,
+            watchlist_revision=1,
+        )
+
+    if with_filing:
+        current = publish_current()
+        snapshot = load_identity_snapshot(path.parent, current, registry, NOW, [BINDING])
+        assert [row.event_time for row in snapshot.records if row.kind == "filing"] == [
+            NOW - timedelta(minutes=45)
+        ]
+    else:
+        with pytest.raises(ValueError, match="NVDA: prepared data is missing an available filing"):
+            publish_current()
+        assert json.loads(path.read_bytes()) == original
 
 
 def test_sec_refresh_reuses_same_issuer_and_collects_new_subscriptions(tmp_path, monkeypatch):
@@ -211,6 +264,19 @@ def test_sec_refresh_reuses_same_issuer_and_collects_new_subscriptions(tmp_path,
     assert requests == [["NVDA"], ["AMZN"]]
     assert expanded == replay and first == expanded[:1]
     assert {item.payload["security_id"] for item in expanded} == {"issuer-NVDA", "issuer-AMZN"}
+
+
+def test_manual_publish_cannot_replace_the_trading_api_watchlist(source):
+    path, original, registry, _, _ = source
+    active = original | {"research_scope": {
+        "watchlist_revision": 1, "securities": [BINDING.model_dump(mode="json")],
+    }}
+    dump(path, active)
+
+    result = publish(path, registry)
+    assert result.returncode == 2
+    assert b"managed by the Trading API watchlist" in result.stderr
+    assert json.loads(path.read_bytes()) == active
 
 
 def test_publish_stale_capture_err(source, monkeypatch):
@@ -302,4 +368,9 @@ def test_publish_uses_trading_api_collection(source, monkeypatch, changed, compo
         assert json.loads(path.read_bytes()) == original
     else:
         assert result.returncode == 0, result.stderr.decode()
-        assert json.loads(path.read_bytes())["data_manifest"]["sha256"] != original["data_manifest"]["sha256"]
+        descriptor = json.loads(path.read_bytes())
+        assert descriptor["data_manifest"]["sha256"] != original["data_manifest"]["sha256"]
+        assert descriptor["research_scope"] == {
+            "watchlist_revision": 1,
+            "securities": [BINDING.model_dump(mode="json")],
+        }

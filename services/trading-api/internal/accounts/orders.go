@@ -17,11 +17,13 @@ import (
 )
 
 var (
-	ErrExpired      = errors.New("paper quote has expired")
-	ErrStale        = errors.New("paper account version is stale")
-	ErrInsufficient = errors.New("paper account has insufficient available cash or quantity")
-	instrumentPart  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$`)
-	rawPattern      = regexp.MustCompile(`^[1-9][0-9]{0,37}$`)
+	ErrExpired              = errors.New("paper quote has expired")
+	ErrStale                = errors.New("paper account version is stale")
+	ErrInsufficient         = errors.New("paper account has insufficient available cash or quantity")
+	ErrInsufficientCash     = fmt.Errorf("%w: available cash", ErrInsufficient)
+	ErrInsufficientQuantity = fmt.Errorf("%w: available quantity", ErrInsufficient)
+	instrumentPart          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$`)
+	rawPattern              = regexp.MustCompile(`^[1-9][0-9]{0,37}$`)
 )
 
 type ReservationRequest struct {
@@ -338,25 +340,25 @@ func writeReservation(ctx context.Context, tx pgx.Tx, r ReservationRequest, chan
 			return fmt.Errorf("bind paper instrument metadata: %w", err)
 		}
 	}
-	var rows int64
 	if r.Side == "BUY" {
 		command, err := tx.Exec(ctx, `UPDATE paper_accounts SET reserved_cash_usd=reserved_cash_usd+$2::text::numeric
 			WHERE account_id=$1 AND cash_usd-reserved_cash_usd >= $2::text::numeric`, r.AccountID, change.reservedCash.FloatString(8))
 		if err != nil {
 			return fmt.Errorf("reserve paper cash: %w", err)
 		}
-		rows = command.RowsAffected()
-	} else {
-		command, err := tx.Exec(ctx, `UPDATE paper_positions SET reserved_quantity_raw=reserved_quantity_raw+$3::text::numeric
-			WHERE account_id=$1 AND instrument_id=$2 AND quantity_raw-reserved_quantity_raw >= $3::text::numeric`,
-			r.AccountID, r.Instrument.ID, change.reservedQuantity.String())
-		if err != nil {
-			return fmt.Errorf("reserve paper quantity: %w", err)
+		if command.RowsAffected() == 0 {
+			return ErrInsufficientCash
 		}
-		rows = command.RowsAffected()
+		return nil
 	}
-	if rows == 0 {
-		return ErrInsufficient
+	command, err := tx.Exec(ctx, `UPDATE paper_positions SET reserved_quantity_raw=reserved_quantity_raw+$3::text::numeric
+		WHERE account_id=$1 AND instrument_id=$2 AND quantity_raw-reserved_quantity_raw >= $3::text::numeric`,
+		r.AccountID, r.Instrument.ID, change.reservedQuantity.String())
+	if err != nil {
+		return fmt.Errorf("reserve paper quantity: %w", err)
+	}
+	if command.RowsAffected() == 0 {
+		return ErrInsufficientQuantity
 	}
 	return nil
 }

@@ -191,8 +191,8 @@ def write_paper_entry_plan(root, account_id, first):
 
 
 def check_paper_relay(compose, account_id, *, build):
-    profile = ("--profile", "paper-notifications")
-    compose(*profile, "up", "-d", "--build" if build else "--no-build", "trade-events-paper-fill-relay")
+    profile = ("--profile", "paper-notifications-direct")
+    compose(*profile, "up", "-d", "--build" if build else "--no-build", "trade-events-paper-fill-relay-direct")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         offset = compose(
@@ -210,15 +210,6 @@ def check_paper_relay(compose, account_id, *, build):
         time.sleep(0.5)
     else:
         raise RuntimeError("paper fill was not handed off through Accounts HTTP to Kafka")
-    checked(
-        compose(
-            *profile, "exec", "-T", "trade-events-postgres", "psql", "-U", "trade_events",
-            "-d", "trade_events", "-Atc",
-            "SELECT count(*)=1 AND to_regclass('paper_accounts') IS NULL AND to_regclass('research_jobs') IS NULL FROM pgqueue_tasks",
-            capture=True,
-        ).strip() == "t",
-        "Trade Events database did not contain exactly one locally queued task",
-    )
 
 
 def free_port():
@@ -302,6 +293,10 @@ def main():
         )
         declared_profiles = set(compose("config", "--profiles", capture=True).splitlines())
         checked("paper-legacy" not in declared_profiles, "legacy paper profile is still active")
+        checked(
+            "paper-notifications" not in declared_profiles and "trade-events-postgres" not in all_services,
+            "queued paper fill relay is still in the Compose model",
+        )
         for profile, expected in profiles.items():
             services = set(compose("--profile", profile, "config", "--services", capture=True).splitlines())
             checked(
@@ -379,7 +374,7 @@ def main():
             "postgres", "trading-api-accounts", "trading-api",
         )
         capabilities = request(origin, "/v1/capabilities", 200)
-        checked(capabilities["research_job_call_budget"], "missing durable budget capability")
+        checked(not capabilities["research_job_call_budget"], "unexpected internal model quota")
         checked(capabilities["research_call_usage"], "missing durable model usage capability")
         checked(
             capabilities["paper_orders"] and not capabilities["execution"],
@@ -504,7 +499,7 @@ def main():
         compose(
             "--profile", "research", "--profile", "evaluation", "--profile", "paper",
             "--profile", "paper-review-cycles",
-            "--profile", "paper-notifications", "down", "--volumes",
+            "--profile", "paper-notifications-direct", "down", "--volumes",
         )
 
 

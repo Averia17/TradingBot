@@ -80,13 +80,13 @@ func readSetup(config, payer, policy, signature, approvalURL, owner, mintList st
 			!solana_balance.ValidAddress(owner) || owner == payer {
 			return setup{}, errors.New("xStock account setup requires a distinct owner and no trading policy flags")
 		}
-		accounts, err := jupiter_wallet_setup.XStockAccounts(strings.Split(mintList, ","))
+		accounts, err := jupiter_wallet_setup.SetupOnlyAccounts(strings.Split(mintList, ","))
 		if err != nil {
 			return setup{}, err
 		}
 		symbols := make([]string, 0, len(accounts))
 		for _, account := range accounts {
-			symbols = append(symbols, solana_balance.XStockSymbol(account.Mint.String()))
+			symbols = append(symbols, jupiter_wallet_setup.SetupOnlySymbol(account.Mint.String()))
 		}
 		return setup{Payer: payer, Owner: owner, SetupOnly: true, Symbols: symbols, accounts: accounts}, nil
 	}

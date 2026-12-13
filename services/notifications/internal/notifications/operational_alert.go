@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strings"
 )
 
 const AlertTopic = "tradingbot.operations.alert.v1"
@@ -35,36 +36,50 @@ func decodeAlert(raw []byte) (string, string, error) {
 		return "", "", errors.New("invalid operational alert")
 	}
 	digest := sha256.Sum256([]byte(event.Source + "\n" + event.Code + "\n" + event.Reference))
-	message := fmt.Sprintf("⚠ %s · %s\nОперация %s", event.Source, event.Code, event.Reference)
-	if reason := alertReason(event.Code); reason != "" {
-		message += "\n" + reason
+	copy := describeAlert(event.Source, event.Code)
+	reference := "Операция — " + event.Reference
+	if event.Source == "research-worker" {
+		jobID, attempt, hasAttempt := strings.Cut(event.Reference, ":")
+		if researchUUID.MatchString(jobID) {
+			switch {
+			case !hasAttempt:
+				reference = "Задание — " + jobID
+			case attempt == "1" || attempt == "2" || attempt == "3":
+				reference = "Задание — " + jobID + "\nПопытка — " + attempt
+			}
+		}
 	}
+	message := fmt.Sprintf("⚠ %s\n\n%s\n%s\n\n%s\nДиагностика — %s · %s",
+		copy.category, copy.detail, copy.action, reference, event.Source, event.Code)
 	return hex.EncodeToString(digest[:]), message, nil
 }
 
-func alertReason(code string) string {
-	switch code {
-	case "execution_fee_limit":
-		return "Комиссия превышает лимит политики владельца."
-	case "paper_risk_maximum_fee":
-		return "Комиссия превышает лимит виртуального счёта."
-	case "execution_cost_limit":
-		return "Оценка полной стоимости исполнения превышает лимит решения."
-	case "signing_budget_exhausted":
-		return "Исчерпан бюджет автоматического подписания."
-	case "budget_exhausted":
-		return "Исчерпан бюджет вызовов модели."
-	case "reservation_funds_insufficient":
-		return "Недостаточно средств для резервирования сделки и комиссии."
-	case "collateral_limit":
-		return "Для сделки требуется больше обеспечения, чем доступно или разрешено."
-	case "minimum_notional":
-		return "Сумма сделки ниже минимума площадки."
-	case "execution_cost_unavailable":
-		return "Не удалось подтвердить стоимость исполнения по свежим ценам."
-	case "submission_unknown":
-		return "Статус отправки неизвестен. Требуется сверка."
-	default:
-		return ""
+type alertCopy struct {
+	category string
+	detail   string
+	action   string
+}
+
+func describeAlert(source, code string) alertCopy {
+	var copy alertCopy
+	switch source {
+	case "research-worker":
+		copy = describeResearchWorkerAlert(code)
+	case "trading-api":
+		copy = tradingAPIAlerts[code]
+	case "accounts":
+		copy = accountsAlerts[code]
+	case "jupiter-autotrade":
+		copy = jupiterAlerts[code]
+	case "short-execution":
+		copy = shortExecutionAlerts[code]
+	}
+	if copy.detail != "" {
+		return copy
+	}
+	return alertCopy{
+		"Операционное событие",
+		"В уведомлении нет расшифровки причины.",
+		"Найдите операцию по идентификатору в журнале указанного сервиса.",
 	}
 }

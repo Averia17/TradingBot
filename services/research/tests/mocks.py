@@ -80,6 +80,9 @@ def control_server():
                 record = self.command, self.path, dict(self.headers), content
                 requests.append(record)
                 status, payload = respond(*record)
+                if status is None:
+                    self.close_connection = True
+                    return
                 raw = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
