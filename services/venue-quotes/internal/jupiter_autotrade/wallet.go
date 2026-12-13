@@ -1,8 +1,6 @@
 package jupiter_autotrade
 
 import (
-	"context"
-	"slices"
 	"strconv"
 	"time"
 
@@ -15,18 +13,14 @@ import (
 const USDCMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 const NVDAxMint = solana_balance.XStockNVDAMint
 
-func ReadWallet(ctx context.Context, client *solana_balance.Client) (Wallet, error) {
-	snapshot, err := client.Balances(ctx, true)
-	if err != nil {
-		return Wallet{}, err
-	}
-	return WalletFromSnapshot(snapshot)
-}
-
 // WalletFromSnapshot projects only the verified route's canonical accounts.
 // Other funded accounts of these mints make this partial view ambiguous.
 func WalletFromSnapshot(snapshot solana_balance.Snapshot) (Wallet, error) {
-	return walletForMint(snapshot, NVDAxMint)
+	wallet, owner, err := walletCash(snapshot)
+	if err != nil {
+		return Wallet{}, err
+	}
+	return walletForMint(snapshot, wallet, owner, NVDAxMint)
 }
 
 // SelectWallet reconstructs the projection for a legacy approval created
@@ -49,13 +43,17 @@ func PortfolioWallet(snapshot solana_balance.Snapshot, mints []string) (Wallet, 
 }
 
 func projectPortfolio(snapshot solana_balance.Snapshot, mints []string, anchor string) (Wallet, error) {
-	var selected, held Wallet
+	base, owner, err := walletCash(snapshot)
+	if err != nil {
+		return Wallet{}, err
+	}
+	var held Wallet
 	assets := make(map[string]Wallet, len(mints))
-	for index, mint := range mints {
-		if !solana_balance.IsXStockMint(mint) || slices.Contains(mints[:index], mint) {
+	for _, mint := range mints {
+		if !solana_balance.IsXStockMint(mint) || assets[mint].AssetMint != "" {
 			return Wallet{}, ErrWalletNotReady
 		}
-		wallet, err := walletForMint(snapshot, mint)
+		wallet, err := walletForMint(snapshot, base, owner, mint)
 		if err != nil {
 			return Wallet{}, err
 		}
@@ -66,13 +64,11 @@ func projectPortfolio(snapshot solana_balance.Snapshot, mints []string, anchor s
 			held = wallet
 		}
 		assets[mint] = wallet
-		if mint == anchor {
-			selected = wallet
-		}
 	}
 	if held.AssetMint != "" {
 		return held, nil
 	}
+	selected := assets[anchor]
 	selected.assets = assets
 	return selected, nil
 }
@@ -91,25 +87,29 @@ func (wallet Wallet) AssetSnapshotSHA256(mint string) string {
 	return selected.SnapshotSHA256
 }
 
-func walletForMint(snapshot solana_balance.Snapshot, mint string) (Wallet, error) {
+func walletCash(snapshot solana_balance.Snapshot) (Wallet, solana.PublicKey, error) {
 	owner, err := solana.PublicKeyFromBase58(snapshot.Owner)
 	if err != nil || snapshot.Network != quotes.SolanaMainnet || snapshot.Commitment != "finalized" {
-		return Wallet{}, ErrWalletNotReady
+		return Wallet{}, owner, ErrWalletNotReady
 	}
 	native, err := strconv.ParseUint(snapshot.Native.AmountLamports, 10, 64)
 	if err != nil || snapshot.Native.Slot == 0 {
-		return Wallet{}, ErrWalletNotReady
+		return Wallet{}, owner, ErrWalletNotReady
 	}
 	usdc, usdcSlot, ok := canonicalAmount(snapshot, owner, USDCMint, solana.TokenProgramID, 6)
 	if !ok {
-		return Wallet{}, ErrWalletNotReady
+		return Wallet{}, owner, ErrWalletNotReady
 	}
-	nvda, nvdaSlot, ok := canonicalAmount(snapshot, owner, mint, solana.Token2022ProgramID, 8)
+	return Wallet{Owner: snapshot.Owner, ObservedAt: snapshot.ObservedAt, SOL: native, SOLSlot: snapshot.Native.Slot,
+		USDC: usdc, USDCTokenSlot: usdcSlot}, owner, nil
+}
+
+func walletForMint(snapshot solana_balance.Snapshot, wallet Wallet, owner solana.PublicKey, mint string) (Wallet, error) {
+	raw, slot, ok := canonicalAmount(snapshot, owner, mint, solana.Token2022ProgramID, 8)
 	if !ok {
 		return Wallet{}, ErrWalletNotReady
 	}
-	wallet := Wallet{Owner: snapshot.Owner, AssetMint: mint, ObservedAt: snapshot.ObservedAt, SOL: native, SOLSlot: snapshot.Native.Slot,
-		USDC: usdc, USDCTokenSlot: usdcSlot, NVDAx: nvda, NVDAxTokenSlot: nvdaSlot}
+	wallet.AssetMint, wallet.NVDAx, wallet.NVDAxTokenSlot = mint, raw, slot
 	wallet.SnapshotSHA256 = walletFingerprint(wallet)
 	return wallet, nil
 }
@@ -119,9 +119,10 @@ func canonicalAmount(snapshot solana_balance.Snapshot, owner solana.PublicKey, m
 	if err != nil {
 		return 0, 0, false
 	}
+	address, programID := ata.String(), program.String()
 	var amount, slot uint64
 	for _, group := range snapshot.TokenPrograms {
-		if group.ProgramID != program.String() {
+		if group.ProgramID != programID {
 			continue
 		}
 		for _, account := range group.Accounts {
@@ -129,10 +130,10 @@ func canonicalAmount(snapshot solana_balance.Snapshot, owner solana.PublicKey, m
 				continue
 			}
 			value, err := strconv.ParseUint(account.AmountRaw, 10, 64)
-			if err != nil || (account.Address != ata.String() && value != 0) {
+			if err != nil || (account.Address != address && value != 0) {
 				return 0, 0, false
 			}
-			if account.Address == ata.String() {
+			if account.Address == address {
 				if slot != 0 || account.Decimals != decimals || account.State != "initialized" {
 					return 0, 0, false
 				}

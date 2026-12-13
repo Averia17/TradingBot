@@ -97,6 +97,23 @@ await runBridge(async (request, callParent, source) => {
     let text = "";
     let bytes = 0;
     let usage;
+    async function* structuredStream(modelRequest, signal) {
+        if (dispatchRequested) throw streamFailure(null);
+        for await (const chunk of client.stream({
+            ...modelRequest,
+            responseFormat: { name: "IntentProposals", schema: request.schema },
+        }, signal)) {
+            if (usage !== undefined) throw fail("provider_incomplete_stream");
+            if (chunk.type === "text") {
+                bytes += Buffer.byteLength(chunk.text, "utf8");
+                if (bytes > MAX_REPLY_BYTES) throw fail("provider_response_too_large");
+            } else if (chunk.type === "finish" && chunk.reason === "stop") {
+                usage = chunk.usage;
+            }
+            yield chunk;
+        }
+    }
+
     if (request.portfolio_agent) {
         const { runAgent } = await upstreamModule(source, "agents/loop.js");
         const { ToolRegistry } = await upstreamModule(source, "tools/registry.js");
@@ -108,24 +125,7 @@ await runBridge(async (request, callParent, source) => {
             sampling: { thinking: true },
             maxOutputTokens: request.max_output_tokens,
         }, request.prompt, {
-            client: {
-                keepsReasoning: client.keepsReasoning,
-                async *stream(modelRequest, signal) {
-                    if (dispatchRequested) throw streamFailure(null);
-                    for await (const chunk of client.stream({
-                        ...modelRequest,
-                        responseFormat: { name: "IntentProposals", schema: request.schema },
-                    }, signal)) {
-                        if (chunk.type === "text") {
-                            bytes += Buffer.byteLength(chunk.text, "utf8");
-                            if (bytes > MAX_REPLY_BYTES) throw fail("provider_response_too_large");
-                        } else if (chunk.type === "finish" && chunk.reason === "stop") {
-                            usage = chunk.usage;
-                        }
-                        yield chunk;
-                    }
-                },
-            },
+            client: { keepsReasoning: client.keepsReasoning, stream: structuredStream },
             registry: new ToolRegistry([]),
             emit() {},
             signal: timeout,
@@ -136,25 +136,19 @@ await runBridge(async (request, callParent, source) => {
             !outcome.answer || usage === undefined) throw streamFailure(outcome.error?.kind);
         return { text: outcome.answer, usage };
     }
-    for await (const chunk of client.stream({
+    for await (const chunk of structuredStream({
         system: request.system,
         messages: [{ role: "user", text: request.prompt }],
         tools: [],
         sampling: { thinking: true },
         maxOutputTokens: request.max_output_tokens,
-        responseFormat: { name: "IntentProposals", schema: request.schema },
     }, timeout)) {
-        if (usage !== undefined) throw fail("provider_incomplete_stream");
         if (chunk.type === "text") {
-            bytes += Buffer.byteLength(chunk.text, "utf8");
-            if (bytes > MAX_REPLY_BYTES) throw fail("provider_response_too_large");
             text += chunk.text;
-        } else if (chunk.type === "finish" && chunk.reason === "stop") {
-            usage = chunk.usage;
-        } else if (chunk.type === "finish" && chunk.reason === "length") {
-            throw fail("provider_output_limit");
-        } else if (chunk.type === "finish" && chunk.reason === "content-filter") {
-            throw fail("provider_output_filtered");
+        } else if (chunk.type === "finish") {
+            if (chunk.reason === "length") throw fail("provider_output_limit");
+            if (chunk.reason === "content-filter") throw fail("provider_output_filtered");
+            if (chunk.reason !== "stop") throw streamFailure(null);
         } else if (chunk.type !== "reasoning") {
             throw streamFailure(chunk.type === "error" ? chunk.error?.kind : null);
         }

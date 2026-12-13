@@ -48,7 +48,9 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 	reconciliation.Go(func() {
 		observeShadowExits(reconcileCtx, getenv, accountDSN)
 	})
-	for waitForResearchWindow(ctx) {
+	// Startup can become ready outside market hours. Each trade still starts
+	// only at a research occurrence allowed by the market calendar.
+	for ctx.Err() == nil {
 		startup, cancel := context.WithTimeout(ctx, time.Minute)
 		err := scheduled(startup, getenv, accountDSN, executionDSN, true, nil, report)
 		cancel()
@@ -60,6 +62,9 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 		}
 		slog.Error("scheduled Jupiter preflight failed", "error", err)
 		report(ctx, "startup_preflight_failed", alertSlot(time.Now()))
+		if !waitForResearchWindow(ctx) {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil

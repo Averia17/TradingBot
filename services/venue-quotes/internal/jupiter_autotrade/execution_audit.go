@@ -98,21 +98,12 @@ func (store *Postgres) ExecutionAudit(ctx context.Context, owner string, before 
 }
 
 func attachExecutionAudit(row *ExecutionAuditRow, candidate executionAuditCandidate, evidence jupiter_execution.AuditEvidence) {
-	if *candidate.signature != evidence.Signature || candidate.reservationID != evidence.ReservationID ||
-		evidence.Expectation == nil || evidence.Expectation.InputAmount != candidate.raw ||
-		!auditRouteMatches(row.Side, *evidence.Expectation) {
+	trade := Trade{ReservationID: candidate.reservationID, Side: row.Side, RawAmount: candidate.raw, AssetMint: candidate.assetMint}
+	if !matchesExecutionEvidence(trade, *candidate.signature, evidence) {
 		row.ProofStatus = "identity_mismatch"
 		return
 	}
 	expect := evidence.Expectation
-	mint := expect.OutputMint
-	if row.Side == "SELL" {
-		mint = expect.InputMint
-	}
-	if candidate.assetMint != "" && candidate.assetMint != mint {
-		row.ProofStatus = "identity_mismatch"
-		return
-	}
 	row.InputMint, row.OutputMint, row.SignedMinOut = expect.InputMint, expect.OutputMint, expect.MinimumOutputAmount
 	row.ClaimedAt = &evidence.ClaimedAt
 	switch {
@@ -133,13 +124,22 @@ func attachExecutionAudit(row *ExecutionAuditRow, candidate executionAuditCandid
 	}
 }
 
-func auditRouteMatches(side string, proof solana_balance.SettlementExpectation) bool {
-	if side == "BUY" {
-		return proof.InputMint == USDCMint && proof.InputDecimals == 6 &&
-			solana_balance.IsXStockMint(proof.OutputMint) && proof.OutputDecimals == 8
+func matchesExecutionEvidence(trade Trade, signature string, evidence jupiter_execution.AuditEvidence) bool {
+	proof := evidence.Expectation
+	if signature != evidence.Signature || trade.ReservationID != evidence.ReservationID ||
+		proof == nil || trade.RawAmount != proof.InputAmount {
+		return false
 	}
-	return side == "SELL" && solana_balance.IsXStockMint(proof.InputMint) && proof.InputDecimals == 8 &&
-		proof.OutputMint == USDCMint && proof.OutputDecimals == 6
+	switch trade.Side {
+	case "BUY":
+		return proof.InputMint == USDCMint && proof.InputDecimals == 6 && proof.OutputDecimals == 8 &&
+			solana_balance.IsXStockMint(proof.OutputMint) && (trade.AssetMint == "" || trade.AssetMint == proof.OutputMint)
+	case "SELL":
+		return proof.OutputMint == USDCMint && proof.OutputDecimals == 6 && proof.InputDecimals == 8 &&
+			solana_balance.IsXStockMint(proof.InputMint) && (trade.AssetMint == "" || trade.AssetMint == proof.InputMint)
+	default:
+		return false
+	}
 }
 
 func auditIndicativeQuote(candidate executionAuditCandidate, proof solana_balance.SettlementExpectation, claimed time.Time) (*quotes.Observation, string) {
@@ -167,12 +167,10 @@ func auditIndicativeQuote(candidate executionAuditCandidate, proof solana_balanc
 		if candidate.row.Side == "SELL" {
 			side = pair.Sell
 		}
-		quote := side.Quote
-		if side.Status != "available" || quote == nil || quote.Network != quotes.SolanaMainnet ||
-			quote.InputMint != proof.InputMint || quote.OutputMint != proof.OutputMint {
+		if !matchesAuditPair(side, proof) {
 			continue
 		}
-		if quote.InAmount != proof.InputAmount {
+		if side.Quote.InAmount != proof.InputAmount {
 			status = "size_mismatch"
 			continue
 		}
@@ -182,11 +180,10 @@ func auditIndicativeQuote(candidate executionAuditCandidate, proof solana_balanc
 }
 
 func checkAuditQuote(side shadowQuote, proof solana_balance.SettlementExpectation, completed, claimed time.Time) (*quotes.Observation, string) {
-	quote := side.Quote
-	if side.Status != "available" || quote == nil || quote.Network != quotes.SolanaMainnet ||
-		quote.InputMint != proof.InputMint || quote.OutputMint != proof.OutputMint {
+	if !matchesAuditPair(side, proof) {
 		return nil, "quote_unavailable"
 	}
+	quote := side.Quote
 	if quote.InAmount != proof.InputAmount {
 		return nil, "size_mismatch"
 	}
@@ -202,4 +199,10 @@ func checkAuditQuote(side shadowQuote, proof solana_balance.SettlementExpectatio
 		return nil, "quote_stale_at_submission_claim"
 	}
 	return quote, "matched_indicative"
+}
+
+func matchesAuditPair(side shadowQuote, proof solana_balance.SettlementExpectation) bool {
+	quote := side.Quote
+	return side.Status == "available" && quote != nil && quote.Network == quotes.SolanaMainnet &&
+		quote.InputMint == proof.InputMint && quote.OutputMint == proof.OutputMint
 }

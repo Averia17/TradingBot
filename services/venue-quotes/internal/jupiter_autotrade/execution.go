@@ -240,18 +240,19 @@ func (e *Execution) prepareReservation(ctx context.Context, trade Trade, approve
 	if err != nil {
 		return rejected("could not refresh the finalized wallet before reservation")
 	}
-	wallet, err := WalletFromSnapshot(snapshot)
-	if len(e.scope) > 0 {
-		if trade.AssetMint == "" {
-			wallet, err = SelectWallet(snapshot, e.scope, trade.Slot)
-		} else {
-			wallet, err = PortfolioWallet(snapshot, e.scope)
-			if err == nil {
-				var known bool
-				wallet, known = wallet.forAsset(trade.AssetMint)
-				if !known {
-					return rejected("the selected asset conflicts with the current portfolio")
-				}
+	var wallet Wallet
+	switch {
+	case len(e.scope) == 0:
+		wallet, err = WalletFromSnapshot(snapshot)
+	case trade.AssetMint == "":
+		wallet, err = SelectWallet(snapshot, e.scope, trade.Slot)
+	default:
+		wallet, err = PortfolioWallet(snapshot, e.scope)
+		if err == nil {
+			var known bool
+			wallet, known = wallet.forAsset(trade.AssetMint)
+			if !known {
+				return rejected("the selected asset conflicts with the current portfolio")
 			}
 		}
 	}

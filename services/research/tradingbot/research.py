@@ -49,6 +49,19 @@ _SWING_EARLY_ENTRY = (
     "return over the stated horizon, and cited evidence. If the evidence cannot support those fields, "
     "return HOLD. Never invent confirmation, costs, or an estimate merely to qualify."
 )
+_JUPITER_PORTFOLIO = (
+    "\nCompare the full set of eligible instruments and the option of keeping cash. "
+    "Choose at most one non-HOLD intent for the whole account. If a position exists, review that "
+    "position or hold. Opening another position requires the account to already be flat. "
+    "Choose the holding horizon and thesis review conditions from the evidence. "
+    "Set horizon.review_after_hours to the wait until the next review for a new or remaining "
+    "position (BUY, ADD, REDUCE, or HOLD on an open position). Use null for cash and full exits."
+)
+_STRATEGY_GUIDANCE = {
+    "swing_3d_v1": _SWING_PROFILE,
+    "swing_3d_early_entry_v1": _SWING_PROFILE + _SWING_EARLY_ENTRY,
+    JUPITER_PORTFOLIO_PROFILE: _JUPITER_PORTFOLIO,
+}
 _ADD_ONLY_CASH_RESERVE = (
     "\nHonor the owner-supplied add_only_cash_reserve limits. The reserve target is the stated basis "
     "points of current snapshot equity. The total BUY notional across this batch may use only "
@@ -144,17 +157,7 @@ def create_decisions(
                 "never hold just to recover entry price. No tools, keys, token selection or execution. "
                 "Use evidence timestamps and coverage as supplied; intraday PIT is not independently verified. "
                 "Real executable quotes are unavailable: do not claim cost-adjusted alpha or fills."
-            ) + (
-                "\nCompare the full set of eligible instruments and the option of keeping cash. "
-                "Choose at most one non-HOLD intent for the whole account. If a position exists, review that "
-                "position or hold. Opening another position requires the account to already be flat. "
-                "Choose the holding horizon and thesis review conditions from the evidence. "
-                "Set horizon.review_after_hours to the wait until the next review for a new or remaining "
-                "position (BUY, ADD, REDUCE, or HOLD on an open position). Use null for cash and full exits."
-                if strategy_profile == JUPITER_PORTFOLIO_PROFILE else
-                _SWING_PROFILE if strategy_profile is not None else ""
-            )
-            + (_SWING_EARLY_ENTRY if strategy_profile == "swing_3d_early_entry_v1" else "")
+            ) + _STRATEGY_GUIDANCE.get(strategy_profile or "", "")
             + (_ADD_ONLY_CASH_RESERVE if cash_limits is not None else "")
             + (_RUSSIAN_BRIEF if russian_brief else "")
             + (_ARCHIVED_MARKET_CONTEXT if market_context is not None else ""),

@@ -43,7 +43,11 @@ func TestLocalSolanaScheduledNVDAxBuildRPCRoundTrip(t *testing.T) {
 	}
 	t.Cleanup(chain.CloseIdleConnections)
 	readWallet := func(ctx context.Context) (jupiter_autotrade.Wallet, error) {
-		return jupiter_autotrade.ReadWallet(ctx, chain)
+		snapshot, err := chain.Balances(ctx, true)
+		if err != nil {
+			return jupiter_autotrade.Wallet{}, err
+		}
+		return jupiter_autotrade.WalletFromSnapshot(snapshot)
 	}
 	upstream := newNVDAxJupiterFixture(runtime, owner)
 	upstream.routeInstructionFormat = jupiter_verify.NVDAxRouteV2Format

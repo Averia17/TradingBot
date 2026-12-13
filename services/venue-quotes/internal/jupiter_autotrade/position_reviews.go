@@ -58,9 +58,7 @@ func (reviews *positionReviews) due(ctx context.Context, wallet Wallet, now time
 		return false, err
 	}
 	proof, expect := evidence.Settlement, evidence.Expectation
-	if proof == nil || expect == nil || evidence.Signature != latest.Signature ||
-		evidence.ReservationID != latest.ReservationID || expect.InputAmount != latest.RawAmount ||
-		!auditRouteMatches(latest.Side, *expect) {
+	if proof == nil || !matchesExecutionEvidence(latest.Trade, latest.Signature, evidence) {
 		return true, nil
 	}
 	before, _ := strconv.ParseUint(latest.PositionBeforeRaw, 10, 64)
