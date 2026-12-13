@@ -37,7 +37,10 @@ MoneyText = Annotated[str, msgspec.Meta(pattern=r"^(0|[1-9][0-9]{0,9})(\.[0-9]{1
 Ticker = Annotated[str, msgspec.Meta(pattern=r"^[A-Z][A-Z0-9.]{0,11}$")]
 IntentID = Annotated[str, msgspec.Meta(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")]
 Timestamp = Annotated[datetime, msgspec.Meta(tz=True)]
-Shares = Annotated[int, msgspec.Meta(ge=1, le=1_000_000)]
+MAX_REPLAY_SHARES = int(QUANTITY_MAX)
+MAX_SPLIT_COMPONENT = 1_000_000
+Shares = Annotated[int, msgspec.Meta(ge=1, le=MAX_REPLAY_SHARES)]
+SplitShares = Annotated[int, msgspec.Meta(ge=1, le=MAX_SPLIT_COMPONENT)]
 _FRACTIONAL_SECONDS = re.compile(r"\.([0-9]+)")
 
 
@@ -74,8 +77,8 @@ class StockSplit(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     symbol: Ticker
     available_at: Timestamp
     effective_at: Timestamp
-    new_shares: Shares
-    old_shares: Shares
+    new_shares: SplitShares
+    old_shares: SplitShares
 
 
 class ExecutionWindow(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -310,8 +313,8 @@ def _validate_splits(replay: Replay, symbols: set[str]) -> None:
             raise ValueError("Stock split requires a unique action ID, time and quoted symbol")
         if (
             available > effective
-            or not 1 <= action.new_shares <= 1_000_000
-            or not 1 <= action.old_shares <= 1_000_000
+            or not 1 <= action.new_shares <= MAX_SPLIT_COMPONENT
+            or not 1 <= action.old_shares <= MAX_SPLIT_COMPONENT
             or action.new_shares == action.old_shares
         ):
             raise ValueError("Stock split requires a known effective time and a valid share ratio")
@@ -352,6 +355,10 @@ def _whole_shares(value: Fraction) -> int:
     if value.denominator != 1:
         raise ValueError("Stock split cannot be represented in whole shares on the native grid")
     return value.numerator
+
+
+def _affordable_shares(cash_cents: int, ask_cents: int, commission_bps: int) -> int:
+    return max(0, cash_cents) * 10_000 // (ask_cents * (10_000 + commission_bps))
 
 
 def _native_quantity(raw_quantity: int, factor: Fraction) -> Quantity:

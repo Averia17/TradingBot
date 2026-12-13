@@ -132,7 +132,7 @@ func TestPortfolioRefreshNotifications(t *testing.T) {
 	const feed = path + "/notifications"
 	env, createTopic := portfolioDispatchBroker(t)
 	createTopic()
-	start := portfolioRefreshFixture(t, false, env...)
+	start := portfolioRefreshFixture(t, false, append(env, "TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST=NVDA=nvidia,TSLA=tesla")...)
 	api := start()
 	unauthenticated := api
 	unauthenticated.token = ""
@@ -205,7 +205,7 @@ func TestPortfolioRefreshNotifications(t *testing.T) {
 	}
 	d := event.Details
 	snapshotAt, _ := time.Parse(time.RFC3339Nano, claimed.Request["portfolio"].(map[string]any)["as_of"].(string))
-	if d == nil || !slices.Equal(d.Symbols, []string{"NVDA"}) || d.PolicyVersion != "fixture-v1" ||
+	if d == nil || !slices.Equal(d.Symbols, []string{"NVDA", "TSLA"}) || d.PolicyVersion != "fixture-v1" ||
 		!d.SnapshotAt.Equal(snapshotAt) || d.MarketAsOf.IsZero() || d.MarketAsOf.After(d.SnapshotAt) ||
 		d.StartedAt.Before(beforeClaim.Add(-time.Second)) || d.StartedAt.After(afterClaim.Add(time.Second)) {
 		t.Fatalf("unexpected analysis details %+v", d)
@@ -233,13 +233,27 @@ func TestPortfolioRefreshNotifications(t *testing.T) {
 		t.Fatalf("unexpected completion event %+v", completed)
 	}
 	report := api.request(t, http.MethodGet, path+"/"+completed.JobID, nil, 200)
-	if !strings.Contains(string(report.body), "NVDA · HOLD") || !strings.Contains(string(report.body), "Ожидаемая отчётность Yahoo") {
-		t.Fatalf("completed job report missing decision: %s", report.body)
+	assertBrief := func(body []byte) {
+		t.Helper()
+		if !strings.Contains(string(body), "Ожидаемая отчётность Yahoo") {
+			t.Fatalf("full report missing estimated earnings: %s", body)
+		}
+		var payload struct {
+			Sections []struct{ Title, Text string }
+		}
+		if err := json.Unmarshal(body, &payload); err != nil || len(payload.Sections) == 0 {
+			t.Fatalf("missing report sections: %s (%v)", body, err)
+		}
+		brief := payload.Sections[0]
+		buy, hold := strings.Index(brief.Text, "🟢 TSLA · BUY"), strings.Index(brief.Text, "NVDA · HOLD")
+		if brief.Title != "Краткий анализ" || buy < 0 || hold <= buy || !strings.Contains(brief.Text, "Условие входа подтверждено.") {
+			t.Fatalf("unexpected brief: %+v", brief)
+		}
 	}
+	completedReport := decode[struct{ Report json.RawMessage }](t, report.body)
+	assertBrief(completedReport.Report)
 	saved := restarted.request(t, http.MethodGet, trading_api.PortfolioResearchPath, nil, 200)
-	if !strings.Contains(string(saved.body), "NVDA · HOLD") {
-		t.Fatalf("saved portfolio report missing decision after restart: %s", saved.body)
-	}
+	assertBrief(saved.body)
 	restarted.request(t, http.MethodPost, fmt.Sprintf("%s/%d/ack", feed, completed.ID), nil, 204)
 	api.request(t, http.MethodGet, feed, nil, 204)
 }
@@ -388,17 +402,25 @@ func completePortfolioRefresh(t *testing.T, worker endpoint, lease jobLease, req
 			now.AddDate(0, 0, 7).Format(time.DateOnly)),
 		"fundamentals_report": "Fixture fundamentals", "news_report": "Fixture news",
 	}
-	result["reports"] = object{"NVDA": reports}
-	hashes := make(map[string]string, len(reports))
-	for field, text := range reports {
-		hashes["NVDA:"+field] = fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+	result["reports"] = object{"NVDA": reports, "TSLA": reports}
+	hashes := make(map[string]string, 2*len(reports))
+	for _, symbol := range []string{"NVDA", "TSLA"} {
+		for field, text := range reports {
+			hashes[symbol+":"+field] = fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
+		}
 	}
 	batch["evidence_hashes"] = hashes
-	batch["intents"] = batch["intents"].([]any)[1:]
+	intents := batch["intents"].([]any)
+	buy := intents[0].(object)
+	buy["action"], buy["notional_usd"] = "BUY", "20"
+	buy["confidence"], buy["expected_return_pct"] = 0.6, 2
+	buy["horizon"] = object{"min_hours": 24, "max_hours": 72, "review_after_hours": 48}
+	buy["thesis"] = []string{"Условие входа подтверждено."}
+	batch["intents"] = []any{intents[1], buy}
 	result["metadata"] = object{
 		"source_mode": "prepared_archive_research", "alpha_measured": false, "intraday_pit_verified": false,
 		"llm_calls": 1, "input_tokens": 0, "output_tokens": 0, "missing_usage_calls": 1, "usd_cost": nil,
-		"portfolio_trade_risk": object{"status": "no_proposed_trade"},
+		"portfolio_trade_risk": object{"status": "insufficient_shared_history"},
 		"provenance": object{
 			"job_id": lease.JobID, "attempt": lease.Attempt, "policy_version": request["policy_version"],
 			"data_manifest": request["data_manifest"], "identity_registry": request["identity_registry"],

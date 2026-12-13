@@ -55,6 +55,7 @@ type telegramButton struct {
 	Text         string `json:"text"`
 	CallbackData string `json:"callback_data,omitempty"`
 	URL          string `json:"url,omitempty"`
+	Style        string `json:"style,omitempty"`
 }
 
 type telegramKeyboard struct {
@@ -62,22 +63,26 @@ type telegramKeyboard struct {
 }
 
 func (t *Telegram) sendMessage(ctx context.Context, message string, keyboard *telegramKeyboard) error {
+	if keyboard == nil {
+		return t.sendMessageWithPreview(ctx, message, nil, false)
+	}
 	return t.sendMessageWithPreview(ctx, message, keyboard, false)
 }
 
-func (t *Telegram) sendMessageWithPreview(ctx context.Context, message string, keyboard *telegramKeyboard, disablePreview bool) error {
-	type previewOptions struct {
-		IsDisabled bool `json:"is_disabled"`
-	}
-	var preview *previewOptions
+type telegramPreviewOptions struct {
+	IsDisabled bool `json:"is_disabled"`
+}
+
+func (t *Telegram) sendMessageWithPreview(ctx context.Context, message string, keyboard any, disablePreview bool) error {
+	var preview *telegramPreviewOptions
 	if disablePreview {
-		preview = &previewOptions{IsDisabled: true}
+		preview = &telegramPreviewOptions{IsDisabled: true}
 	}
 	payload, err := json.Marshal(struct {
-		ChatID   int64             `json:"chat_id"`
-		Text     string            `json:"text"`
-		Keyboard *telegramKeyboard `json:"reply_markup,omitempty"`
-		Preview  *previewOptions   `json:"link_preview_options,omitempty"`
+		ChatID   int64                   `json:"chat_id"`
+		Text     string                  `json:"text"`
+		Keyboard any                     `json:"reply_markup,omitempty"`
+		Preview  *telegramPreviewOptions `json:"link_preview_options,omitempty"`
 	}{t.chatID, message, keyboard, preview})
 	if err != nil {
 		return fmt.Errorf("encode Telegram request: %w", err)
@@ -148,6 +153,23 @@ func (t *Telegram) commandRequest(ctx context.Context, method string, value any,
 		return err
 	}
 	defer response.Body.Close()
+	if method == "editMessageText" && response.StatusCode == http.StatusBadRequest {
+		var failure struct {
+			OK          *bool  `json:"ok"`
+			Code        int    `json:"error_code"`
+			Description string `json:"description"`
+		}
+		body, err := readBoundedBody(response.Body, limit)
+		if err == nil && json.Unmarshal(body, &failure) == nil && failure.OK != nil && !*failure.OK && failure.Code == http.StatusBadRequest {
+			switch {
+			case strings.HasPrefix(failure.Description, "Bad Request: message is not modified"):
+				return errMessageUnchanged
+			case failure.Description == "Bad Request: message to edit not found",
+				failure.Description == "Bad Request: message can't be edited":
+				return errMessageNotEditable
+			}
+		}
+	}
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("Telegram command request failed (HTTP %d)", response.StatusCode)
 	}

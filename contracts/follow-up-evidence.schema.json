@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Single-symbol follow-up evidence capture request 1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source", "symbol", "security_id", "after", "base_archive_sha256"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "source": {"enum": ["session_close", "sec_earnings"]},
+    "symbol": {"type": "string", "pattern": "^[A-Z][A-Z0-9.\\-]{0,15}$"},
+    "security_id": {"$ref": "research-job.schema.json#/$defs/Identifier"},
+    "after": {"type": "string", "format": "date-time"},
+    "base_archive_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

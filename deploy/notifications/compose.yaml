@@ -51,8 +51,25 @@ services:
         condition: service_healthy
     networks: [events]
 
+  notification-postgres:
+    image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    environment:
+      POSTGRES_DB: notification_delivery
+      POSTGRES_USER: notification_delivery
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - notification-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, notification_delivery, -d, notification_delivery]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    networks: [notification-db]
+    restart: ${TRADINGBOT_DESKTOP_RESTART_POLICY:-unless-stopped}
+
   notifications:
     image: tradingbot-notifications:local
+    stop_grace_period: 25s
     build:
       <<: *build
       context: ../../services/notifications
@@ -65,6 +82,7 @@ services:
     environment:
       <<: *kafka-environment
       TRADINGBOT_NOTIFICATION_GROUP: ${TRADINGBOT_NOTIFICATION_GROUP:-tradingbot-paper-telegram-v1}
+      TRADINGBOT_NOTIFICATION_DATABASE_URL: postgresql://notification_delivery@notification-postgres:5432/notification_delivery?sslmode=disable
       TRADINGBOT_TELEGRAM_OWNER_USER_ID: ${TRADINGBOT_TELEGRAM_OWNER_USER_ID:-}
       TRADINGBOT_TELEGRAM_PHANTOM_REVIEW_URL: ${TRADINGBOT_TELEGRAM_PHANTOM_REVIEW_URL:-}
     secrets:
@@ -79,7 +97,9 @@ services:
     depends_on:
       kafka-init:
         condition: service_completed_successfully
-    networks: [events]
+      notification-postgres:
+        condition: service_healthy
+    networks: [events, notification-db]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
 
@@ -91,6 +111,9 @@ secrets:
 
 networks:
   events: {}
+  notification-db:
+    internal: true
 
 volumes:
   kafka-data: {}
+  notification-data: {}

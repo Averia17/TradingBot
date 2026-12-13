@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 var researchCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -81,11 +83,12 @@ type researchIntent struct {
 		Max         int  `json:"max_hours"`
 		ReviewHours *int `json:"review_after_hours,omitempty"`
 	} `json:"horizon"`
-	Thesis       []string `json:"thesis"`
-	Invalidation []string `json:"invalidation_conditions"`
-	Evidence     []string `json:"evidence_ids"`
-	CostBPS      *int     `json:"max_execution_cost_bps"`
-	ID           string   `json:"decision_id"`
+	Thesis       []string      `json:"thesis"`
+	Invalidation []string      `json:"invalidation_conditions"`
+	Evidence     []string      `json:"evidence_ids"`
+	CostBPS      *int          `json:"max_execution_cost_bps"`
+	FollowUp     *FollowUpPlan `json:"follow_up,omitempty"`
+	ID           string        `json:"decision_id"`
 }
 
 func checkResearchResult(job ResearchJob, created time.Time, receipt researchResultReceipt, now time.Time, maxAge time.Duration) (ResearchPoll, error) {
@@ -112,7 +115,9 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 	portfolio := job.Request.StrategyProfile == portfolioStrategy
 	for _, candidate := range batch.Intents {
 		if _, requested := receipt.Result.Reports[candidate.Symbol]; !requested || seen[candidate.Symbol] ||
-			ids[candidate.ID] || !checkedResearchIntent(candidate, batch.Evidence, !portfolio) {
+			ids[candidate.ID] || !checkedResearchIntent(candidate, batch.Evidence, !portfolio) ||
+			candidate.FollowUp != nil && (!portfolio || job.Request.FollowUpObservation != nil ||
+				candidate.Action == "SELL" || !candidate.FollowUp.valid()) {
 			return ResearchPoll{}, ErrResearchResultInvalid
 		}
 		seen[candidate.Symbol], ids[candidate.ID] = true, true
@@ -153,7 +158,8 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 			*receipt.Result.Metadata.MissingUsage}}
 	for _, candidate := range batch.Intents {
 		decision := ResearchDecision{Symbol: candidate.Symbol, ID: candidate.ID, Action: candidate.Action,
-			MinHours: candidate.Horizon.Min, MaxHours: candidate.Horizon.Max}
+			MinHours: candidate.Horizon.Min, MaxHours: candidate.Horizon.Max,
+			Summary: candidate.Thesis[0], Invalidation: candidate.Invalidation, FollowUp: candidate.FollowUp}
 		if expected := strings.TrimSpace(string(candidate.Expected)); expected != "null" {
 			decision.ExpectedReturnPct = expected
 		}
@@ -284,8 +290,11 @@ func researchInputAmount(job ResearchJob, action string, notional *big.Rat) (uin
 		}
 		usdcUSD, rateOK := parseResearchPrice(job.USDCUSD)
 		cash, cashOK := parseResearchAmount(job.Request.Portfolio.Cash)
+		reserved, reservedOK := parseResearchAmount(job.Request.Portfolio.ReservedCash)
+		available, availableOK := solana_balance.UnreservedAmount(job.USDC, job.ReservedUSDC)
 		cap, capOK := parseResearchAmount(job.Request.Portfolio.MaxPositionPct)
-		if !rateOK || !cashOK || !capOK || (action == "BUY") != (job.NVDAx == 0) {
+		if !rateOK || !cashOK || !reservedOK || !availableOK || !capOK || (action == "BUY") != (job.NVDAx == 0) ||
+			notional.Cmp(new(big.Rat).Sub(cash, reserved)) > 0 {
 			return 0, ErrResearchResultInvalid
 		}
 		exposure := new(big.Rat)
@@ -301,7 +310,7 @@ func researchInputAmount(job ResearchJob, action string, notional *big.Rat) (uin
 			return 0, ErrResearchResultInvalid
 		}
 		raw := researchFloorRaw(new(big.Rat).Quo(notional, usdcUSD), 6)
-		if raw.Sign() <= 0 || !raw.IsUint64() || raw.Uint64() > job.USDC-job.ReservedUSDC {
+		if raw.Sign() <= 0 || !raw.IsUint64() || raw.Uint64() > available {
 			return 0, ErrResearchResultInvalid
 		}
 		return raw.Uint64(), nil

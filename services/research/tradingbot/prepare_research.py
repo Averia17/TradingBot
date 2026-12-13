@@ -2,11 +2,10 @@
 
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
 
 from pydantic import TypeAdapter
 
-from tradingbot.contracts import PortfolioSnapshot, Symbol
+from tradingbot.contracts import Symbol
 from tradingbot.market_capture import capture_market
 from tradingbot.snapshots import ArchiveRecord, load_snapshot
 
@@ -14,13 +13,12 @@ _SYMBOLS = TypeAdapter(list[Symbol])
 
 
 def prepare(
-    symbols: list[str], sources: list[tuple[Path, str]], cash_usd: str
-) -> tuple[PortfolioSnapshot, dict]:
+    symbols: list[str], sources: list[tuple[Path, str]]
+) -> tuple[datetime, dict]:
     symbols = _SYMBOLS.validate_python(symbols)
     if not symbols or len(set(symbols)) != len(symbols):
         raise ValueError("prepare requires unique research symbols")
     started = datetime.now(UTC)
-    book = PortfolioSnapshot(snapshot_id=uuid4(), as_of=started, cash_usd=cash_usd)
     issuer: dict[tuple, ArchiveRecord] = {}
     for path, digest in sources:
         snapshot = load_snapshot(
@@ -44,10 +42,10 @@ def prepare(
     records = list(issuer.values())
     for symbol in symbols:
         records.extend(capture_market(symbol))
-    book = book.model_copy(update={"as_of": datetime.now(UTC)})
-    if any(item.ingested_at > book.as_of for item in records):
-        raise ValueError("record receipt is later than the portfolio cutoff")
-    return book, {
+    captured_at = datetime.now(UTC)
+    if any(item.ingested_at > captured_at for item in records):
+        raise ValueError("record receipt is later than the archive capture time")
+    return captured_at, {
         "schema_version": "0.1",
         "source_mode": "local_archive",
         "records": [

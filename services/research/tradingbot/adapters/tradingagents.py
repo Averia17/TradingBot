@@ -323,7 +323,10 @@ class TradingAgentsRuntime:
                 {
                     "system": prompt[0]["content"],
                     "prompt": prompt[1]["content"],
-                    "schema": schema.model_json_schema(mode="serialization"),
+                    "schema": (
+                        schema.model_response_schema() if schema is IntentProposals
+                        else schema.model_json_schema(mode="serialization")
+                    ),
                     "schema_name": schema.__name__,
                 },
             )

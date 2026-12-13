@@ -63,3 +63,16 @@ func TestNextXStocksResearchRun(t *testing.T) {
 		})
 	}
 }
+
+func TestXStocksResearchSlotsUseThePortfolioInterval(t *testing.T) {
+	at := marketTime(t, "2026-12-08T15:00:00Z")
+	first := jupiter_autotrade.NextXStocksResearchRun(at)
+	next := jupiter_autotrade.NextXStocksResearchRun(first)
+	interval := jupiter_autotrade.XStocksResearchInterval
+	if next.Sub(first) != interval {
+		t.Fatalf("next portfolio run = %s after the previous run, want %s", next.Sub(first), interval)
+	}
+	if jupiter_autotrade.XStocksResearchSlot(next).Sub(jupiter_autotrade.XStocksResearchSlot(first)) != interval {
+		t.Fatal("consecutive runs must occupy different portfolio slots")
+	}
+}

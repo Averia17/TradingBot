@@ -60,9 +60,11 @@ func run(ctx context.Context) error {
 	}
 	owner := strings.TrimSpace(os.Getenv("TRADINGBOT_TELEGRAM_OWNER_USER_ID"))
 	enableCommands := owner != "" || analyticsURL != "" || researchURL != "" || phantomReview != "" || healthTargets != "" || tradingURL != ""
-	if !enableCommands && !enableAlerts {
-		return notifications.Consume(ctx, kafkaConfig.Brokers, kafkaConfig.Topic, group, telegram.Send)
+	receipts, err := notifications.OpenDeliveryReceipts(ctx, os.Getenv("TRADINGBOT_NOTIFICATION_DATABASE_URL"), telegram)
+	if err != nil {
+		return err
 	}
+	defer receipts.Close()
 	consumers := []string{kafkaConfig.Topic}
 	if enableAlerts && kafkaConfig.Topic != notifications.AlertTopic {
 		consumers = append(consumers, notifications.AlertTopic)
@@ -84,7 +86,7 @@ func run(ctx context.Context) error {
 			}
 		}
 		if refreshToken != "" {
-			if err := commands.ConfigureResearchRefresh(refreshToken); err != nil {
+			if err := commands.ConfigureResearchRefresh(refreshToken, receipts); err != nil {
 				return err
 			}
 		}
@@ -102,12 +104,12 @@ func run(ctx context.Context) error {
 	}
 	for _, topic := range consumers {
 		consumerGroup := group
-		if topic == notifications.AlertTopic {
+		if topic == notifications.AlertTopic && (enableCommands || enableAlerts) {
 			consumerGroup += "-alerts"
 		}
 		workers.Go(func() {
 			for ctx.Err() == nil {
-				err := notifications.Consume(ctx, kafkaConfig.Brokers, topic, consumerGroup, telegram.Send)
+				err := notifications.Consume(ctx, kafkaConfig.Brokers, topic, consumerGroup, receipts, telegram.Send)
 				if ctx.Err() != nil {
 					return
 				}

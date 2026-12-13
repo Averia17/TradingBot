@@ -16,7 +16,10 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string, m
 	switch command {
 	case "/help", "/start":
 		if len(args) == 0 {
-			return c.sendHelp(ctx)
+			return c.sendHelp(ctx, 0)
+		}
+		if command == "/help" && len(args) == 1 && args[0] == "commands" {
+			return c.sendCommandReference(ctx, 0)
 		}
 	case "/portfolio":
 		return c.handlePortfolioCommand(ctx, args)
@@ -25,6 +28,10 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string, m
 	case "/research":
 		if c.research != nil {
 			return c.handleResearchCommand(ctx, args, messageID)
+		}
+	case "/research_report":
+		if c.research != nil && len(args) == 0 {
+			return c.sendResearch(ctx, 0)
 		}
 	case "/papers":
 		if c.refreshEnabled() {
@@ -36,11 +43,14 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string, m
 		}
 	case "/health", "/healthcheck":
 		if len(args) == 0 {
-			return c.sendHealth(ctx)
+			return c.sendHealth(ctx, 0, false)
+		}
+		if len(args) == 1 && args[0] == "details" {
+			return c.sendHealth(ctx, 0, true)
 		}
 	case "/trade":
 		if c.phantomReview != "" && len(args) == 0 {
-			return c.sendPhantomReview(ctx)
+			return c.sendTradingScreen(ctx, 0)
 		}
 		if c.trading != nil {
 			return c.handleTradingCommand(ctx, args)
@@ -52,42 +62,39 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string, m
 func (c *PortfolioCommands) handleResearchCommand(ctx context.Context, args []string, messageID int64) error {
 	switch {
 	case len(args) == 1 && args[0] == "report":
-		return c.sendResearch(ctx)
+		return c.sendResearch(ctx, 0)
 	case len(args) != 0:
 		return c.telegram.Send(ctx, c.researchHelp())
 	case !c.refreshEnabled():
-		return c.sendResearch(ctx)
+		return c.sendResearch(ctx, 0)
 	case messageID <= 0:
 		return errors.New("Telegram research request has no message identifier")
 	default:
-		return c.startResearch(ctx, fmt.Sprintf("message:%d", messageID))
+		return c.startResearch(ctx, 0, fmt.Sprintf("message:%d", messageID))
 	}
 }
 
 func (c *PortfolioCommands) researchHelp() string {
-	const report = "/research report — сохранённый отчёт TradingAgents"
+	const report = "/research report — сохранённый отчёт TradingAgents (также /research_report)"
 	if c.refreshEnabled() {
 		return "/research — запустить анализ TradingAgents\n" + report
 	}
-	return "/research — сохранённый отчёт TradingAgents (также /research report)"
+	return "/research — сохранённый отчёт TradingAgents (также /research report и /research_report)"
 }
 
-func (c *PortfolioCommands) sendHelp(ctx context.Context) error {
-	sections := []string{"Команды TradingBot", "/help — показать справку (также /start)"}
-	var keyboard *telegramKeyboard
+func (c *PortfolioCommands) sendCommandReference(ctx context.Context, messageID int64) error {
+	sections := []string{"Команды TradingBot", "/help — открыть меню (также /start)"}
 	if c.analytics != nil {
 		sections = append(sections, portfolioHelp+"\nТакже работают /positions и /performance [7d|30d|all].")
 	}
 	if c.research != nil {
 		sections = append(sections, c.researchHelp())
-		keyboard = &telegramKeyboard{Rows: [][]telegramButton{{c.portfolioResearchButton()}}}
 		if c.refreshEnabled() {
 			sections = append(sections, watchlistHelp+"\nТакже работают /paper_add ТИКЕР и /paper_remove ТИКЕР.")
-			keyboard.Rows = append(keyboard.Rows, []telegramButton{{Text: "Сохранённые отчёты", CallbackData: researchOpenCallback}, watchlistButton()})
 		}
 	}
 	if c.health != nil {
-		sections = append(sections, "/health — проверить состояние сервисов (также /healthcheck)")
+		sections = append(sections, "/health — проверить состояние сервисов (также /healthcheck)\n/health details — показать все проверки")
 	}
 	if c.phantomReview != "" {
 		sections = append(sections, "/trade — открыть страницу проверки сделки в Phantom")
@@ -95,5 +102,5 @@ func (c *PortfolioCommands) sendHelp(ctx context.Context) error {
 	if c.trading != nil {
 		sections = append(sections, tradingHelp)
 	}
-	return c.telegram.sendMessage(ctx, strings.Join(sections, "\n\n"), keyboard)
+	return c.showScreen(ctx, messageID, strings.Join(sections, "\n\n"), nil)
 }

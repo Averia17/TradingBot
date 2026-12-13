@@ -1,0 +1,327 @@
+package jupiter_autotrade
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/goware/pgqueue"
+	"github.com/jackc/pgx/v5"
+
+	"tradingbot/venue-quotes/internal/solana_balance"
+)
+
+var ErrFollowUpObsolete = errors.New("the follow-up no longer matches an eligible position or entry")
+
+// FollowUpTask is a single instrument check. A nonmatching price schedules the
+// next check of the same plan, without occupying a worker between observations.
+type FollowUpTask struct {
+	Owner       string          `json:"owner"`
+	ParentJobID string          `json:"parent_job_id"`
+	Symbol      string          `json:"symbol"`
+	SecurityID  string          `json:"security_id"`
+	Mint        string          `json:"mint"`
+	ExpiresAt   time.Time       `json:"expires_at"`
+	RequireHeld bool            `json:"require_held"`
+	Check       int             `json:"check"`
+	Plan        FollowUpPlan    `json:"plan"`
+	Parent      *FollowUpParent `json:"parent_decision,omitempty"`
+}
+
+func (t FollowUpTask) key() string { return t.ParentJobID + "/" + t.Mint }
+
+func (t FollowUpTask) valid() bool {
+	return solana_balance.ValidAddress(t.Owner) && researchUUIDPattern.MatchString(t.ParentJobID) &&
+		solana_balance.IsXStockMint(t.Mint) && strings.TrimSuffix(solana_balance.XStockSymbol(t.Mint), "x") == t.Symbol &&
+		researchIDPattern.MatchString(t.SecurityID) && !t.ExpiresAt.IsZero() &&
+		t.Check > 0 && t.Check <= t.Plan.MaxChecks && t.Plan.valid()
+}
+
+type researchNotice struct {
+	JobID string `json:"job_id"`
+	Brief string `json:"brief"`
+}
+
+// The job handler schedules each subsequent check from the model's plan.
+// The queue must not redeliver checks using a separate retry policy.
+var followUpJob = pgqueue.JobSpec[FollowUpTask]{
+	Queue: "jupiter_research_follow_up", PollInterval: time.Second,
+	LeaseDuration: 45 * time.Second, FinalizeBuffer: 8 * time.Second,
+	HashFn: func(t FollowUpTask) *string {
+		key := fmt.Sprintf("%s/%d", t.key(), t.Check)
+		return &key
+	},
+}
+
+var researchNoticeJob = pgqueue.JobSpec[researchNotice]{
+	Queue: "jupiter_research_notice", PollInterval: time.Second,
+	MaxRetries: 15, RetryDelay: 10 * time.Second, LeaseDuration: 30 * time.Second, FinalizeBuffer: 5 * time.Second,
+	HashFn: func(n researchNotice) *string { return &n.JobID },
+}
+
+// ScheduleResearchFollowUps commits the queue entries and their notification
+// together. Only the regular portfolio result can create a follow-up.
+func (store *Postgres) ScheduleResearchFollowUps(ctx context.Context, job ResearchJob, result ResearchPoll) error {
+	if job.Request.StrategyProfile != portfolioStrategy || job.Request.FollowUpObservation != nil ||
+		result.Status != "completed" || result.CompletedAt.IsZero() {
+		return nil
+	}
+	now := time.Now().UTC()
+	nextSlot := XStocksResearchSlot(job.Slot).Add(XStocksResearchInterval + XStocksResearchOffset)
+	expires := earlierResearchTime(nextSlot, result.CompletedAt.Add(XStocksResearchInterval))
+	tx, err := store.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer rollbackFollowUp(tx, ctx)
+	var queued []string
+	for _, decision := range result.Decisions {
+		if decision.FollowUp == nil || !decision.FollowUp.valid() || decision.Action == "SELL" {
+			continue
+		}
+		runAt := result.CompletedAt.Add(time.Duration(decision.FollowUp.DelaySeconds) * time.Second)
+		if !runAt.Before(expires) || !now.Before(expires) {
+			continue
+		}
+		if job.NVDAx != 0 && decision.Symbol != job.ExecutionSymbol {
+			continue
+		}
+		for _, binding := range job.Request.Bindings {
+			if binding.Symbol != decision.Symbol {
+				continue
+			}
+			task := FollowUpTask{Owner: job.Owner, ParentJobID: job.ID, Symbol: binding.Symbol,
+				SecurityID: binding.SecurityID, Mint: job.mintForSymbol(binding.Symbol),
+				ExpiresAt: expires, RequireHeld: job.NVDAx != 0, Check: 1, Plan: *decision.FollowUp,
+				Parent: followUpParent(job.Request.Portfolio.AsOf, decision)}
+			if !task.valid() {
+				return ErrResearchResultInvalid
+			}
+			if _, err := pgqueue.EnqueueTx(ctx, store.queue, tx, followUpJob, task,
+				pgqueue.WithRunAt(runAt), pgqueue.WithIgnoreDuplicates()); err != nil {
+				return err
+			}
+			queued = append(queued, task.Symbol)
+			break
+		}
+	}
+	notice := researchNotice{job.ID, formatResearchNotice(result, queued)}
+	if _, err := pgqueue.EnqueueTx(ctx, store.queue, tx, researchNoticeJob, notice, pgqueue.WithIgnoreDuplicates()); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func followUpParent(asOf time.Time, decision ResearchDecision) *FollowUpParent {
+	conditions := make([]string, 0, min(len(decision.Invalidation), 4))
+	for _, condition := range decision.Invalidation[:min(len(decision.Invalidation), 4)] {
+		conditions = append(conditions, followUpText(condition, 512))
+	}
+	return &FollowUpParent{DecisionID: decision.ID, Action: decision.Action, AsOf: asOf,
+		Thesis: followUpText(decision.Summary, 1024), Invalidation: conditions}
+}
+
+func followUpText(value string, limit int) string {
+	for end := range value {
+		if end >= limit-3 {
+			return value[:end] + "…"
+		}
+	}
+	return value
+}
+
+func rollbackFollowUp(tx pgx.Tx, ctx context.Context) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	_ = tx.Rollback(cleanup)
+}
+
+var noticeActionPresentation = map[string]struct {
+	priority int
+	marker   string
+}{
+	"BUY": {0, "🟢 "}, "SELL": {0, "🔴 "},
+	"ADD": {1, "🟢 "}, "REDUCE": {1, "🔴 "},
+	"HOLD": {2, ""},
+}
+
+func formatResearchNotice(result ResearchPoll, queued []string) string {
+	var brief strings.Builder
+	brief.WriteString("Краткий анализ TradingAgents")
+	decisions := slices.Clone(result.Decisions)
+	slices.SortStableFunc(decisions, func(a, b ResearchDecision) int {
+		return noticeActionPresentation[a.Action].priority - noticeActionPresentation[b.Action].priority
+	})
+	for _, decision := range decisions {
+		summary := safeResearchSummary(decision.Summary)
+		// Cap the entire message below both outbox and Telegram limits.
+		line := fmt.Sprintf("\n%s%s · %s", noticeActionPresentation[decision.Action].marker, decision.Symbol, decision.Action)
+		if summary != "" {
+			line += " — " + summary
+		}
+		if len(line) > 160 {
+			for end := range line {
+				if end >= 150 {
+					line = line[:end] + "…"
+					break
+				}
+			}
+		}
+		if brief.Len()+len(line) > 2850 {
+			break
+		}
+		brief.WriteString(line)
+	}
+	if len(queued) == 0 {
+		brief.WriteString("\n\nДополнительных проверок в этом окне нет.")
+	} else {
+		brief.WriteString("\n\nПоставлены задачи дополнительной проверки — " + strings.Join(queued, ", "))
+	}
+	return brief.String()
+}
+
+type followUpHandler struct {
+	store   *Postgres
+	prepare func(context.Context, FollowUpTask) (*ResearchJob, error)
+	start   func(context.Context, ResearchJob) error
+	observe bool
+}
+
+func (store *Postgres) RunResearchFollowUps(ctx context.Context,
+	prepare func(context.Context, FollowUpTask) (*ResearchJob, error),
+	start func(context.Context, ResearchJob) error,
+	notify func(context.Context, string, string) error,
+	observer ...FollowUpResultObserver,
+) error {
+	worker := pgqueue.NewWorker(store.queue, pgqueue.WithReapInterval(5*time.Second))
+	if err := pgqueue.Register(worker, followUpJob, followUpHandler{store, prepare, start, len(observer) != 0}); err != nil {
+		return err
+	}
+	if err := pgqueue.Register(worker, researchNoticeJob, researchNoticeHandler{notify}); err != nil {
+		return err
+	}
+	if len(observer) != 0 {
+		if err := pgqueue.Register(worker, followUpResultJob, followUpResultHandler{store, observer[0]}); err != nil {
+			return err
+		}
+		if err := pgqueue.Register(worker, followUpOutcomeJob, followUpOutcomeHandler{store, observer[0].Market}); err != nil {
+			return err
+		}
+	}
+	return worker.Start(ctx)
+}
+
+type researchNoticeHandler struct {
+	notify func(context.Context, string, string) error
+}
+
+func (h researchNoticeHandler) RunTask(ctx context.Context, job *pgqueue.Job[researchNotice]) pgqueue.Result {
+	n := job.Payload
+	if err := h.notify(ctx, n.JobID, n.Brief); err != nil {
+		return pgqueue.Retry(err)
+	}
+	return pgqueue.Done()
+}
+
+func (h followUpHandler) RunTask(ctx context.Context, job *pgqueue.Job[FollowUpTask]) pgqueue.Result {
+	task := job.Payload
+	if !task.valid() {
+		return pgqueue.Fail(ErrResearchResultInvalid)
+	}
+	checkedAt := time.Now().UTC()
+	if !checkedAt.Before(task.ExpiresAt) {
+		return pgqueue.Done()
+	}
+	ctx, cancel := context.WithDeadline(ctx, task.ExpiresAt)
+	defer cancel()
+	var raw []byte
+	err := h.store.pool.QueryRow(ctx, `SELECT job FROM jupiter_research_follow_up_handoffs
+		WHERE follow_up_key=$1`, task.key()).Scan(&raw)
+	if !errors.Is(err, pgx.ErrNoRows) && err != nil {
+		return h.advance(ctx, task, checkedAt, err)
+	}
+	if raw == nil {
+		research, err := h.prepare(ctx, task)
+		if errors.Is(err, ErrFollowUpObsolete) {
+			return pgqueue.Done()
+		}
+		if err != nil || research == nil {
+			return h.advance(ctx, task, checkedAt, err)
+		}
+		payload, err := json.Marshal(research)
+		if err != nil {
+			return pgqueue.Fail(err)
+		}
+		// Store the exact HTTP request before an ambiguous submit. Every
+		// redelivery uses the original hash and snapshot.
+		raw, err = h.recordHandoff(ctx, task, payload)
+		if err != nil {
+			return h.advance(ctx, task, checkedAt, err)
+		}
+	}
+	var research ResearchJob
+	if json.Unmarshal(raw, &research) != nil || !research.valid() || research.Owner != task.Owner ||
+		research.Request.FollowUpObservation == nil || research.Request.FollowUpObservation.ParentJobID != task.ParentJobID ||
+		research.mintForSymbol(task.Symbol) != task.Mint {
+		return pgqueue.Fail(ErrResearchResultInvalid)
+	}
+	if ctx.Err() != nil || !time.Now().Before(research.ValidUntil) {
+		return pgqueue.Done()
+	}
+	if err := h.start(ctx, research); err != nil {
+		if errors.Is(err, ErrFollowUpObsolete) {
+			return pgqueue.Done()
+		}
+		if errors.Is(err, ErrResearchJobConflict) || errors.Is(err, ErrResearchResultInvalid) {
+			return pgqueue.Fail(err)
+		}
+		return h.advance(ctx, task, checkedAt, err)
+	}
+	slog.Info("Jupiter follow-up research queued", "job_id", research.ID, "parent_job_id", task.ParentJobID, "symbol", task.Symbol)
+	return pgqueue.Done()
+}
+
+func (h followUpHandler) recordHandoff(ctx context.Context, task FollowUpTask, payload []byte) ([]byte, error) {
+	tx, err := h.store.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer rollbackFollowUp(tx, ctx)
+	var raw []byte
+	var persistedID string
+	err = tx.QueryRow(ctx, `INSERT INTO jupiter_research_follow_up_handoffs
+		(follow_up_key, job, expires_at) VALUES ($1, $2, $3)
+		ON CONFLICT (follow_up_key) DO UPDATE SET follow_up_key=EXCLUDED.follow_up_key
+		RETURNING job, job->>'id'`, task.key(), payload, task.ExpiresAt).Scan(&raw, &persistedID)
+	if err != nil {
+		return nil, err
+	}
+	if h.observe {
+		if _, err := pgqueue.EnqueueTx(ctx, h.store.queue, tx, followUpResultJob,
+			followUpResultTask{JobID: persistedID, Key: task.key()}, pgqueue.WithIgnoreDuplicates()); err != nil {
+			return nil, err
+		}
+	}
+	return raw, tx.Commit(ctx)
+}
+
+func (h followUpHandler) advance(ctx context.Context, task FollowUpTask, checkedAt time.Time, cause error) pgqueue.Result {
+	next := checkedAt.Add(time.Duration(task.Plan.IntervalSeconds) * time.Second)
+	if task.Check == task.Plan.MaxChecks || !next.Before(task.ExpiresAt) || !time.Now().Before(task.ExpiresAt) {
+		if cause != nil {
+			return pgqueue.Fail(cause)
+		}
+		return pgqueue.Done()
+	}
+	task.Check++
+	if _, err := pgqueue.Enqueue(ctx, h.store.queue, followUpJob, task, pgqueue.WithRunAt(next),
+		pgqueue.WithIgnoreDuplicates()); err != nil {
+		return pgqueue.Fail(errors.Join(cause, err))
+	}
+	return pgqueue.Done()
+}

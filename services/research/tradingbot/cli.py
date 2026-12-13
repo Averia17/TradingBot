@@ -282,7 +282,6 @@ def main(argv=None) -> int:
     )
     prepared.add_argument("--symbols", nargs="+", required=True)
     prepared.add_argument("--source", action="append", nargs=2, required=True, metavar=("PATH", "SHA256"))
-    prepared.add_argument("--cash-usd", default="1000", help="Cash for the virtual research portfolio")
     prepared.add_argument("--output", type=Path, required=True)
     capture = commands.add_parser(
         "capture-market", help="Capture a normalized HTTPS equity feed for scheduled research"
@@ -423,13 +422,12 @@ def main(argv=None) -> int:
             if args.output.exists():
                 raise FileExistsError("prepared output already exists; choose a new path")
             sources = [(Path(path), digest) for path, digest in args.source]
-            book, archive = prepare(args.symbols, sources, args.cash_usd)
+            captured_at, archive = prepare(args.symbols, sources)
             args.output.mkdir(parents=True, exist_ok=False)
             archive_path = args.output / "data-archive.json"
             write_json(archive_path, archive)
-            write_json(args.output / "portfolio.json", book.model_dump(mode="json"))
             print(json.dumps({
-                "as_of": book.as_of.isoformat(),
+                "as_of": captured_at.isoformat(),
                 "archive_sha256": hashlib.sha256(archive_path.read_bytes()).hexdigest(),
                 "records": len(archive["records"]),
             }))

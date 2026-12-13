@@ -1,0 +1,12 @@
+services:
+  trading-api:
+    networks: [market-collection]
+
+  jupiter-autotrade:
+    environment:
+      TRADINGBOT_JUPITER_FOLLOW_UP_CAPTURE_URL: http://market-publisher:8088
+
+networks:
+  market-collection:
+    name: ${TRADINGBOT_MARKET_COLLECTION_NETWORK:-tradingbot-research_market-collection}
+    external: true

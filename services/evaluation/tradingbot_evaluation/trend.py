@@ -17,6 +17,7 @@ from tradingbot_evaluation.replay import (
     NativeNav,
     Order,
     Replay,
+    _affordable_shares,
     _nanoseconds,
     _ReplayStrategy,
     _run_replay,
@@ -119,12 +120,9 @@ class _TrendStrategy(_ReplayStrategy):
         if want_long:
             cash = self.portfolio.account(tick.instrument_id.venue).balance_free(USD).as_decimal()
             ask = _scaled_usd(tick.ask_price.as_decimal(), 1 / factor)
-            quantity = min(
-                1_000_000,
-                int(cash * 100) * 10_000 // (int(ask * 100) * (10_000 + self.commission_bps)),
-            )
+            quantity = _affordable_shares(int(cash * 100), int(ask * 100), self.commission_bps)
         else:
-            quantity = min(held, 1_000_000)
+            quantity = held
         quantity -= quantity % factor.numerator
         if quantity <= 0:
             return

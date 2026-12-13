@@ -98,7 +98,56 @@
         "identity_registry": {"$ref": "#/$defs/PinnedLocalReference"},
         "security_bindings": {"$ref": "#/$defs/SecurityBindings"},
         "strategy_profile": {"enum": ["swing_3d_v1", "swing_3d_early_entry_v1", "jupiter_portfolio_v1"]},
-        "add_only_cash_reserve_bps": {"type": "integer", "minimum": 1, "maximum": 9999}
+        "add_only_cash_reserve_bps": {"type": "integer", "minimum": 1, "maximum": 9999},
+        "follow_up_observation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["parent_job_id", "expires_at", "observed_at", "observed_price_usd", "trigger"],
+          "properties": {
+            "parent_job_id": {"$ref": "#/$defs/UUID"},
+            "expires_at": {"type": "string", "format": "date-time"},
+            "observed_at": {"type": "string", "format": "date-time"},
+            "observed_price_usd": {"type": "string", "pattern": "^(?:0|[1-9][0-9]{0,11})(?:\\.[0-9]{1,8})?$"},
+            "trigger": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["delay_seconds", "interval_seconds", "max_checks", "price_operator", "price_usd"],
+              "properties": {
+                "delay_seconds": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                "interval_seconds": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                "max_checks": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+                "price_operator": {"enum": ["at_or_above", "at_or_below", null]},
+                "price_usd": {"type": ["string", "null"], "pattern": "^(?:0|[1-9][0-9]{0,11})(?:\\.[0-9]{1,8})?$"},
+                "source": {"enum": ["timer", "jupiter_bid", "session_close", "sec_earnings"]}
+              }
+            },
+            "parent_decision": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["decision_id", "action", "as_of", "thesis", "invalidation_conditions"],
+              "properties": {
+                "decision_id": {"$ref": "#/$defs/UUID"},
+                "action": {"enum": ["BUY", "ADD", "HOLD", "REDUCE", "SELL"]},
+                "as_of": {"type": "string", "format": "date-time"},
+                "thesis": {"type": "string", "minLength": 1, "maxLength": 1024},
+                "invalidation_conditions": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 512}}
+              }
+            },
+            "archive_event": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["provider", "record_id", "revision", "occurred_at", "ingested_at"],
+              "properties": {
+                "provider": {"enum": ["yahoo-finance", "sec-edgar"]},
+                "record_id": {"$ref": "#/$defs/Identifier"},
+                "revision": {"type": "integer", "minimum": 1},
+                "occurred_at": {"type": "string", "format": "date-time"},
+                "ingested_at": {"type": "string", "format": "date-time"},
+                "price_usd": {"type": "string", "pattern": "^(?:0|[1-9][0-9]{0,11})(?:\\.[0-9]{1,8})?$"}
+              }
+            }
+          }
+        }
       }
     },
     "IdentityJobs": {

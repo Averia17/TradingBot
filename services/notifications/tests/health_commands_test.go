@@ -2,9 +2,11 @@ package tests
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,12 +45,60 @@ func TestHealthCommand(t *testing.T) {
 	if len(stub.replies) != 0 {
 		t.Fatal("unauthorized user received a health report")
 	}
-	stub.command(2, ownerID, "/health")
-	message := reply(t, ctx, stub).Text
-	for _, line := range []string{"OK · Trading API / PostgreSQL", "НЕ OK · Jupiter / signer_ssh (authentication_failed)",
-		"OK · Jupiter / submission_db", "НЕ OK · External API (HTTP 302)"} {
-		if !strings.Contains(message, line) || strings.Contains(message, api.URL) {
-			t.Fatalf("unexpected health report %q", message)
-		}
+	stub.command(2, ownerID, "/start")
+	button := findButton(t, reply(t, ctx, stub), "Состояние системы")
+	stub.click(3, ownerID+1, button)
+	waitFor(t, ctx, func() bool { return stub.offset.Load() == 4 })
+	if len(stub.replies) != 0 || stub.clicks.Load() != 0 {
+		t.Fatal("unauthorized user opened diagnostics")
+	}
+	stub.click(4, ownerID, button)
+	summary := reply(t, ctx, stub)
+	if !summary.Edited || !strings.Contains(summary.Text, "Сбоев — 2 · проверок пройдено — 3") ||
+		!strings.Contains(summary.Text, "Jupiter / signer_ssh (authentication_failed)") ||
+		!strings.Contains(summary.Text, "External API (HTTP 302)") || strings.Contains(summary.Text, "OK ·") ||
+		strings.Contains(summary.Text, api.URL) {
+		t.Fatalf("unexpected health summary %q", summary.Text)
+	}
+	stub.click(5, ownerID, findButton(t, summary, "Все проверки"))
+	full := reply(t, ctx, stub).Text
+	failure := strings.Index(full, "External API (HTTP 302)")
+	success := strings.Index(full, "OK · Trading API / PostgreSQL")
+	if failure < 0 || success < failure || !strings.Contains(full, "OK · Jupiter / submission_db") ||
+		strings.Contains(full, api.URL) {
+		t.Fatalf("unexpected full health report %q", full)
+	}
+	stub.command(6, ownerID, "/healthcheck")
+	if got := reply(t, ctx, stub).Text; got != summary.Text {
+		t.Fatalf("manual command should return the summary: %q", got)
+	}
+}
+
+func TestHealthDetailsKeepOneCard(t *testing.T) {
+	checks := make(map[string]string)
+	for i := range 16 {
+		checks[fmt.Sprintf("check_%02d_%s", i, strings.Repeat("x", 36))] = "ok"
+	}
+	var requests atomic.Int32
+	api := testServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"checks": checks})
+	})
+	bot, stub := telegramCommands(t)
+	cmd, err := notifications.NewPortfolioCommands(bot, "", fmt.Sprint(ownerID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(`[{"name":%q,"url":%q,"mode":"checks"}]`, strings.Repeat("Service ", 7)+"A", api.URL)
+	if err := cmd.ConfigureHealth(config, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx := runCommands(t, cmd)
+	stub.command(1, ownerID, "/health details")
+	first := reply(t, ctx, stub)
+	stub.click(2, ownerID, findButton(t, first, "Следующая →"))
+	second := reply(t, ctx, stub)
+	if !second.Edited || !strings.Contains(second.Text, "Страница 2 из 2") || requests.Load() != 1 {
+		t.Fatalf("diagnostic paging did not reuse the existing report: %+v, probes=%d", second, requests.Load())
 	}
 }

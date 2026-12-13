@@ -121,4 +121,19 @@ func TestJupiterPostgresBudget(t *testing.T) {
 			t.Fatalf("unlimited policy economic limit: %v", err)
 		}
 	}
+	walletOnly := jupiter_signing.AutomationBudget{WalletBalanceOnly: true}
+	for i := 8; i <= 10; i++ {
+		charge := unlimitedCharge(i, usdcMint, "12000000000", "5000")
+		charge.PolicySHA256 = strings.Repeat("5", 64)
+		if err := reopened.Charge(ctx, walletOnly, charge); err != nil {
+			t.Fatalf("wallet-funded trade %d: %v", i, err)
+		}
+		if err := reopened.Charge(ctx, walletOnly, charge); err != nil {
+			t.Fatalf("wallet-funded exact retry %d: %v", i, err)
+		}
+		charge.InputAmount = "1"
+		if err := reopened.Charge(ctx, walletOnly, charge); !errors.Is(err, jupiter_signing.ErrAutomationBudget) {
+			t.Fatalf("wallet-funded trade %d accepted different terms for the same ID: %v", i, err)
+		}
+	}
 }

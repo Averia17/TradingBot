@@ -38,6 +38,10 @@ func TestHyperliquidAdapterDurableHTTP(t *testing.T) {
 				MaxCollateralUSDC: "200", MaxLeverage: 1, MaxTakerFeeBPS: 10, MinLiquidationBufferBPS: 1000,
 				Markets: map[string]hyperliquid_adapter.Market{"NVDA": {AssetID: 110002, MaxQuantity: "1"}},
 			}
+			if testcase.name == "partial_ioc_fill" {
+				config.MaxCollateralUSDC = ""
+				config.Markets["NVDA"] = hyperliquid_adapter.Market{AssetID: 110002}
+			}
 			venue, err := hyperliquid_adapter.New(t.Context(), config, client)
 			if err != nil {
 				t.Fatal(err)

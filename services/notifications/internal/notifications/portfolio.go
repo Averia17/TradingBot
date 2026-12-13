@@ -185,8 +185,19 @@ func validReportNumbers(values ...*string) bool {
 }
 
 func portfolioSummary(report portfolioReport) string {
+	var body strings.Builder
+	body.WriteString(compactReportHeading("Портфель", report))
+	fmt.Fprintf(&body, "\n\nСтоимость портфеля — %s\nСвободно — %s · в резерве — %s\nP&L за период %s — %s",
+		money(report.NAV), money(report.CashFree), money(report.Reserves), report.Performance.Period, money(report.Performance.PnL))
+	if len(report.Positions) > 0 {
+		fmt.Fprintf(&body, "\nОткрытых позиций — %d", len(report.Positions))
+	}
+	return body.String()
+}
+
+func portfolioAccountDetails(report portfolioReport) string {
 	var sb strings.Builder
-	sb.WriteString(reportHeading("Портфель", report))
+	sb.WriteString(reportHeading("Детали счёта", report))
 	fmt.Fprintf(&sb, "\nСтоимость портфеля: %s\nСвободные деньги: %s\nРезерв денег: %s\nВсего денег: %s\nВ акциях: %s\n",
 		money(report.NAV), money(report.CashFree), money(report.Reserves), money(report.Cash), money(report.PositionsValue))
 	fmt.Fprintf(&sb, "\nРеализованный P&L счёта: %s\nНереализованный P&L: %s\nP&L за период %s: %s\n",
@@ -210,7 +221,7 @@ func (r portfolioReport) hasPage(view string, page int) bool {
 	switch view {
 	case "positions":
 		return page >= 0 && page < r.positionPageCount()
-	case "portfolio", "performance":
+	case "portfolio", "account", "performance", "performance_details":
 		return page == 0
 	default:
 		return false
@@ -249,16 +260,23 @@ func positionPage(report portfolioReport, page int) string {
 
 func portfolioPerformance(report portfolioReport) string {
 	p := report.Performance
+	var body strings.Builder
+	body.WriteString(compactReportHeading("Доходность", report))
+	fmt.Fprintf(&body, "\n\nДоходность TWR — %s\nP&L портфеля — %s\nМаксимальная просадка — %s",
+		percentage(p.Return, "%"), money(p.PnL), percentage(p.MaxDrawdown, "%"))
+	if p.OperatingReturn != nil {
+		fmt.Fprintf(&body, "\nTWR с операционными расходами — %s", percentage(p.OperatingReturn, "%"))
+	}
+	writePerformanceNotes(&body, p)
+	return body.String()
+}
+
+func portfolioPerformanceDetails(report portfolioReport) string {
+	p := report.Performance
 	var sb strings.Builder
 	sb.WriteString(reportHeading("Доходность", report))
 	fmt.Fprintf(&sb, "\nЗапрошенный период: %s\nДаты оценки: %s — %s\nНаблюдений: %d\n",
 		p.Period, timestamp(p.StartAt), timestamp(p.EndAt), p.Observations)
-	switch p.Status {
-	case "insufficient_history":
-		sb.WriteString("Истории пока недостаточно.\n")
-	case "incomplete":
-		sb.WriteString("Есть пропуски в истории оценки.\n")
-	}
 	fmt.Fprintf(&sb, "\nP&L портфеля: %s\nРеализованный P&L: %s\nИзменение нереализованного P&L: %s\nДоходность TWR: %s\n",
 		money(p.PnL), money(p.Realized), money(p.Unrealized), percentage(p.Return, "%"))
 	benchmark := "Бенчмарк"
@@ -275,26 +293,47 @@ func portfolioPerformance(report portfolioReport) string {
 	if p.OperatingExcess != nil {
 		fmt.Fprintf(&sb, "Разница с бенчмарком после расходов: %s\n", percentage(p.OperatingExcess, " п.п."))
 	}
-	if p.OperatingStatus == "coverage_missing" {
-		sb.WriteString("Данные об операционных расходах неполные.\n")
-	}
-	if p.BenchmarkStatus == "missing" {
-		sb.WriteString("Данные бенчмарка неполные.\n")
-	}
-	sb.WriteString(reportFooter(report))
+	writePerformanceNotes(&sb, p)
+	sb.WriteString("\n" + reportFooter(report))
 	return sb.String()
 }
 
-func reportHeading(title string, report portfolioReport) string {
+func writePerformanceNotes(body *strings.Builder, period portfolioPeriod) {
+	switch period.Status {
+	case "insufficient_history":
+		body.WriteString("\nИстории пока недостаточно.")
+	case "incomplete":
+		body.WriteString("\nЕсть пропуски в истории оценки.")
+	}
+	if period.OperatingStatus == "coverage_missing" {
+		body.WriteString("\nДанные об операционных расходах неполные.")
+	}
+	if period.BenchmarkStatus == "missing" {
+		body.WriteString("\nДанные бенчмарка неполные.")
+	}
+}
+
+func reportStates(report portfolioReport) (string, string) {
 	account := map[string]string{
 		"current": "сверен", "stale": "сверка устарела", "missing_head": "ожидается сверка", "gap": "пропуск в журнале",
 	}
 	valuation := map[string]string{
 		"complete": "полная", "incomplete": "неполная", "stale": "устарела",
 	}
+	return displayLabel(account[report.AccountStatus]), displayLabel(valuation[report.Status])
+}
+
+func compactReportHeading(title string, report portfolioReport) string {
+	account, valuation := reportStates(report)
+	return fmt.Sprintf("%s · PAPER\nДанные на %s\nСчёт — %s · оценка — %s",
+		title, timestamp(report.AsOf), account, valuation)
+}
+
+func reportHeading(title string, report portfolioReport) string {
+	account, valuation := reportStates(report)
 	return fmt.Sprintf("[PAPER · USD] %s\nСостояние счёта: %s · версия %d\nСверка: %s · %s\nОценка: %s · %s\n",
 		title, timestamp(report.AsOf), report.AccountVersion, timestamp(report.LedgerVerifiedAt),
-		displayLabel(account[report.AccountStatus]), timestamp(report.ValuationAt), displayLabel(valuation[report.Status]))
+		account, timestamp(report.ValuationAt), valuation)
 }
 
 func reportFooter(report portfolioReport) string {

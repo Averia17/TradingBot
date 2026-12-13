@@ -89,7 +89,8 @@ func validExecutionRoute(route jupiter_verify.RoutePolicy, owner string, buy boo
 	_, validFee := quotes.PositiveAmount(route.MaximumFeeLamports)
 	if !validFee || owner == "" || route.Owner != owner || route.MaximumSlippageBPS > 10_000 ||
 		route.ExecutionTransport != jupiter.SolanaRPCTransport || route.NVDAxCLMM == nil ||
-		route.NVDAxCLMM.RouteInstructionFormat != jupiter_verify.NVDAxRouteV2Format {
+		route.NVDAxCLMM.RouteInstructionFormat != jupiter_verify.NVDAxRouteV2Format || !route.NVDAxCLMM.Venue.Supported() ||
+		(route.NVDAxCLMM.Venue != "" && route.NVDAxCLMM.Pool == "") {
 		return false
 	}
 	if buy {

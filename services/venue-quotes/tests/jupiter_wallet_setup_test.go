@@ -73,8 +73,8 @@ func TestJupiterWalletSetup_XStockOnly(t *testing.T) {
 
 func TestJupiterWalletSetup_AdditionalMintOnlyCreatesTokenAccount(t *testing.T) {
 	const mint = "XsXcJ6GZ9kVnjqGsjBnktRcuwMBmvKWh8S93RefZ1rF"
-	if _, err := jupiter_wallet_setup.Accounts([]string{mint}); err == nil {
-		t.Fatal("account setup for a live portfolio accepted a setup-only mint")
+	if _, err := jupiter_wallet_setup.Accounts([]string{mint}); err != nil {
+		t.Fatalf("portfolio setup rejected the registered AMD xStock: %v", err)
 	}
 	if _, err := jupiter_wallet_setup.SetupOnlyAccounts([]string{mint, mint}); err == nil {
 		t.Fatal("setup accepted a duplicate mint")
@@ -84,9 +84,9 @@ func TestJupiterWalletSetup_AdditionalMintOnlyCreatesTokenAccount(t *testing.T) 
 		t.Fatal(err)
 	}
 	payer, owner, hash := solana.PublicKey{1}, solana.PublicKey{2}, solana.Hash{3}
-	untagged := jupiter_wallet_setup.Account{Mint: accounts[0].Mint, Program: solana.Token2022ProgramID}
-	if _, err := jupiter_wallet_setup.DraftTransaction(payer, owner, []jupiter_wallet_setup.Account{untagged}, hash); err == nil {
-		t.Fatal("draft accepted an account outside the admitted setup")
+	unknown := jupiter_wallet_setup.Account{Mint: solana.PublicKey{4}, Program: solana.Token2022ProgramID}
+	if _, err := jupiter_wallet_setup.DraftTransaction(payer, owner, []jupiter_wallet_setup.Account{unknown}, hash); err == nil {
+		t.Fatal("draft accepted an account for an unregistered mint")
 	}
 	draft, err := jupiter_wallet_setup.DraftTransaction(payer, owner, accounts, hash)
 	if err != nil {

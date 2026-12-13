@@ -40,17 +40,18 @@ type Horizon struct {
 	ReviewAfterHours *int `json:"review_after_hours,omitempty"`
 }
 type Intent struct {
-	Symbol       string   `json:"symbol"`
-	Action       string   `json:"action"`
-	Notional     string   `json:"notional_usd"`
-	Confidence   *float64 `json:"confidence"`
-	Expected     *float64 `json:"expected_return_pct"`
-	Horizon      Horizon  `json:"horizon"`
-	Thesis       []string `json:"thesis"`
-	Invalidation []string `json:"invalidation_conditions"`
-	Evidence     []string `json:"evidence_ids"`
-	CostBPS      int      `json:"max_execution_cost_bps"`
-	ID           string   `json:"decision_id"`
+	Symbol       string        `json:"symbol"`
+	Action       string        `json:"action"`
+	Notional     string        `json:"notional_usd"`
+	Confidence   *float64      `json:"confidence"`
+	Expected     *float64      `json:"expected_return_pct"`
+	Horizon      Horizon       `json:"horizon"`
+	Thesis       []string      `json:"thesis"`
+	Invalidation []string      `json:"invalidation_conditions"`
+	Evidence     []string      `json:"evidence_ids"`
+	CostBPS      int           `json:"max_execution_cost_bps"`
+	FollowUp     *FollowUpPlan `json:"follow_up,omitempty"`
+	ID           string        `json:"decision_id"`
 }
 type Batch struct {
 	Version    string            `json:"schema_version"`
@@ -258,6 +259,9 @@ func (b Batch) CheckFreshness(now time.Time, maxAge time.Duration) error {
 func (b Batch) checkDecisions() error {
 	symbols, ids := map[string]bool{}, map[string]bool{}
 	for _, i := range b.Intents {
+		if i.FollowUp != nil && (i.Action == "SELL" || !i.FollowUp.Valid()) {
+			return errors.New("invalid follow-up plan")
+		}
 		decisionID := strings.ToLower(i.ID)
 		if symbols[i.Symbol] || ids[decisionID] {
 			return errors.New("duplicate decision")

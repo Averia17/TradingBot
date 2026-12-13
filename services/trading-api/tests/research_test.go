@@ -139,6 +139,36 @@ func TestResearchValidation(t *testing.T) {
 		}
 	})
 	for _, tc := range []struct {
+		action   string
+		notional string
+		held     bool
+	}{
+		{"BUY", "100", false},
+		{"ADD", "40", true},
+		{"SELL", "110", true},
+		{"REDUCE", "50", true},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			batch := researchResult(t, at, "")["batch"].(object)
+			intent := batch["intents"].([]any)[0].(object)
+			intent["action"], intent["notional_usd"] = tc.action, tc.notional
+			intent["confidence"], intent["expected_return_pct"] = 0.8, -2.0
+			if tc.action != "SELL" {
+				intent["horizon"].(object)["review_after_hours"] = 24
+			}
+			portfolio := researchPortfolio(t, at)
+			if tc.held {
+				portfolio["positions"] = []object{{
+					"symbol": "TSLA", "instrument_id": "fixture:TSLA", "quantity": "1", "mark_price_usd": "110",
+				}}
+			}
+			input := object{"batch": batch, "portfolio": portfolio, "requested_symbols": []string{"TSLA", "NVDA"}}
+			api.request(t, http.MethodPost, path, input, 200)
+			intent["expected_return_pct"] = nil
+			requireError(t, api.request(t, http.MethodPost, path, input, 422), "invalid_batch")
+		})
+	}
+	for _, tc := range []struct {
 		name        string
 		body        []byte
 		contentType string

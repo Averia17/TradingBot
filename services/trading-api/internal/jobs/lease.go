@@ -126,7 +126,7 @@ func replayClaim(ctx context.Context, tx pgx.Tx, workerID, claimID string, maxSn
 	if err != nil {
 		return Lease{}, err
 	}
-	if now.Before(inputs.snapshotAt) || !now.Before(inputs.snapshotAt.Add(maxSnapshotAge)) {
+	if now.Before(inputs.snapshotAt) || !now.Before(inputs.cutoff(maxSnapshotAge)) {
 		return Lease{}, ErrLeaseConflict
 	}
 	lease.Job = inputs.Job
@@ -171,7 +171,7 @@ func (j lockedJob) claim(ctx context.Context, workerID, claimID string, maxSnaps
 	if err := j.tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
 		return Lease{}, fmt.Errorf("read research queue clock: %w", err)
 	}
-	cutoff := inputs.snapshotAt.Add(maxSnapshotAge)
+	cutoff := inputs.cutoff(maxSnapshotAge)
 	if !now.Before(cutoff) {
 		return Lease{}, j.setStatus(ctx, "expired", stopSnapshotExpired)
 	}

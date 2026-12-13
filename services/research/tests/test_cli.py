@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from service import SERVICE, cli
+from service import SERVICE, TESTDATA, cli
 
 
 @pytest.mark.parametrize("command", ["demo", "probe-engine"])
@@ -33,7 +33,7 @@ def test_schema_success(tmp_path):
 )
 def test_analyze_invalid_portfolio(tmp_path, change):
     portfolio = tmp_path / "portfolio.json"
-    original = json.loads((SERVICE / "examples/portfolio-1000.json").read_bytes())
+    original = json.loads((TESTDATA / "portfolio-1000.json").read_bytes())
     portfolio.write_text(json.dumps(original | change), encoding="utf-8")
     output = tmp_path / "run"
     result = cli(tmp_path, "analyze", "--portfolio", portfolio, "--symbols", "TSLA", "--output", output)

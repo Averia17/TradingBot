@@ -74,6 +74,7 @@ type review struct {
 	ExpiresAt     string
 	Routes        []routeReview
 	Budget        *jupiter_signing.AutomationBudget
+	Automatic     bool
 	Message       string
 	MessageBase64 string
 }
@@ -97,8 +98,10 @@ func readPolicy(path string, now time.Time, manual bool) ([]byte, jupiter_signin
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return nil, document, errors.New("owner policy is not canonical JSON")
 	}
-	if (manual && document.SchemaVersion != "1") || (!manual && document.SchemaVersion != "3" && document.SchemaVersion != "4") ||
-		jupiter_signing.ValidateOwnerPolicyDocument(document, now) != nil {
+	version := document.SchemaVersion
+	validMode := (manual && !document.AllowAutomation && (version == "1" || version == "5")) ||
+		(!manual && document.AllowAutomation && (version == "3" || version == "4" || version == "5"))
+	if !validMode || jupiter_signing.ValidateOwnerPolicyDocument(document, now) != nil {
 		return nil, document, errors.New("expected an active owner policy for the selected signing mode")
 	}
 	return raw, document, nil
@@ -139,6 +142,14 @@ func portfolioRouteLabels(path string, policy jupiter_signing.OwnerPolicyDocumen
 		}
 		labels[buy] = "BUY · USDC → " + symbol
 		labels[sell] = "SELL · " + symbol + " → USDC"
+		for hash, profile := range map[string]*jupiter_verify.NVDAxCLMMProfile{buy: asset.Buy.NVDAxCLMM, sell: asset.Sell.NVDAxCLMM} {
+			if profile != nil {
+				if !profile.Venue.Supported() {
+					return nil, errors.New("portfolio settings contain an unsupported route venue")
+				}
+				labels[hash] += " · " + profile.Venue.Label()
+			}
+		}
 	}
 	for _, route := range policy.Routes {
 		if labels[route.ProfileSHA256] == "" {
@@ -170,7 +181,7 @@ func run(ctx context.Context, policyPath, authority, output, buy, sell, portfoli
 	}
 	message := jupiter_signing.OwnerPolicyMessage(canonical)
 	data := review{Authority: authority, Wallet: policy.Owner, ExpiresAt: policy.ExpiresAt.UTC().Format(time.RFC3339Nano), Budget: policy.AutomationBudget,
-		Message: string(message), MessageBase64: base64.StdEncoding.EncodeToString(message)}
+		Automatic: policy.AllowAutomation, Message: string(message), MessageBase64: base64.StdEncoding.EncodeToString(message)}
 	if (buy == "") != (sell == "") || (buy != "" && (buy == sell || portfolio != "")) {
 		return errors.New("BUY and SELL labels require two distinct profile hashes")
 	}

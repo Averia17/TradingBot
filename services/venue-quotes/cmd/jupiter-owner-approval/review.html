@@ -11,7 +11,7 @@
   <main id="review" data-authority="{{ .Authority }}" data-message="{{ .MessageBase64 }}">
     <header>
       <h1>Подтверждение политики</h1>
-      {{ if .Budget }}<p>Подпись разрешает TradingBot совершать сделки с указанного кошелька в пределах этой политики до истечения её срока.</p>
+      {{ if .Automatic }}<p>Подпись разрешает TradingBot совершать сделки с указанного кошелька в пределах этой политики до истечения её срока.</p>
       {{ else }}<p>Подпись фиксирует лимиты обмена. Каждый обмен требует отдельной подписи кошелька Phantom.</p>{{ end }}
       <dl>
         <dt>Торговый кошелёк</dt><dd><code>{{ .Wallet }}</code></dd>
@@ -25,7 +25,7 @@
         <dt>Количество сделок</dt><dd>{{ if .Budget.UnlimitedTrades }}Без лимита{{ else }}До {{ .Budget.MaximumTrades }}{{ end }}</dd>
         <dt>Суммарные комиссии</dt><dd>{{ .Budget.MaximumTotalFeeLamports }} лампортов</dd>
         {{ range $mint, $amount := .Budget.MaximumInputAmountByMint }}
-        <dt>Суммарный вход <code>{{ $mint }}</code></dt><dd>{{ if eq $amount "18446744073709551615" }}Без фиксированного лимита{{ else }}{{ $amount }} в минимальных единицах токена{{ end }}</dd>
+        <dt>Суммарный вход <code>{{ $mint }}</code></dt><dd>{{ $amount }} в минимальных единицах токена</dd>
         {{ end }}
       </dl>
     </section>{{ end }}
@@ -34,7 +34,7 @@
       <h2>{{ if .Label }}{{ .Label }}{{ else }}Профиль маршрута{{ end }}</h2>
       <dl>
         <dt>SHA-256 профиля</dt><dd><code>{{ .ProfileSHA256 }}</code></dd>
-        <dt>Максимальный вход</dt><dd>{{ if eq .MaximumInputAmount "18446744073709551615" }}В пределах доступного баланса кошелька{{ else }}{{ .MaximumInputAmount }} в минимальных единицах токена{{ end }}</dd>
+        <dt>Максимальный вход</dt><dd>{{ if .MaximumInputAmount }}{{ .MaximumInputAmount }} в минимальных единицах токена{{ else }}В пределах доступного баланса кошелька{{ end }}</dd>
         <dt>Минимальный выход на единицу входа</dt><dd>{{ .MinimumOutputNumerator }} / {{ .MinimumOutputDenominator }}</dd>
         <dt>Максимальная сетевая комиссия</dt><dd>{{ .MaximumFeeLamports }} лампортов</dd>
         <dt>Максимальное проскальзывание</dt><dd>{{ .MaximumSlippageBPS }} б. п.</dd>

@@ -31,11 +31,11 @@ type OwnerPolicyDocument struct {
 	AutomationBudget *AutomationBudget `json:"automation_budget,omitempty"`
 }
 
-// RouteLimits caps an exact account profile and constrains raw output/input.
+// RouteLimits constrains an exact account profile and raw output/input.
 // The ratio refers to raw units of the two mints in the pinned profile.
 type RouteLimits struct {
 	ProfileSHA256            string `json:"profile_sha256"`
-	MaximumInputAmount       string `json:"maximum_input_amount"`
+	MaximumInputAmount       string `json:"maximum_input_amount,omitempty"`
 	MinimumOutputNumerator   string `json:"minimum_output_numerator"`
 	MinimumOutputDenominator string `json:"minimum_output_denominator"`
 	MaximumFeeLamports       string `json:"maximum_fee_lamports"`
@@ -87,6 +87,8 @@ func VerifyOwnerPolicy(canonical, signature []byte, authority ed25519.PublicKey,
 	var budget AutomationBudget
 	if document.AutomationBudget != nil {
 		budget = *document.AutomationBudget
+	} else if document.SchemaVersion == "5" {
+		budget.WalletBalanceOnly = true
 	}
 	hash := sha256.Sum256(wire)
 	return OwnerPolicy{
@@ -100,11 +102,16 @@ func VerifyOwnerPolicy(canonical, signature []byte, authority ed25519.PublicKey,
 func ValidateOwnerPolicyDocument(document OwnerPolicyDocument, now time.Time) error {
 	maxRoutes := 32
 	budgetedVersion := document.SchemaVersion == "3" || document.SchemaVersion == "4"
+	walletVersion := document.SchemaVersion == "5"
 	if budgetedVersion {
 		maxRoutes = 46
 	}
+	if walletVersion {
+		maxRoutes = 2 * solana_balance.MaxXStockPortfolio
+	}
 	validVersion := (document.SchemaVersion == "1" && !document.AllowAutomation && document.AutomationBudget == nil) ||
 		(document.SchemaVersion == "2" && document.AllowAutomation && document.AutomationBudget == nil) ||
+		(walletVersion && document.AutomationBudget == nil) ||
 		(budgetedVersion && document.AllowAutomation && document.AutomationBudget != nil && document.AutomationBudget.valid() &&
 			document.AutomationBudget.UnlimitedTrades == (document.SchemaVersion == "4"))
 	if !validVersion || !solana_balance.ValidAddress(document.Owner) || now.IsZero() || !now.Before(document.ExpiresAt) ||
@@ -115,6 +122,9 @@ func ValidateOwnerPolicyDocument(document OwnerPolicyDocument, now time.Time) er
 	for _, route := range document.Routes {
 		profile, err := hex.DecodeString(route.ProfileSHA256)
 		_, input := quotes.PositiveAmount(route.MaximumInputAmount)
+		if walletVersion {
+			input = route.MaximumInputAmount == ""
+		}
 		_, numerator := quotes.PositiveAmount(route.MinimumOutputNumerator)
 		_, denominator := quotes.PositiveAmount(route.MinimumOutputDenominator)
 		_, fee := quotes.PositiveAmount(route.MaximumFeeLamports)
@@ -133,9 +143,10 @@ func (policy OwnerPolicy) SHA256() string { return policy.hash }
 // Owner is the wallet approved by the verified policy.
 func (policy OwnerPolicy) Owner() string { return policy.owner }
 
-// AllowsAutomation requires an authenticated, unexpired policy with a lifetime budget.
+// AllowsAutomation requires an authenticated, unexpired automation policy.
 func (policy OwnerPolicy) AllowsAutomation() bool {
-	return policy.automatic && (policy.budget.MaximumTrades > 0 || policy.budget.UnlimitedTrades) && time.Now().Before(policy.expiresAt)
+	return policy.automatic && time.Now().Before(policy.expiresAt) &&
+		(policy.budget.WalletBalanceOnly || policy.budget.MaximumTrades > 0 || policy.budget.UnlimitedTrades)
 }
 
 // AllowsAutomationRoute checks the configured profile and fee ceilings before
@@ -148,10 +159,15 @@ func (policy OwnerPolicy) AllowsAutomationRoute(route jupiter_verify.RoutePolicy
 	limits, supported := policy.routes[profile]
 	fee, validFee := quotes.PositiveAmount(route.MaximumFeeLamports)
 	maxFee, _ := quotes.PositiveAmount(limits.MaximumFeeLamports)
+	if err != nil || !supported || !validFee || fee > maxFee || route.MaximumSlippageBPS > limits.MaximumSlippageBPS {
+		return false
+	}
+	if policy.budget.WalletBalanceOnly {
+		return true
+	}
 	totalFee, _ := quotes.PositiveAmount(policy.budget.MaximumTotalFeeLamports)
 	_, budgetedInput := policy.budget.MaximumInputAmountByMint[route.InputMint]
-	return err == nil && supported && validFee && budgetedInput && fee <= min(maxFee, totalFee) &&
-		route.MaximumSlippageBPS <= limits.MaximumSlippageBPS
+	return budgetedInput && fee <= totalFee
 }
 
 // MinimumOutputFor derives the smallest permitted raw output for an exact-in
@@ -212,7 +228,7 @@ func (policy OwnerPolicy) allows(route jupiter_verify.RoutePolicy, now time.Time
 	maxFee, _ := quotes.PositiveAmount(limits.MaximumFeeLamports)
 	numerator, _ := quotes.PositiveAmount(limits.MinimumOutputNumerator)
 	denominator, _ := quotes.PositiveAmount(limits.MinimumOutputDenominator)
-	if !validInput || !validOutput || !validFee || input > maxInput || fee > maxFee {
+	if !validInput || !validOutput || !validFee || fee > maxFee || (!policy.budget.WalletBalanceOnly && input > maxInput) {
 		return false
 	}
 	gotHi, gotLo := bits.Mul64(output, denominator)

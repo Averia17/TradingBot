@@ -93,9 +93,10 @@ func (j lockedJob) setStatus(ctx context.Context, status string, reason stopReas
 
 type persistedJob struct {
 	Job
-	snapshotAt   time.Time
-	registrySHA  string
-	analysisMode string
+	snapshotAt        time.Time
+	followUpExpiresAt time.Time
+	registrySHA       string
+	analysisMode      string
 }
 
 // readJobInputs validates the immutable bytes shared by claim, permit grants,
@@ -121,6 +122,9 @@ func readJobInputs(ctx context.Context, tx pgx.Tx, id string) (persistedJob, err
 		registryBinding
 		ID        string          `json:"job_id"`
 		Portfolio json.RawMessage `json:"portfolio"`
+		FollowUp  *struct {
+			ExpiresAt time.Time `json:"expires_at"`
+		} `json:"follow_up_observation"`
 	}
 	var portfolio struct {
 		ID   string    `json:"snapshot_id"`
@@ -137,5 +141,16 @@ func readJobInputs(ctx context.Context, tx pgx.Tx, id string) (persistedJob, err
 	}
 	job.CreatedAt = job.CreatedAt.UTC()
 	job.snapshotAt = portfolio.AsOf.UTC()
+	if request.FollowUp != nil {
+		job.followUpExpiresAt = request.FollowUp.ExpiresAt.UTC()
+	}
 	return job, nil
+}
+
+func (job persistedJob) cutoff(maxAge time.Duration) time.Time {
+	cutoff := job.snapshotAt.Add(maxAge)
+	if !job.followUpExpiresAt.IsZero() {
+		cutoff = minTime(cutoff, job.followUpExpiresAt)
+	}
+	return cutoff
 }

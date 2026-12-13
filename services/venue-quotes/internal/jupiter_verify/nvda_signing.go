@@ -28,17 +28,11 @@ type NVDAxCLMMProfile struct {
 	LoadedAddresses        solana_balance.SettlementLoadedAddresses `json:"loaded_addresses"`
 	ComputeBudgetCaps      ComputeBudgetCaps                        `json:"compute_budget_caps"`
 	Pool                   string                                   `json:"pool,omitempty"`
+	Venue                  jupiter.BuildVenue                       `json:"venue,omitempty"`
 }
 
 // NVDAxRouteV2Format explicitly opts a signed CLMM profile into RouteV2.
 const NVDAxRouteV2Format = "route_v2"
-
-var (
-	// Jupiter RouteV2 and one Borsh RoutePlanStepV2 for RaydiumClmmV2.
-	// https://docs.rs/jupiter-solana-client/1.0.2/src/jupiter_solana_client/generated/instructions/route_v2.rs.html
-	nvdaCLMMRouteV2Discriminator = [...]byte{187, 100, 250, 204, 49, 196, 175, 20}
-	nvdaCLMMRouteV2Plan          = [...]byte{1, 0, 0, 0, 40, 0x10, 0x27, 0, 1}
-)
 
 type xStockSigningChain interface {
 	SigningPreflight
@@ -80,6 +74,9 @@ func verifyXStockForSigning(ctx context.Context, chain xStockSigningChain, prepa
 	}
 	message := tx.Message
 	profile := policy.NVDAxCLMM
+	if !profile.Venue.Supported() || (profile.Venue != "" && profile.RouteInstructionFormat != NVDAxRouteV2Format) {
+		return VerifiedSwap{}, errors.New("unsupported signed xStock venue or swap format")
+	}
 	layout, err := NVDAxMessageLayoutSHA256(message)
 	if err != nil || layout != profile.MessageLayoutSHA256 ||
 		message.Header.NumRequiredSignatures != 1 || message.Header.NumReadonlySignedAccounts != 0 ||
@@ -104,7 +101,13 @@ func verifyXStockForSigning(ctx context.Context, chain xStockSigningChain, prepa
 		return VerifiedSwap{}, errors.New("xStock compute and base fees differ from the authorized quote")
 	}
 	route := message.Instructions[2]
-	if !matchesNVDAxInstruction(route.Data, profile.RouteInstructionFormat, inputAmount, quoted, prepared.SlippageBPS) ||
+	var direction, instructionOK bool
+	if profile.RouteInstructionFormat == NVDAxRouteV2Format {
+		direction, instructionOK = jupiter.MatchExactInRouteV2(route.Data, profile.Venue, inputAmount, quoted, prepared.SlippageBPS)
+	} else if profile.RouteInstructionFormat == "" {
+		instructionOK = matchesLegacyNVDAxInstruction(route.Data, inputAmount, quoted, prepared.SlippageBPS)
+	}
+	if !instructionOK || int(route.ProgramIDIndex) >= len(message.AccountKeys) || message.AccountKeys[route.ProgramIDIndex] != jupiterProgram ||
 		!slices.Equal(route.Accounts, policy.InstructionAccounts) {
 		return VerifiedSwap{}, errors.New("xStock instruction differs from its approved swap and amounts")
 	}
@@ -116,11 +119,16 @@ func verifyXStockForSigning(ctx context.Context, chain xStockSigningChain, prepa
 		!samePublicKeys(resolved.Readonly, profile.LoadedAddresses.Readonly) {
 		return VerifiedSwap{}, errors.New("xStock lookup-table addresses changed")
 	}
-	pool, err := xStockCLMMPool(ctx, chain, prepared.AssetMint, policy)
-	if err != nil {
-		return VerifiedSwap{}, err
+	var input, output solana.PublicKey
+	if profile.Venue == jupiter.OrcaWhirlpoolVenue {
+		input, output, err = checkOrcaWhirlpoolAccounts(ctx, chain, message, resolved, policy, prepared.AssetMint, direction)
+	} else {
+		pool, poolErr := xStockCLMMPool(ctx, chain, prepared.AssetMint, policy)
+		if poolErr != nil {
+			return VerifiedSwap{}, poolErr
+		}
+		input, output, err = checkXStockCLMMAccounts(message, resolved, policy, prepared.Side, solana.MustPublicKeyFromBase58(prepared.AssetMint), pool)
 	}
-	input, output, err := checkXStockCLMMAccounts(message, resolved, policy, prepared.Side, solana.MustPublicKeyFromBase58(prepared.AssetMint), pool)
 	if err != nil {
 		return VerifiedSwap{}, err
 	}
@@ -146,22 +154,10 @@ func verifyXStockForSigning(ctx context.Context, chain xStockSigningChain, prepa
 	}, nil
 }
 
-func matchesNVDAxInstruction(data []byte, format string, input, quote uint64, slippage uint16) bool {
-	switch format {
-	case "":
-		return len(data) == nvdaCLMMRouteDataLength && bytes.Equal(data[:len(nvdaCLMMRoutePrefix)], nvdaCLMMRoutePrefix[:]) &&
-			binary.LittleEndian.Uint64(data[16:24]) == input && binary.LittleEndian.Uint64(data[24:32]) == quote &&
-			binary.LittleEndian.Uint16(data[32:34]) == slippage && data[34] == 0
-	case NVDAxRouteV2Format:
-		return len(data) == 39 && bytes.Equal(data[:8], nvdaCLMMRouteV2Discriminator[:]) &&
-			binary.LittleEndian.Uint64(data[8:16]) == input && binary.LittleEndian.Uint64(data[16:24]) == quote &&
-			binary.LittleEndian.Uint16(data[24:26]) == slippage &&
-			binary.LittleEndian.Uint16(data[26:28]) == 0 && // platform fee
-			binary.LittleEndian.Uint16(data[28:30]) == 0 && // positive slippage fee
-			bytes.Equal(data[30:], nvdaCLMMRouteV2Plan[:])
-	default:
-		return false
-	}
+func matchesLegacyNVDAxInstruction(data []byte, input, quote uint64, slippage uint16) bool {
+	return len(data) == nvdaCLMMRouteDataLength && bytes.Equal(data[:len(nvdaCLMMRoutePrefix)], nvdaCLMMRoutePrefix[:]) &&
+		binary.LittleEndian.Uint64(data[16:24]) == input && binary.LittleEndian.Uint64(data[24:32]) == quote &&
+		binary.LittleEndian.Uint16(data[32:34]) == slippage && data[34] == 0
 }
 
 func samePublicKeys(actual solana.PublicKeySlice, expected []string) bool {

@@ -16,6 +16,7 @@ from tradingbot_evaluation.replay import (
     Order,
     Quote,
     Replay,
+    _affordable_shares,
     _nanoseconds,
     _SplitUnits,
     executable_quotes,
@@ -63,9 +64,7 @@ def _sleeve_replay(
     # Size from the quote already known at formation, including the configured fee.
     budget_cents = int(budget * 100)
     ask_cents = int(Decimal(formation.ask_usd) * 100)
-    quantity = min(
-        1_000_000, budget_cents * 10_000 // (ask_cents * (10_000 + replay.commission_bps))
-    )
+    quantity = _affordable_shares(budget_cents, ask_cents, replay.commission_bps)
     quantity -= quantity % share_step
     if quantity == 0:
         return None

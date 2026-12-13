@@ -160,17 +160,6 @@ func autotradeHealth(ctx context.Context, getenv func(string) string, accountDSN
 			_, err = market.Price(ctx, wrappedSOLMint)
 			return jupiterReadCode(err, "price_read_failed")
 		}},
-		{"jupiter_quote_api", func() string {
-			key, err := secret_file.Value(getenv, jupiter.APIKeyEnv)
-			if err != nil || key == "" {
-				return "missing_credentials"
-			}
-			market := jupiter.New(key)
-			defer market.CloseIdleConnections()
-			_, err = market.Quote(ctx, quotes.Request{Network: quotes.SolanaMainnet, InputMint: jupiter_autotrade.USDCMint,
-				OutputMint: wrappedSOLMint, InAmount: "10000000"})
-			return jupiterReadCode(err, "indicative_quote_failed")
-		}},
 	}
 	codes := make([]string, len(checks))
 	var workers sync.WaitGroup

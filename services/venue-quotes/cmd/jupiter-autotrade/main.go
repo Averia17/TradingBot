@@ -58,7 +58,7 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 		return writeShadowObservations(ctx, getenv, os.Stdout, before, args[0] == "--shadow-summary")
 	}
 	if len(args) > 0 && args[0] == "--inspect-build-route" {
-		if len(args) != 5 && len(args) != 6 {
+		if len(args) < 5 || len(args) > 7 {
 			return usageError()
 		}
 		return jupiter_route_inspection.Run(ctx, args[1:], getenv, os.Stdout)
@@ -198,7 +198,7 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if config.SchemaVersion == "2" {
 		for _, profile := range config.Profiles {
 			if !policy.AllowsAutomationRoute(profile.Buy) || !policy.AllowsAutomationRoute(profile.Sell) {
-				return errors.New("an asset does not have two owner-signed and budgeted routes")
+				return errors.New("an asset does not have two routes authorized by the owner policy")
 			}
 		}
 	}
@@ -258,7 +258,7 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
-	slot := time.Now().UTC().Truncate(time.Hour)
+	slot := jupiter_autotrade.XStocksResearchSlot(time.Now())
 	if approved != nil {
 		slot = approved.Trade.Slot
 	}
@@ -347,14 +347,16 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		if err != nil {
 			return jupiter_autotrade.Signal{}, err
 		}
-		return evaluate(source, market, accounts, research, observe)(ctx, slot, wallet)
+		return evaluate(source, market, accounts, research, observe, journal.ScheduleResearchFollowUps)(ctx, slot, wallet)
 	}
 	runner, err := jupiter_autotrade.NewRunner(policy.Owner(), readWallet, evaluateWallet, journal, executor)
 	if err != nil {
 		return err
 	}
 	runner.ReportFailures(report)
-	runner.EnablePositionReviews(journal, submissions)
+	if config.SchemaVersion == "1" {
+		runner.EnablePositionReviews(journal, submissions)
+	}
 	if err := runner.EnableControl(control); err != nil {
 		return err
 	}

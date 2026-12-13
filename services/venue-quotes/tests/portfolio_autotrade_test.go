@@ -149,7 +149,8 @@ func TestPortfolioAutotradeUsesModelDecision(t *testing.T) {
 	}
 }
 
-func portfolioChoiceAPI(t *testing.T, job jupiter_autotrade.ResearchJob, now time.Time, actions []string) *httptest.Server {
+func portfolioChoiceAPI(t *testing.T, job jupiter_autotrade.ResearchJob, now time.Time, actions []string,
+	followUps ...map[string]*jupiter_autotrade.FollowUpPlan) *httptest.Server {
 	t.Helper()
 	reports := make(map[string]map[string]string)
 	evidence := make(map[string]string)
@@ -170,11 +171,15 @@ func portfolioChoiceAPI(t *testing.T, job jupiter_autotrade.ResearchJob, now tim
 		if actions[i] == "HOLD" && i == 0 && len(job.Request.Portfolio.Positions) != 0 {
 			horizon["review_after_hours"] = 24
 		}
-		intents = append(intents, map[string]any{"symbol": symbol, "action": actions[i], "notional_usd": notional,
+		intent := map[string]any{"symbol": symbol, "action": actions[i], "notional_usd": notional,
 			"horizon": horizon, "confidence": 0.6, "expected_return_pct": 5,
 			"thesis": []string{"fixture thesis"}, "invalidation_conditions": []string{"fixture invalidation"},
 			"evidence_ids": []string{symbol + ":market_report"}, "max_execution_cost_bps": 50,
-			"decision_id": fmt.Sprintf("00000000-0000-4000-8000-%012d", i+2)})
+			"decision_id": fmt.Sprintf("00000000-0000-4000-8000-%012d", i+2)}
+		if len(followUps) != 0 && followUps[0][symbol] != nil {
+			intent["follow_up"] = followUps[0][symbol]
+		}
+		intents = append(intents, intent)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -206,7 +211,7 @@ func portfolioChoiceAPI(t *testing.T, job jupiter_autotrade.ResearchJob, now tim
 					"result_schema_version": "0.4", "reports": reports,
 					"batch": map[string]any{
 						"schema_version": "0.1", "execution_mode": "research", "run_id": "00000000-0000-4000-8000-000000000001",
-						"portfolio_snapshot_id": job.Request.Portfolio.ID, "as_of": now, "created_at": now, "expires_at": now.Add(time.Minute),
+						"portfolio_snapshot_id": job.Request.Portfolio.ID, "as_of": job.Request.Portfolio.AsOf, "created_at": now, "expires_at": now.Add(time.Minute),
 						"intents": intents, "evidence_hashes": evidence,
 					},
 					"metadata": map[string]any{

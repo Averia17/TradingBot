@@ -26,7 +26,7 @@ func TestPhantomTradeLinkOnlyForOwner(t *testing.T) {
 	stub.command(2, ownerID, "/trade")
 	got := reply(t, ctx, stub)
 	rows := got.Keyboard.Rows
-	if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0].URL != destination ||
+	if len(rows) != 2 || len(rows[0]) != 1 || rows[0][0].URL != destination ||
 		rows[0][0].Data != "" || !got.Preview.Disabled || len(stub.replies) != 0 {
 		t.Fatalf("unexpected Telegram review response: %+v", got)
 	}

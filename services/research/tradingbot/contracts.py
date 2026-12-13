@@ -1,5 +1,6 @@
 """Financial contracts. All intents in this milestone are research-only."""
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, Inexact, localcontext
@@ -95,7 +96,7 @@ class PortfolioSnapshot(Contract):
     reserved_cash_usd: Money = Decimal("0")
     max_position_pct: Annotated[
         DecimalWire, Field(gt=0, le=1, max_digits=20, decimal_places=8)
-    ] = Decimal("0.25")
+    ] = Decimal("1")
     positions: tuple[Position, ...] = ()
 
     @field_validator("as_of")
@@ -122,11 +123,16 @@ class PortfolioSnapshot(Contract):
         return self.cash_usd - self.reserved_cash_usd
 
 
+ReviewAfterHours = Annotated[int, Field(ge=1, le=8_760, strict=True)]
+Confidence = Annotated[float, Field(ge=0, le=1, strict=True)]
+ExpectedReturnPct = Annotated[float, Field(strict=True)]
+
+
 class Horizon(Contract):
     min_hours: Annotated[int, Field(gt=0, strict=True)]
     max_hours: Annotated[int, Field(gt=0, strict=True)]
     review_after_hours: Annotated[
-        Annotated[int, Field(ge=1, le=8_760, strict=True)] | None,
+        ReviewAfterHours | None,
         WithJsonSchema({"type": "integer", "minimum": 1, "maximum": 8_760}, mode="serialization"),
     ] = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -137,6 +143,41 @@ class Horizon(Contract):
         return self
 
 
+class FollowUp(Contract):
+    delay_seconds: Annotated[int, Field(ge=1, le=2_147_483_647, strict=True)]
+    interval_seconds: Annotated[int, Field(ge=1, le=2_147_483_647, strict=True)]
+    max_checks: Annotated[int, Field(ge=1, le=2_147_483_647, strict=True)]
+    price_operator: Literal["at_or_above", "at_or_below"] | None
+    source: Literal["timer", "jupiter_bid", "session_close", "sec_earnings"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    price_usd: Annotated[
+        Money, WithJsonSchema({"type": "string", "pattern": DECIMAL_PATTERN}, mode="validation")
+    ] | None
+
+    @field_validator("price_usd", mode="before")
+    @classmethod
+    def price_wire(cls, value):
+        if value is not None and not isinstance(value, Decimal) and (
+            not isinstance(value, str) or re.fullmatch(DECIMAL_PATTERN, value) is None
+        ):
+            raise ValueError("follow-up price must be a decimal string")
+        return value
+
+    @model_validator(mode="after")
+    def coherent_price(self) -> Self:
+        if (self.price_operator is None) != (self.price_usd is None) or self.price_usd == 0:
+            raise ValueError("a price trigger requires both a direction and a positive USD price")
+        kind = self.trigger_source
+        if (kind in {"jupiter_bid", "session_close"}) != (self.price_usd is not None):
+            raise ValueError("the follow-up source does not match its price condition")
+        return self
+
+    @property
+    def trigger_source(self) -> str:
+        return self.source or ("jupiter_bid" if self.price_usd is not None else "timer")
+
+
 class IntentProposal(Contract):
     symbol: Symbol
     action: Literal["BUY", "SELL", "HOLD", "ADD", "REDUCE"]
@@ -145,13 +186,14 @@ class IntentProposal(Contract):
     notional_usd: Annotated[
         Money, WithJsonSchema({"type": "string", "pattern": DECIMAL_PATTERN}, mode="validation")
     ]
-    confidence: Annotated[float, Field(ge=0, le=1, strict=True)] | None
-    expected_return_pct: Annotated[float, Field(strict=True)] | None
+    confidence: Confidence | None
+    expected_return_pct: ExpectedReturnPct | None
     horizon: Horizon
     thesis: Annotated[tuple[NonEmpty, ...], Field(min_length=1)]
     invalidation_conditions: Annotated[tuple[NonEmpty, ...], Field(min_length=1)]
     evidence_ids: tuple[NonEmpty, ...]
     max_execution_cost_bps: Annotated[int, Field(ge=0, le=1000, strict=True)]
+    follow_up: FollowUp | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def action_amount(self) -> Self:
@@ -165,6 +207,40 @@ class IntentProposal(Contract):
 
 class IntentProposals(Contract):
     intents: Annotated[tuple[IntentProposal, ...], Field(min_length=1)]
+
+    @staticmethod
+    def model_response_schema() -> dict:
+        """Export the strict provider schema for portfolio allocation."""
+        return _ProviderIntentProposals.model_json_schema(mode="validation")
+
+
+class _ProviderHorizon(Horizon):
+    # Structured Outputs requires the key even when there is no scheduled review.
+    review_after_hours: ReviewAfterHours | None
+
+
+class _ProviderFollowUp(FollowUp):
+    source: Literal["timer", "jupiter_bid", "session_close", "sec_earnings"] | None
+
+
+class _ProviderHold(IntentProposal):
+    action: Literal["HOLD"]
+    horizon: _ProviderHorizon
+    follow_up: _ProviderFollowUp | None
+
+
+class _ProviderTrade(IntentProposal):
+    action: Literal["BUY", "SELL", "ADD", "REDUCE"]
+    confidence: Confidence
+    expected_return_pct: ExpectedReturnPct
+    horizon: _ProviderHorizon
+    evidence_ids: Annotated[tuple[NonEmpty, ...], Field(min_length=1)]
+    follow_up: _ProviderFollowUp | None
+
+
+class _ProviderIntentProposals(Contract):
+    # The plain union emits anyOf inside the response object, supported by the provider.
+    intents: Annotated[tuple[_ProviderHold | _ProviderTrade, ...], Field(min_length=1)]
 
 
 class TradeIntent(IntentProposal):

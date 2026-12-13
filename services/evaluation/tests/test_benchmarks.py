@@ -76,6 +76,17 @@ def test_same_funding_commission_and_native_bid_marks():
     assert equal["ending_bid_mark_nav_usd"] == "1116.51"
 
 
+def test_buy_and_hold_sizes_from_cash_above_one_million_shares():
+    replay = load_replay(fixture(cash="1212000.00", quotes=[
+        quote("TSLA", 0, "1.00", "1.00", size=2_000_000),
+        quote("TSLA", 2, "1.00", "1.00", size=2_000_000),
+    ]))
+    hold = run_benchmarks(replay, start_at=timestamp(0), buy_and_hold_symbol="TSLA")["benchmarks"]["buy_and_hold"]
+    assert hold["open_positions"] == {"TSLA": "1200000"}
+    assert hold["simulated_commission_usd"] == "12000.00"
+    assert hold["ending_cash_usd"] == "0.00"
+
+
 def test_formation_excludes_unavailable_records_and_next_quote_must_be_newer():
     replay = load_replay(
         fixture(

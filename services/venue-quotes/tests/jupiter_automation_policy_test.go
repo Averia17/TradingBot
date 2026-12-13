@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"tradingbot/venue-quotes/internal/jupiter_signing"
+	"tradingbot/venue-quotes/internal/jupiter_verify"
 )
 
 func TestSignerCommand_UnsafeBackendsDisabled(t *testing.T) {
@@ -27,6 +28,52 @@ func TestSignerCommand_UnsafeBackendsDisabled(t *testing.T) {
 				t.Fatal("disabled signer mode did not reject safely")
 			}
 		})
+	}
+}
+
+func TestJupiterAutomationPolicy_UsesReservedWalletFunds(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	route := jupiter_verify.RoutePolicy{Owner: usdcMint, InputMint: usdcMint, OutputMint: nvdaMint,
+		ExpiresAt: now.Add(time.Minute), MaximumFeeLamports: "5000", MaximumSlippageBPS: 10}
+	profile, err := jupiter_signing.RouteProfileSHA256(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := jupiter_signing.OwnerPolicyDocument{SchemaVersion: "5", Owner: usdcMint,
+		ExpiresAt: now.Add(time.Hour), AllowAutomation: true, Routes: []jupiter_signing.RouteLimits{{
+			ProfileSHA256: profile, MinimumOutputNumerator: "1", MinimumOutputDenominator: "2",
+			MaximumFeeLamports: "5000", MaximumSlippageBPS: 10,
+		}}}
+	verify := func(document jupiter_signing.OwnerPolicyDocument) (jupiter_signing.OwnerPolicy, error) {
+		t.Helper()
+		wire, err := json.Marshal(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return jupiter_signing.VerifyOwnerPolicy(wire, ed25519.Sign(private, jupiter_signing.OwnerPolicyMessage(wire)), public, now)
+	}
+	policy, err := verify(doc)
+	if err != nil || !policy.AllowsAutomationRoute(route) {
+		t.Fatalf("wallet-funded policy rejected route: %v", err)
+	}
+	if floor, err := policy.MinimumOutputFor(route, "12000000001", now); err != nil || floor != "6000000001" {
+		t.Fatalf("no exact output floor for reserved input: %q, %v", floor, err)
+	}
+	route.MaximumFeeLamports = "5001"
+	if _, err := policy.MinimumOutputFor(route, "12000000001", now); err == nil {
+		t.Fatal("accepted a fee above the owner's route terms")
+	}
+	doc.AllowAutomation = false
+	if manual, err := verify(doc); err != nil || manual.AllowsAutomation() {
+		t.Fatalf("expected wallet-funded limits without automatic signing: %v", err)
+	}
+	doc.Routes[0].MaximumInputAmount = "10000000"
+	if _, err := verify(doc); err == nil {
+		t.Fatal("accepted mixed wallet-funded and fixed input terms")
 	}
 }
 
@@ -66,6 +113,36 @@ func TestJupiterAutomationPolicy_StockUniverseRoutes(t *testing.T) {
 	policy, err := jupiter_signing.VerifyOwnerPolicy(wire, signature, public, now)
 	if err != nil || !policy.AllowsAutomation() {
 		t.Fatalf("signed policy at the route profile limit was rejected: %v", err)
+	}
+}
+
+func TestJupiterAutomationPolicy_ThirtyAssetWalletRoutes(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	doc := jupiter_signing.OwnerPolicyDocument{SchemaVersion: "5", Owner: usdcMint,
+		ExpiresAt: now.Add(time.Hour), AllowAutomation: true}
+	for i := 1; i <= 60; i++ {
+		doc.Routes = append(doc.Routes, jupiter_signing.RouteLimits{
+			ProfileSHA256: fmt.Sprintf("%064x", i), MinimumOutputNumerator: "18446744073709551615",
+			MinimumOutputDenominator: "18446744073709551615", MaximumFeeLamports: "1000000", MaximumSlippageBPS: 10,
+		})
+	}
+	wire, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := jupiter_signing.VerifyOwnerPolicy(wire, ed25519.Sign(private, jupiter_signing.OwnerPolicyMessage(wire)), public, now)
+	if err != nil || !policy.AllowsAutomation() {
+		t.Fatalf("signed policy with BUY and SELL for 30 assets rejected: %v", err)
+	}
+	extra := doc.Routes[0]
+	extra.ProfileSHA256 = fmt.Sprintf("%064x", 61)
+	doc.Routes = append(doc.Routes, extra)
+	if err := jupiter_signing.ValidateOwnerPolicyDocument(doc, now); err == nil {
+		t.Fatal("accepted more routes than the portfolio supports")
 	}
 }
 

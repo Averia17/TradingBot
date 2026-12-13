@@ -19,23 +19,30 @@ import (
 
 func Run(ctx context.Context, args []string, getenv func(string) string, output io.Writer) error {
 	if len(args) == 2 {
-		return inspectBuildRoute(ctx, getenv, args[0], args[1], solana_balance.XStockNVDAMint, "", 0, output)
+		return inspectBuildRoute(ctx, getenv, args[0], args[1], solana_balance.XStockNVDAMint, jupiter.BuildRoute{}, output)
 	}
-	if len(args) < 4 || len(args) > 5 {
-		return errors.New("usage: jupiter-autotrade --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS]")
+	if len(args) < 4 || len(args) > 6 {
+		return errors.New("usage: jupiter-autotrade --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool]")
 	}
-	var maxAccounts uint64
+	route := jupiter.BuildRoute{Pool: args[3]}
+	if args[len(args)-1] == string(jupiter.OrcaWhirlpoolVenue) && len(args) > 4 {
+		route.Venue = jupiter.OrcaWhirlpoolVenue
+		args = args[:len(args)-1]
+	}
+	if len(args) > 5 {
+		return errors.New("unsupported Jupiter Build venue")
+	}
 	if len(args) == 5 {
-		var err error
-		maxAccounts, err = strconv.ParseUint(args[4], 10, 8)
+		maxAccounts, err := strconv.ParseUint(args[4], 10, 8)
 		if err != nil || maxAccounts == 0 || maxAccounts > 64 {
 			return errors.New("Jupiter Build max accounts must be between 1 and 64")
 		}
+		route.MaxAccounts = uint8(maxAccounts)
 	}
-	return inspectBuildRoute(ctx, getenv, args[0], args[1], args[2], args[3], uint8(maxAccounts), output)
+	return inspectBuildRoute(ctx, getenv, args[0], args[1], args[2], route, output)
 }
 
-func inspectBuildRoute(ctx context.Context, getenv func(string) string, side, amount, mint, pool string, maxAccounts uint8, output io.Writer) error {
+func inspectBuildRoute(ctx context.Context, getenv func(string) string, side, amount, mint string, route jupiter.BuildRoute, output io.Writer) error {
 	if _, ok := quotes.PositiveAmount(amount); !ok || (side != "BUY" && side != "SELL") {
 		return errors.New("inspection requires BUY or SELL and a positive raw amount")
 	}
@@ -59,10 +66,10 @@ func inspectBuildRoute(ctx context.Context, getenv func(string) string, side, am
 	client := jupiter.New(apiKey)
 	defer client.CloseIdleConnections()
 	var market *jupiter.BuildMarket
-	if pool == "" {
+	if route.Pool == "" && route.Venue == "" {
 		market, err = jupiter.NewBuildMarket(client, chain)
 	} else {
-		market, err = jupiter.NewBuildMarketForXStock(client, chain, mint, pool, maxAccounts)
+		market, err = jupiter.NewBuildMarketForRoute(client, chain, mint, route)
 	}
 	if err != nil {
 		return err
@@ -75,7 +82,7 @@ func inspectBuildRoute(ctx context.Context, getenv func(string) string, side, am
 	if err != nil {
 		return fmt.Errorf("prepare unsigned direct swap: %w", err)
 	}
-	draft, err := jupiter_verify.InspectXStockBuildProfile(ctx, chain, prepared, pool)
+	draft, err := jupiter_verify.InspectXStockBuildRoute(ctx, chain, prepared, route)
 	if err != nil {
 		return fmt.Errorf("verify unsigned direct swap against finalized chain state: %w", err)
 	}

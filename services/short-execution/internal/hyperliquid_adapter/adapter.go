@@ -20,13 +20,13 @@ const (
 
 type Market struct {
 	AssetID     uint32 `json:"asset_id"`
-	MaxQuantity string `json:"max_quantity"`
+	MaxQuantity string `json:"max_quantity,omitempty"`
 }
 
 type Config struct {
 	PhantomAddress          string            `json:"phantom_address"`
 	AgentAddress            string            `json:"agent_address"`
-	MaxCollateralUSDC       string            `json:"max_collateral_usdc"`
+	MaxCollateralUSDC       string            `json:"max_collateral_usdc,omitempty"`
 	MaxLeverage             int               `json:"max_leverage"`
 	MaxTakerFeeBPS          int               `json:"max_taker_fee_bps"`
 	MinLiquidationBufferBPS int               `json:"min_liquidation_buffer_bps"`
@@ -61,16 +61,16 @@ func New(ctx context.Context, config Config, client *hyperliquid.Client) (*Adapt
 }
 
 func configured(config Config) (*Adapter, error) {
-	collateral := execution.Amount(config.MaxCollateralUSDC)
+	collateral := positive(config.MaxCollateralUSDC)
 	if !address(config.PhantomAddress) || !address(config.AgentAddress) ||
-		strings.EqualFold(config.PhantomAddress, config.AgentAddress) || collateral == nil || collateral.Sign() <= 0 ||
+		strings.EqualFold(config.PhantomAddress, config.AgentAddress) || (config.MaxCollateralUSDC != "" && collateral == nil) ||
 		config.MaxLeverage < 1 || config.MaxLeverage > 100 || config.MaxTakerFeeBPS < 1 || config.MaxTakerFeeBPS > 100 ||
 		config.MinLiquidationBufferBPS < 1 || config.MinLiquidationBufferBPS > 10_000 ||
 		len(config.Markets) < 1 || len(config.Markets) > 16 {
 		return nil, errors.New("invalid Hyperliquid owner policy")
 	}
 	for _, market := range config.Markets {
-		if market.AssetID < 110_000 || positive(market.MaxQuantity) == nil {
+		if market.AssetID < 110_000 || (market.MaxQuantity != "" && positive(market.MaxQuantity) == nil) {
 			return nil, errors.New("invalid Hyperliquid market policy")
 		}
 	}
@@ -113,9 +113,10 @@ func (a *Adapter) authorized(ctx context.Context, until time.Time) error {
 func (a *Adapter) order(intent execution.Intent) (hyperliquid.OrderAction, error) {
 	market, ok := a.config.Markets[intent.Symbol]
 	quantity, collateral := positive(intent.Quantity), execution.Amount(intent.CollateralUSDC)
+	maxQuantity := positive(market.MaxQuantity)
 	if intent.Venue != Venue || intent.MarketID != dex+":"+intent.Symbol || !ok ||
-		quantity == nil || quantity.Cmp(positive(market.MaxQuantity)) > 0 ||
-		collateral == nil || collateral.Cmp(a.collateral) > 0 || intent.Leverage > a.config.MaxLeverage {
+		quantity == nil || (maxQuantity != nil && quantity.Cmp(maxQuantity) > 0) ||
+		collateral == nil || (a.collateral != nil && collateral.Cmp(a.collateral) > 0) || intent.Leverage > a.config.MaxLeverage {
 		return hyperliquid.OrderAction{}, errors.New("Hyperliquid intent is outside the owner policy")
 	}
 	closeShort := intent.Action == execution.CloseShort

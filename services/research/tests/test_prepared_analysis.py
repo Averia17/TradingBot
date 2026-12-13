@@ -135,7 +135,7 @@ def test_analyze_prepared_saves_pinned_evidence_and_one_strict_decision(
                 "notional_usd": "100",
                 "confidence": 0.6,
                 "expected_return_pct": 2.5,
-                "horizon": {"min_hours": 24, "max_hours": 168},
+                "horizon": {"min_hours": 24, "max_hours": 168, "review_after_hours": None},
                 "thesis": ["Review available prepared evidence"],
                 "invalidation_conditions": ["Issuer retracts the announcement"],
                 "evidence_ids": [
@@ -151,7 +151,7 @@ def test_analyze_prepared_saves_pinned_evidence_and_one_strict_decision(
 
     def offline_bridge(entrypoint, request, permit, **kwargs):
         assert entrypoint == "manual.mjs"
-        assert request["schema"] == IntentProposals.model_json_schema(mode="serialization")
+        assert request["schema"] == IntentProposals.model_response_schema()
         inputs.append(json.loads(request["prompt"]))
         assert permit({"kind": "authorize_model_call"}) == {"authorized": True}
         return {"text": json.dumps(response), "usage": [{"inputTokens": 80, "outputTokens": 50}]}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"tradingbot/venue-quotes/internal/quotes"
+	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 const shadowPhaseTimeout = 15 * time.Second
@@ -51,8 +52,13 @@ type ShadowWindow struct {
 // uses only the observation interface and has no path to execution or signing.
 func (store *Postgres) ObserveShadow(ctx context.Context, market ShadowQuoter, job ResearchJob, root string,
 	profiles []ResearchConfig, budget string, outcome <-chan ResearchPoll, reference *ShadowReferenceSource) error {
-	if _, ok := quotes.PositiveAmount(budget); !ok || !job.valid() || len(profiles) == 0 || len(profiles) > 16 || outcome == nil || market == nil {
+	amount, amountOK := quotes.PositiveAmount(budget)
+	if !amountOK || !job.valid() || len(profiles) == 0 || len(profiles) > solana_balance.MaxXStockPortfolio || outcome == nil || market == nil {
 		return ErrStoreInvalid
+	}
+	available, _ := solana_balance.UnreservedAmount(job.USDC, job.ReservedUSDC)
+	if amount > available {
+		return nil
 	}
 	binding, ok := job.executionBinding()
 	if !ok {

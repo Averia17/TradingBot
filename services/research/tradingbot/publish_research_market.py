@@ -45,7 +45,7 @@ _MAX_DESCRIPTOR_BYTES = 256 << 10
 _PRICE_PROVIDER = "yahoo-finance"
 _COLLECTION_PATH = "/v1/research/portfolio-watchlist/collection"
 _MAX_COLLECTION_BYTES = 16 << 10
-COMPOSE_WATCHLIST_ORIGIN = "http://trading-api:8080"
+COMPOSE_WATCHLIST_ORIGIN = "http://market-watchlist-api:8080"
 
 
 def _loopback(hostname: str) -> bool:
@@ -70,7 +70,7 @@ def _read_collection(origin: str, token: str) -> MarketCollection:
         endpoint.scheme != "http" or endpoint.username is not None
         or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment
         or not endpoint.hostname
-        or (origin != COMPOSE_WATCHLIST_ORIGIN and not _loopback(endpoint.hostname))
+        or (origin not in {COMPOSE_WATCHLIST_ORIGIN, "http://trading-api:8080"} and not _loopback(endpoint.hostname))
     ):
         raise ValueError("watchlist API must use numeric loopback or the Compose Trading API origin")
     connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=8)

@@ -22,6 +22,10 @@ func InspectBuildProfile(ctx context.Context, chain xStockSigningChain, prepared
 // InspectXStockBuildProfile binds the draft to the explicitly selected CLMM
 // pool, which must match the finalized Raydium accounts and transaction.
 func InspectXStockBuildProfile(ctx context.Context, chain xStockSigningChain, prepared jupiter.PreparedSwap, pool string) (RoutePolicy, error) {
+	return InspectXStockBuildRoute(ctx, chain, prepared, jupiter.BuildRoute{Pool: pool})
+}
+
+func InspectXStockBuildRoute(ctx context.Context, chain xStockSigningChain, prepared jupiter.PreparedSwap, route jupiter.BuildRoute) (RoutePolicy, error) {
 	tx, _, err := decodeUnsignedV0(prepared.TransactionBase64, true)
 	if err != nil {
 		return RoutePolicy{}, err
@@ -60,7 +64,7 @@ func InspectXStockBuildProfile(ctx context.Context, chain xStockSigningChain, pr
 		ExpiresAt: time.Now().UTC().Add(time.Minute),
 		NVDAxCLMM: &NVDAxCLMMProfile{
 			RouteInstructionFormat: NVDAxRouteV2Format, MessageLayoutSHA256: layout, MintDataSHA256: mint.MintDataSHA256,
-			Pool: pool,
+			Pool: route.Pool, Venue: route.Venue,
 			ComputeBudgetCaps: ComputeBudgetCaps{
 				MaximumUnits: budget.Units, MaximumMicroLamportsPerUnit: budget.MicroLamportsPerUnit,
 				MaximumPriorityFeeLamports: budget.PriorityFeeLamports,

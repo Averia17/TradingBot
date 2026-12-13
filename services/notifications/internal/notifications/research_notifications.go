@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -56,31 +57,14 @@ func (d *researchAnalysisDetails) startMessage() string {
 }
 
 func (c *PortfolioCommands) pollResearchNotifications(ctx context.Context) {
-	var sentID int64
 	var failed bool
 	ticker := time.NewTicker(researchNotificationsPoll)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		var err error
-		if sentID != 0 {
-			// A temporary failure to acknowledge must not resend a confirmed message.
-			err = c.research.ackNotification(ctx, sentID)
-			if err == nil {
-				sentID = 0
-				failed = false
-				continue
-			}
-		} else {
-			var event researchNotification
-			event, err = c.research.nextNotification(ctx)
-			if err == nil && event.ID != 0 {
-				err = c.sendResearchNotification(ctx, event)
-				if err == nil {
-					sentID = event.ID
-					failed = false
-					continue
-				}
-			}
+		moved, err := c.deliverResearchNotification(ctx)
+		if moved {
+			failed = false
+			continue
 		}
 		if err != nil && !failed && ctx.Err() == nil {
 			slog.Warn("TradingAgents notifications unavailable", "error", err)
@@ -94,9 +78,30 @@ func (c *PortfolioCommands) pollResearchNotifications(ctx context.Context) {
 	}
 }
 
+func (c *PortfolioCommands) deliverResearchNotification(ctx context.Context) (bool, error) {
+	event, err := c.research.nextNotification(ctx)
+	if err != nil || event.ID == 0 {
+		return false, err
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return false, err
+	}
+	id := fmt.Sprintf("%s:%d", event.JobID, event.ID)
+	if _, err := c.research.receipts.deliver(ctx, researchNotificationsPath, id, payload, func(ctx context.Context) error {
+		return c.sendResearchNotification(ctx, event)
+	}); err != nil {
+		return false, err
+	}
+	if err := c.research.ackNotification(ctx, event.ID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (c *PortfolioCommands) sendResearchNotification(ctx context.Context, event researchNotification) error {
 	if event.Status == "leased" {
-		return c.sendRefreshStatus(ctx, event.JobID, event.Details.startMessage())
+		return c.sendRefreshStatus(ctx, 0, event.JobID, event.Details.startMessage())
 	}
 	job := researchRefreshJob{ID: event.JobID, Status: event.Status, StopReason: event.StopReason}
 	if event.Status == "completed" {
@@ -109,7 +114,7 @@ func (c *PortfolioCommands) sendResearchNotification(ctx context.Context, event 
 			return errInvalidResearchRefresh
 		}
 	}
-	return c.sendRefreshJob(ctx, job)
+	return c.sendRefreshJob(ctx, 0, job)
 }
 
 func (c *researchClient) nextNotification(ctx context.Context) (researchNotification, error) {

@@ -331,6 +331,12 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
 
+  notification-postgres:
+    extends:
+      file: ../notifications/compose.yaml
+      service: notification-postgres
+    profiles: [paper-notifications-direct]
+
   notifications-paper:
     extends:
       file: ../notifications/compose.yaml
@@ -339,7 +345,7 @@ services:
     environment:
       <<: *paper-fill-kafka
       TRADINGBOT_NOTIFICATION_GROUP: ${TRADINGBOT_PAPER_NOTIFICATION_GROUP:-tradingbot-paper-telegram-v1}
-    networks: [events, telegram-egress]
+    networks: [events, telegram-egress, notification-db]
     read_only: true
 
   evaluation:
@@ -360,6 +366,7 @@ volumes:
   paper-entry-journal:
   paper-review-journal:
   kafka-data:
+  notification-data:
 
 secrets:
   telegram_bot_token:
@@ -382,3 +389,5 @@ networks:
   events:
     internal: true
   telegram-egress:
+  notification-db:
+    internal: true

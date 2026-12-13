@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,7 +29,7 @@ func TestHelpCommand(t *testing.T) {
 		}
 		for _, err := range []error{
 			commands.ConfigureResearch(backend.URL),
-			commands.ConfigureResearchRefresh(strings.Repeat("a", 64)),
+			commands.ConfigureResearchRefresh(strings.Repeat("a", 64), nil),
 			commands.ConfigureHealth(fmt.Sprintf(`[{"name":"Trading API","url":%q}]`, backend.URL), nil, nil),
 			commands.ConfigurePhantomReview("https://trade.example.net/review"),
 		} {
@@ -37,6 +38,10 @@ func TestHelpCommand(t *testing.T) {
 			}
 		}
 		ctx := runCommands(t, commands)
+		waitFor(t, ctx, stub.menuSet.Load)
+		if got, want := <-stub.menus, []string{"research_report", "health", "portfolio", "papers", "trade", "help"}; !slices.Equal(got, want) {
+			t.Fatalf("Telegram menu = %v, want %v", got, want)
+		}
 		stub.command(1, ownerID+1, "/help")
 		waitFor(t, ctx, func() bool { return stub.offset.Load() == 2 })
 		if len(stub.replies) != 0 {
@@ -44,18 +49,28 @@ func TestHelpCommand(t *testing.T) {
 		}
 		stub.command(2, ownerID, "/help")
 		help := reply(t, ctx, stub)
+		for _, label := range []string{"Последний отчёт", "Список наблюдения", "Состояние системы", "PAPER-портфель",
+			"Торговля Jupiter", "Запустить анализ TradingAgents"} {
+			findButton(t, help, label)
+		}
+		if strings.Contains(help.Text, "/papers add") {
+			t.Fatalf("unexpected command reference in menu: %q", help.Text)
+		}
+		stub.click(3, ownerID, findButton(t, help, "Ручные команды"))
+		reference := reply(t, ctx, stub)
+		if !reference.Edited {
+			t.Fatal("opening the command reference sent a new message")
+		}
 		for _, command := range []string{
 			"/help", "/start", "/portfolio", "/portfolio positions", "/portfolio performance [7d|30d|all]",
 			"/research", "/research report", "/papers", "/papers available [префикс]", "/papers add ТИКЕР",
 			"/papers remove ТИКЕР", "/health", "/trade", "/positions", "/performance", "/paper_add", "/paper_remove", "/healthcheck",
 		} {
-			if !strings.Contains(help.Text, command) {
-				t.Errorf("help omitted %q: %q", command, help.Text)
+			if !strings.Contains(reference.Text, command) {
+				t.Errorf("help omitted %q: %q", command, reference.Text)
 			}
 		}
-		findButton(t, help, "Сохранённые отчёты")
-		findButton(t, help, "Список бумаг")
-		stub.command(3, ownerID, "/start")
+		stub.command(4, ownerID, "/start")
 		if got := reply(t, ctx, stub); got.Text != help.Text {
 			t.Fatalf("/start returned %q, want the same text as /help", got.Text)
 		}
@@ -63,6 +78,10 @@ func TestHelpCommand(t *testing.T) {
 	t.Run("help_only", func(t *testing.T) {
 		bot, stub := telegramCommands(t)
 		ctx := startCommands(t, bot, "", "", "")
+		waitFor(t, ctx, stub.menuSet.Load)
+		if got := <-stub.menus; !slices.Equal(got, []string{"help"}) {
+			t.Fatalf("Telegram menu in help-only configuration = %v", got)
+		}
 		stub.command(1, ownerID, "/help")
 		help := reply(t, ctx, stub)
 		if !strings.Contains(help.Text, "/help") || len(help.Keyboard.Rows) != 0 {
@@ -78,7 +97,7 @@ func TestHelpCommand(t *testing.T) {
 
 func TestPortfolioSubcommands(t *testing.T) {
 	payload := fixture(t, "valid-paper-portfolio-report")
-	periods := []string{"30d", "7d", "7d", "30d"}
+	periods := []string{"30d", "7d", "7d", "30d", "all"}
 	var requests atomic.Int32
 	analytics := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		period := r.URL.Query().Get("period")
@@ -90,6 +109,7 @@ func TestPortfolioSubcommands(t *testing.T) {
 	})
 	bot, stub := telegramCommands(t)
 	ctx := startCommands(t, bot, analytics.URL, "", "")
+	var periodsCard telegramMessage
 	for i, step := range []struct{ command, expected string }{
 		{"/portfolio positions", "equity:ABC"},
 		{"/portfolio performance 7d", "1.25%"},
@@ -98,12 +118,44 @@ func TestPortfolioSubcommands(t *testing.T) {
 		{"/portfolio performance 1d", "/portfolio performance [7d|30d|all]"},
 	} {
 		stub.command(int64(i+1), ownerID, step.command)
-		if got := reply(t, ctx, stub).Text; !strings.Contains(got, step.expected) {
-			t.Fatalf("%s: %q, want %q", step.command, got, step.expected)
+		message := reply(t, ctx, stub)
+		if !strings.Contains(message.Text, step.expected) {
+			t.Fatalf("%s: %q, want %q", step.command, message.Text, step.expected)
 		}
+		if step.command == "/performance 7d" {
+			periodsCard = message
+		}
+	}
+	stub.click(6, ownerID, findButton(t, periodsCard, "Всё время"))
+	all := reply(t, ctx, stub)
+	if !all.Edited || findButton(t, all, "✓ Всё время") != "period:all" {
+		t.Fatalf("period selection did not update the current card: %+v", all)
+	}
+	stub.click(7, ownerID, findButton(t, all, "Детали расчёта"))
+	if details := reply(t, ctx, stub); !details.Edited ||
+		!strings.Contains(details.Text, "Запрошенный период: all") {
+		t.Fatalf("calculation details used a different period: %+v", details)
 	}
 	if got := int(requests.Load()); got != len(periods) {
 		t.Fatalf("analytics requests = %d, want %d", got, len(periods))
+	}
+}
+
+func TestScreenNavigationWithStaleTelegramMessage(t *testing.T) {
+	bot, stub := telegramCommands(t)
+	ctx := startCommands(t, bot, "", "", "")
+	unchanged := "Bad Request: message is not modified"
+	stub.editError.Store(&unchanged)
+	stub.click(1, ownerID, "menu:commands")
+	waitFor(t, ctx, func() bool { return stub.offset.Load() == 2 })
+	if len(stub.replies) != 0 {
+		t.Fatal("an unchanged screen produced a duplicate message")
+	}
+	deleted := "Bad Request: message to edit not found"
+	stub.editError.Store(&deleted)
+	stub.click(2, ownerID, "menu:commands")
+	if got := reply(t, ctx, stub); got.Edited || !strings.Contains(got.Text, "Команды TradingBot") {
+		t.Fatalf("a deleted card did not reopen: %+v", got)
 	}
 }
 
@@ -115,6 +167,7 @@ func TestPortfolioCommand(t *testing.T) {
 		{"summary_success", payload, "", "1013.5 USD"},
 		{"positions_success", payload, "Позиции", "equity:ABC"},
 		{"performance_success", payload, "Доходность", "1.25%"},
+		{"account_details", payload, "Детали счёта", "Реализованный P&L счёта"},
 		{"invalid_amount", strings.Replace(payload, `"1013.5"`, `"1e3"`, 1), "", "Отчёт PAPER сейчас недоступен."},
 		{"invalid_schema", strings.Replace(payload, `"1.0"`, `"2.0"`, 1), "", "Отчёт PAPER сейчас недоступен."},
 	} {
@@ -134,6 +187,9 @@ func TestPortfolioCommand(t *testing.T) {
 			if tc.button != "" {
 				stub.click(2, ownerID, findButton(t, got, tc.button))
 				got = reply(t, ctx, stub)
+				if !got.Edited {
+					t.Fatal("opening portfolio details sent a new message")
+				}
 			}
 			if !strings.Contains(got.Text, tc.text) || requests.Load() != 1 || len(stub.replies) != 0 {
 				t.Fatalf("unexpected Telegram response %q, analytics requests=%d", got.Text, requests.Load())
@@ -174,7 +230,7 @@ func TestResearchArchive(t *testing.T) {
 		ctx := startCommands(t, bot, "", research.URL, "")
 		stub.command(1, ownerID, "/start")
 		start := reply(t, ctx, stub)
-		button := findButton(t, start, "Аналитика TradingAgents")
+		button := findButton(t, start, "Последний отчёт")
 		stub.click(2, ownerID+1, button)
 		stub.click(3, ownerID, button)
 		first := reply(t, ctx, stub)
@@ -187,7 +243,7 @@ func TestResearchArchive(t *testing.T) {
 		if !strings.Contains(second.Text, "Анализ позиций") || reads.Load() != 1 || stub.clicks.Load() != 2 {
 			t.Fatalf("invalid paged archive response: %q, reads=%d, callbacks=%d", second.Text, reads.Load(), stub.clicks.Load())
 		}
-		stub.click(5, ownerID, findButton(t, second, "Дальше"))
+		stub.click(5, ownerID, findButton(t, second, "Следующая →"))
 		if details := reply(t, ctx, stub); !strings.Contains(details.Text, "Инструментальный тезис") {
 			t.Fatalf("missing full report details: %q", details.Text)
 		}
@@ -209,6 +265,7 @@ func TestResearchArchive(t *testing.T) {
 }
 
 func TestResearchRefreshSuccess(t *testing.T) {
+	dsn := researchNotificationTestDatabase(t)
 	const jobID = "9a7e35e4-7fae-40be-9d96-c586cb95bad2"
 	token := strings.Repeat("a", 64)
 	var starts, reads, acked atomic.Int32
@@ -258,8 +315,9 @@ func TestResearchRefreshSuccess(t *testing.T) {
 		}
 	})
 	bot, stub := telegramCommands(t)
-	ctx := startCommands(t, bot, "", research.URL, token)
-	stub.command(1, ownerID, "/research report")
+	receipts := openTestDeliveryReceipts(t, t.Context(), dsn, bot)
+	ctx := startCommandsWithReceipts(t, bot, "", research.URL, token, receipts)
+	stub.command(1, ownerID, "/research_report")
 	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "Сохранённых отчётов") || starts.Load() != 0 {
 		t.Fatalf("archive lookup returned %q, jobs started=%d", got, starts.Load())
 	}
@@ -294,7 +352,7 @@ func TestResearchRefreshRefusal(t *testing.T) {
 		{"empty_inputs", `{"error":"research_input_unavailable","category":"dependency","detail":"PRIVATE EXTERNAL TEXT"}`,
 			"Проверьте счёт PAPER и обновление архива рыночных данных.", http.StatusServiceUnavailable},
 		{"no_targets", `{"error":"research_input_unavailable","reason":"research_no_targets"}`,
-			"Выберите бумагу через /papers available", http.StatusUnprocessableEntity},
+			"Для анализа нужна хотя бы одна бумага", http.StatusUnprocessableEntity},
 		{"market_archive", `{"error":"research_input_unavailable","reason":"research_market_unavailable"}`,
 			"Для выбранных бумаг нет актуальных данных в архиве.", http.StatusServiceUnavailable},
 		{"expired_job", fmt.Sprintf(`{"schema_version":"1.0","status":"expired","job_id":%q,"stop_reason":"research_snapshot_expired"}`, jobID),
@@ -317,8 +375,12 @@ func TestResearchRefreshRefusal(t *testing.T) {
 			bot, stub := telegramCommands(t)
 			ctx := startCommands(t, bot, "", research.URL, strings.Repeat("a", 64))
 			stub.command(1, ownerID, "/research")
-			if got := reply(t, ctx, stub).Text; !strings.Contains(got, tc.text) || strings.Contains(got, "PRIVATE EXTERNAL TEXT") {
-				t.Fatalf("unexpected Telegram response %q", got)
+			card := reply(t, ctx, stub)
+			if !strings.Contains(card.Text, tc.text) || strings.Contains(card.Text, "PRIVATE EXTERNAL TEXT") {
+				t.Fatalf("unexpected Telegram response %q", card.Text)
+			}
+			if tc.name == "no_targets" {
+				findButton(t, card, "Добавить бумагу")
 			}
 		})
 	}

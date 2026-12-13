@@ -80,6 +80,18 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 	defer func() { _ = os.Remove(scheduleReadyFile) }()
 	reconciliation.Go(func() {
 		for reconcileCtx.Err() == nil {
+			err := serveResearchFollowUps(reconcileCtx, getenv, accountDSN)
+			if reconcileCtx.Err() != nil {
+				return
+			}
+			slog.Error("Jupiter research follow-up worker stopped", "error", err)
+			if !waitUntil(reconcileCtx, time.Now().Add(5*time.Second)) {
+				return
+			}
+		}
+	})
+	reconciliation.Go(func() {
+		for reconcileCtx.Err() == nil {
 			err := pollApprovedTrades(reconcileCtx, getenv, accountDSN, executionDSN, report)
 			if err == nil || reconcileCtx.Err() != nil {
 				return

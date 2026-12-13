@@ -1,15 +1,37 @@
 package solana_balance
 
 const (
-	XStockNVDAMint = "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"
-	XStockTSLAMint = "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB"
+	MaxXStockPortfolio = 30
+	XStockNVDAMint     = "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"
+	XStockTSLAMint     = "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB"
 )
 
 // xStockSymbols pins the Solana deployments published by the xStocks issuer
-// for the 16 selected live equities. A mint identity alone grants no execution
+// for the selected watchlist and the original registry. A mint identity grants no execution
 // rights. Route approval separately pins token state and transaction accounts.
-// Source: https://api.backed.fi/api/v2/public/assets/{symbol} (2026-12-03).
+// Source: https://api.backed.fi/api/v2/public/assets/{symbol} (2026-12-13).
 var xStockSymbols = map[string]string{
+	"XsDZMGEU8zadWFCkTtPBoPWYcUX3JHVmghnwf2Mve2q": "ADBEx",
+	"XsQZdaWUAGC4R3fgD2N1fupKvJfJq6YM51ccnsLUWFA": "AMATx",
+	"XsXcJ6GZ9kVnjqGsjBnktRcuwMBmvKWh8S93RefZ1rF": "AMDx",
+	"XsrsM2RgtYxXqxmy4iWgxQJUkkHG1U5wzi74sVNUW8m": "ANETx",
+	"XshuHQ6o6SVpUNawvnnTMxsZ4tacZsNgVCLorv7TkFq": "ASMLx",
+	"XseQvfvuDT3KHKiwPNW1gcjfHbFjEMVTV5NJzDdNQmu": "BKNGx",
+	"XsrB8RyBpbMWm8zCQutdT2n95BgNj4rJFfxuhHFjk2v": "CDNSx",
+	"Xs7xXqkcK7K8urEqGg52SECi79dRp2cEKKuYjUePYDw": "CRWDx",
+	"Xsr3pdLQyXvDJBFgpR5nexCEZwXvigb8wbPYp4YoNFf": "CSCOx",
+	"XsDYSbgLh3T7oh59UmRX1F5WjDgJD3nmzACaG5LR1MB": "EBAYx",
+	"XspwhyYPdWVM8XBHZnpS9hgyag9MKjLRyE3tVfmCbSr": "IBMx",
+	"XsfodJMz7SyMNsSgATVDcbuMiQDqQoAiRTL1xuyHNUn": "INTUx",
+	"XsApJFV9MAktqnAc6jqzsHVujxkGm9xcSUffaBoYLKC": "MAx",
+	"XsQLZycSZ7QnBBdBXQaTbQdiUcbRqjNJgyBGAMzhHav": "MUx",
+	"XsBnEFd2EtpwBRNVfN8qLZcVUnuqXRaGCSEEFChLfxL": "NOWx",
+	"XsjFwUPiLofddX5cWFHW35GCbXcSu1BCUGfxoQAQjeL": "ORCLx",
+	"XsQ6NfzzLH8nspjrB9X8R2K64Zz7Tnxqu12juDiMPMW": "PANWx",
+	"XsUUG8bjFN2KvzLTpzavvEKdAjMAeLTZiTeAQJ9uhvB": "QCOMx",
+	"XsafvsGtzFqqHgTnA3aPC83EAMkacU5mcGtcSayhpVV": "TSMx",
+	"XsAsZLF4MmsvS1sDxRMrUz7REjHfwbC9UAMXSRBqgEB": "UBERx",
+	"XsqgsbXwWogGJsNcVZ3TyVouy2MbTkfCFhCGGGcQZ2p": "Vx",
 	"XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp": "AAPLx",
 	"Xs3eBt7uRfJX8QUs4suhyU8p2M6DoUDrJyWBa8LLZsg": "AMZNx",
 	"XsgSaSvNSqLTtFuyWPBhK9196Xb9Bbdyjj4fH3cPJGo": "AVGOx",

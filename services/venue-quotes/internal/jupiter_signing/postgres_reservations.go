@@ -563,10 +563,10 @@ func (store *PostgresReservations) encodeReservation(reservation Reservation) (r
 	inputProgram, outputProgram := solana.TokenProgramID, solana.TokenProgramID
 	if route.NVDAxCLMM != nil {
 		switch {
-		case route.InputMint == solana_balance.XStockNVDAMint && route.OutputMint == "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" &&
+		case solana_balance.IsXStockMint(route.InputMint) && route.OutputMint == "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" &&
 			route.InputDecimals == 8 && route.OutputDecimals == 6:
 			inputProgram = solana.Token2022ProgramID
-		case route.OutputMint == solana_balance.XStockNVDAMint && route.InputMint == "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" &&
+		case solana_balance.IsXStockMint(route.OutputMint) && route.InputMint == "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" &&
 			route.OutputDecimals == 8 && route.InputDecimals == 6:
 			outputProgram = solana.Token2022ProgramID
 		default:
@@ -670,7 +670,8 @@ func reservationTokenMatches(account *solana_balance.TokenAccount, mint string, 
 func reservationCapacity(balanceText, heldText string, extra uint64) bool {
 	balance, balanceOK := reservationAmount(balanceText)
 	held, heldOK := reservationAmount(heldText)
-	return balanceOK && heldOK && held <= balance && extra <= balance-held
+	available, availableOK := solana_balance.UnreservedAmount(balance, held)
+	return balanceOK && heldOK && availableOK && extra <= available
 }
 
 func reservationAmount(value string) (uint64, bool) {

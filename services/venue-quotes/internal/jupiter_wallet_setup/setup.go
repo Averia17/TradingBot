@@ -14,9 +14,8 @@ import (
 const BatchSize = 6
 
 type Account struct {
-	Mint      solana.PublicKey
-	Program   solana.PublicKey
-	setupOnly bool
+	Mint    solana.PublicKey
+	Program solana.PublicKey
 }
 
 func Accounts(mints []string) ([]Account, error) {
@@ -29,28 +28,23 @@ func Accounts(mints []string) ([]Account, error) {
 }
 
 func XStockAccounts(mints []string) ([]Account, error) {
-	if len(mints) == 0 || len(mints) > 16 {
-		return nil, errors.New("wallet setup requires one to sixteen approved xStocks")
+	if len(mints) > solana_balance.MaxXStockPortfolio {
+		return nil, errors.New("wallet setup exceeds the supported xStock portfolio size")
 	}
-	return xStockAccounts(mints, false)
+	return SetupOnlyAccounts(mints)
 }
 
 func SetupOnlyAccounts(mints []string) ([]Account, error) {
 	if len(mints) == 0 {
 		return nil, errors.New("wallet setup requires at least one approved xStock")
 	}
-	return xStockAccounts(mints, true)
-}
-
-func xStockAccounts(mints []string, allowSetupOnly bool) ([]Account, error) {
 	accounts := make([]Account, 0, len(mints))
 	for i, mint := range mints {
-		setupOnly := allowSetupOnly && setupOnlySymbols[mint] != ""
-		if !(solana_balance.IsXStockMint(mint) || setupOnly) || slices.Contains(mints[:i], mint) {
+		if !solana_balance.IsXStockMint(mint) || slices.Contains(mints[:i], mint) {
 			return nil, errors.New("wallet setup only supports distinct approved xStocks")
 		}
 		accounts = append(accounts, Account{
-			Mint: solana.MustPublicKeyFromBase58(mint), Program: solana.Token2022ProgramID, setupOnly: setupOnly,
+			Mint: solana.MustPublicKeyFromBase58(mint), Program: solana.Token2022ProgramID,
 		})
 	}
 	return accounts, nil
@@ -64,7 +58,7 @@ func DraftTransaction(payer, owner solana.PublicKey, accounts []Account, blockha
 	instructions := make([]solana.Instruction, 0, len(accounts))
 	for i, account := range accounts {
 		mint := account.Mint.String()
-		xstock := solana_balance.IsXStockMint(mint) || (account.setupOnly && setupOnlySymbols[mint] != "")
+		xstock := solana_balance.IsXStockMint(mint)
 		if !((mint == jupiter_autotrade.USDCMint && account.Program == solana.TokenProgramID) ||
 			(xstock && account.Program == solana.Token2022ProgramID)) ||
 			slices.Contains(accounts[:i], account) {

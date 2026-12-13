@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -13,7 +14,10 @@ import (
 )
 
 // Consume sends one Kafka record at a time and acknowledges only confirmed deliveries.
-func Consume(ctx context.Context, brokers []string, topic, group string, send func(context.Context, string) error) error {
+func Consume(ctx context.Context, brokers []string, topic, group string, receipts *DeliveryReceipts, send func(context.Context, string) error) error {
+	if receipts == nil {
+		return errors.New("notification delivery receipts are required")
+	}
 	kafka, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumeTopics(topic),
@@ -35,14 +39,14 @@ func Consume(ctx context.Context, brokers []string, topic, group string, send fu
 
 	slog.Info("polling Kafka for notifications", "topic", topic, "group", group)
 	for ctx.Err() == nil {
-		if err := pollAndDeliver(ctx, kafka, send); err != nil {
+		if err := pollAndDeliver(ctx, kafka, receipts, send); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func pollAndDeliver(ctx context.Context, kafka *kgo.Client, send func(context.Context, string) error) error {
+func pollAndDeliver(ctx context.Context, kafka *kgo.Client, receipts *DeliveryReceipts, send func(context.Context, string) error) error {
 	fetches := kafka.PollRecords(ctx, 1)
 	defer kafka.AllowRebalance()
 	if ctx.Err() != nil {
@@ -56,25 +60,46 @@ func pollAndDeliver(ctx context.Context, kafka *kgo.Client, send func(context.Co
 		return nil
 	}
 	record := records.Next()
-	id, message, err := decodeMessage(record)
-	if err != nil {
+	if err := deliverRecord(ctx, receipts, record, send); err != nil {
 		return fmt.Errorf("Kafka record %s[%d]@%d: %w", record.Topic, record.Partition, record.Offset, err)
 	}
-	if string(record.Key) != id {
-		return fmt.Errorf("Kafka record %s[%d]@%d key does not match the event ID", record.Topic, record.Partition, record.Offset)
-	}
-	if err := send(ctx, message); err != nil {
-		return fmt.Errorf("send event %s from Kafka record %s[%d]@%d: %w", id, record.Topic, record.Partition, record.Offset, err)
-	}
 
-	// Finish the offset commit even if shutdown arrives after Telegram accepted the message.
+	// Finish the offset commit during shutdown after a durable receipt or rejection.
 	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 	defer cancel()
 	if err := kafka.CommitRecords(commit, record); err != nil {
-		return fmt.Errorf("Telegram accepted event %s but Kafka record %s[%d]@%d was not confirmed committed: %w",
-			id, record.Topic, record.Partition, record.Offset, err)
+		return fmt.Errorf("Kafka record %s[%d]@%d was not confirmed committed: %w",
+			record.Topic, record.Partition, record.Offset, err)
 	}
-	slog.Info("notification delivered", "event_id", id, "topic", record.Topic,
+	return nil
+}
+
+func deliverRecord(ctx context.Context, receipts *DeliveryReceipts, record *kgo.Record, send func(context.Context, string) error) error {
+	id, message, err := decodeMessage(record)
+	if err != nil {
+		return rejectRecord(ctx, receipts, record, "invalid_payload")
+	}
+	if string(record.Key) != id {
+		return rejectRecord(ctx, receipts, record, "event_key_mismatch")
+	}
+	delivered, err := receipts.deliver(ctx, record.Topic, id, record.Value, func(ctx context.Context) error {
+		return send(ctx, message)
+	})
+	if errors.Is(err, errDeliveryConflict) {
+		return rejectRecord(ctx, receipts, record, "event_content_conflict")
+	}
+	if delivered {
+		slog.Info("notification delivered", "event_id", id, "topic", record.Topic,
+			"partition", record.Partition, "offset", record.Offset)
+	}
+	return err
+}
+
+func rejectRecord(ctx context.Context, receipts *DeliveryReceipts, record *kgo.Record, reason string) error {
+	if err := receipts.reject(ctx, record, reason); err != nil {
+		return err
+	}
+	slog.Warn("Kafka notification rejected", "reason", reason, "topic", record.Topic,
 		"partition", record.Partition, "offset", record.Offset)
 	return nil
 }

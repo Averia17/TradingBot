@@ -131,8 +131,13 @@ func (c *PortfolioCommands) handleTradingCommand(ctx context.Context, args []str
 		return c.telegram.Send(ctx, "Обрабатывается сделка. Повторите команду через несколько секунд.")
 	}
 	if err != nil || mode.Revision <= 0 {
-		return c.telegram.Send(ctx, "Управление торговлей Jupiter сейчас недоступно.")
+		return c.showScreen(ctx, 0, "Управление торговлей Jupiter сейчас недоступно.",
+			[][]telegramButton{{menuButton("Проверить режим", "trade")}})
 	}
+	return c.showScreen(ctx, 0, tradingModeText(mode), [][]telegramButton{{menuButton("Обновить режим", "trade")}})
+}
+
+func tradingModeText(mode tradingMode) string {
 	state := "Пауза"
 	if mode.Manual {
 		state = "Ручное подтверждение покупок и продаж"
@@ -145,13 +150,13 @@ func (c *PortfolioCommands) handleTradingCommand(ctx context.Context, args []str
 		}
 		return "OFF"
 	}
-	return c.telegram.Send(ctx, fmt.Sprintf("Jupiter · %s\nManual %s · Live %s", state, flag(mode.Manual), flag(mode.Live)))
+	return fmt.Sprintf("Jupiter · %s\nManual %s · Live %s", state, flag(mode.Manual), flag(mode.Live))
 }
 
-func (c *PortfolioCommands) handleTradingCallback(ctx context.Context, callback, data string) error {
+func (c *PortfolioCommands) handleTradingCallback(ctx context.Context, callback, data string, messageID int64, messageText string) error {
 	action, id, found := strings.Cut(strings.TrimPrefix(data, "trade:"), ":")
 	if !found || (action != "approve" && action != "decline") || !tradeReviewID.MatchString(id) {
-		return nil
+		return c.answerCallback(ctx, callback, "Заявка недоступна.")
 	}
 	input := struct {
 		Approve bool `json:"approve"`
@@ -167,7 +172,17 @@ func (c *PortfolioCommands) handleTradingCallback(ctx context.Context, callback,
 	if input.Approve {
 		result = "Подтверждение принято. Проверяю текущую цену перед отправкой."
 	}
-	return c.answerCallback(ctx, callback, result)
+	answerErr := c.answerCallback(ctx, callback, result)
+	if messageID > 0 && messageText != "" {
+		text := strings.SplitN(messageText, "\n\nСтатус заявки\n", 2)[0]
+		editErr := c.telegram.editScreen(ctx, messageID, text+"\n\nСтатус заявки\n"+result, &telegramKeyboard{
+			Rows: [][]telegramButton{{menuButton("Режим торговли", "trade")}},
+		})
+		if editErr != nil && !errors.Is(editErr, errMessageUnchanged) && !errors.Is(editErr, errMessageNotEditable) {
+			return errors.Join(answerErr, editErr)
+		}
+	}
+	return answerErr
 }
 
 func (c *PortfolioCommands) pollTradeReviews(ctx context.Context) {
@@ -225,10 +240,14 @@ func (c *PortfolioCommands) sendTradeReview(ctx context.Context, review tradeRev
 	}
 	message := fmt.Sprintf("Jupiter · %s %s\n%s %s → минимум %s %s\n%s\nПри подтверждении бот проверит текущую цену.\nСетевая комиссия на момент предложения %s SOL\nMint %s",
 		side, review.Symbol, input, from, output, to, priceLimit, tradeDecimal(fee, 9), review.Asset)
-	keyboard := &telegramKeyboard{Rows: [][]telegramButton{{
-		{Text: "Подтвердить", CallbackData: "trade:approve:" + review.ID},
-		{Text: "Отклонить", CallbackData: "trade:decline:" + review.ID},
-	}}}
+	approve := "Подтвердить покупку"
+	if review.Side == "SELL" {
+		approve = "Подтвердить продажу"
+	}
+	keyboard := &telegramKeyboard{Rows: [][]telegramButton{
+		{{Text: approve, CallbackData: "trade:approve:" + review.ID, Style: "primary"}},
+		{{Text: "Отклонить заявку", CallbackData: "trade:decline:" + review.ID}},
+	}}
 	return c.telegram.sendMessage(ctx, message, keyboard)
 }
 

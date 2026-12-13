@@ -33,6 +33,7 @@ type alert struct {
 	Source    string `json:"source"`
 	Code      string `json:"code"`
 	Reference string `json:"reference"`
+	Detail    string `json:"detail,omitempty"`
 }
 
 func decodeAlert(reader io.Reader) (alert, error) {
@@ -43,6 +44,11 @@ func decodeAlert(reader io.Reader) (alert, error) {
 		event.Version != "1" || !alertSource.MatchString(event.Source) ||
 		!alertCode.MatchString(event.Code) || !alertReference.MatchString(event.Reference) {
 		return alert{}, errors.New("invalid operational alert")
+	}
+	brief := event.Source == "jupiter-autotrade" && event.Code == "research_follow_ups"
+	if ((event.Detail != "") != brief) || len(event.Detail) > 3500 ||
+		(brief && strings.TrimSpace(event.Detail) != event.Detail) {
+		return alert{}, errors.New("invalid research brief")
 	}
 	return event, nil
 }
@@ -73,7 +79,7 @@ func (o *Outbox) AlertHandler(token string, producer *kgo.Client) (http.Handler,
 				"The alert outbox has reached its concurrent request limit.", "Retry with the original source, code and reference.")
 			return
 		}
-		event, err := decodeAlert(http.MaxBytesReader(w, r.Body, 1024))
+		event, err := decodeAlert(http.MaxBytesReader(w, r.Body, 16<<10))
 		if err != nil {
 			writeAlertProblem(w, http.StatusBadRequest, "invalid_alert", "validation",
 				"The operational alert did not match the v1 envelope or exceeded its size limit.", "Check the schema version, source, code and reference.")
@@ -88,6 +94,11 @@ func (o *Outbox) AlertHandler(token string, producer *kgo.Client) (http.Handler,
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := o.handoff(ctx, alertQueueName, event.id(), payload); err != nil {
+			if errors.Is(err, ErrConflict) {
+				writeAlertProblem(w, http.StatusConflict, "alert_content_conflict", "conflict",
+					"This alert identity is already bound to different content.", "Retry using the original alert content or use a new reference for a new event.")
+				return
+			}
 			writeAlertProblem(w, http.StatusServiceUnavailable, "alert_handoff_unconfirmed", "dependency",
 				"Trade Events could not confirm durable acceptance of the alert.", "Check the outbox database and retry using the original source, code and reference.")
 			return

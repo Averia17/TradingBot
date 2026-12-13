@@ -8,7 +8,8 @@ import (
 	"testing"
 )
 
-func TestScheduledResearchNotificationAckRetry(t *testing.T) {
+func TestScheduledResearchNotificationAckRetryAfterRestart(t *testing.T) {
+	dsn := researchNotificationTestDatabase(t)
 	const refreshPath = "/v1/research/portfolio-refresh"
 	const path = refreshPath + "/notifications"
 	const jobID = "9a7e35e4-7fae-40be-9d96-c586cb95bad2"
@@ -59,30 +60,39 @@ func TestScheduledResearchNotificationAckRetry(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	bot, stub := telegramCommands(t)
-	ctx := startCommands(t, bot, "", research.URL, token)
-	start := reply(t, ctx, stub)
-	for _, line := range []string{
-		"Начался новый анализ", "Портфельный анализ PAPER", "Бумаги (2) — AAPL, NVDA", "Старт — 2026-10-19 20:01:02 UTC",
-		"Снимок портфеля — 2026-10-19 20:01:00 UTC", "не старше 2026-10-19 20:00:00 UTC",
-		"Профиль стратегии — swing_3d_early_entry_v1", "Версия политики — paper-v2",
-		"Резерв кэша для ADD — 12.50%",
-	} {
-		if !strings.Contains(start.Text, line) {
-			t.Fatalf("start notification %q missing %q", start.Text, line)
+	if !t.Run("first_delivery", func(t *testing.T) {
+		bot, stub := telegramCommands(t)
+		receipts := openTestDeliveryReceipts(t, t.Context(), dsn, bot)
+		ctx := startCommandsWithReceipts(t, bot, "", research.URL, token, receipts)
+		start := reply(t, ctx, stub)
+		for _, line := range []string{
+			"Начался новый анализ", "Портфельный анализ PAPER", "Бумаги (2) — AAPL, NVDA", "Старт — 2026-10-19 20:01:02 UTC",
+			"Снимок портфеля — 2026-10-19 20:01:00 UTC", "не старше 2026-10-19 20:00:00 UTC",
+			"Профиль стратегии — swing_3d_early_entry_v1", "Версия политики — paper-v2",
+			"Резерв кэша для ADD — 12.50%",
+		} {
+			if !strings.Contains(start.Text, line) {
+				t.Fatalf("start notification %q missing %q", start.Text, line)
+			}
 		}
-	}
-	if strings.Contains(start.Text, "Лимит вызовов модели") {
-		t.Fatalf("start notification advertised a historical quota: %q", start.Text)
-	}
-	stub.click(1, ownerID, findButton(t, start, "Проверить статус"))
-	if message := reply(t, ctx, stub); !strings.Contains(message.Text, "Ожидается ответ.") ||
-		!strings.Contains(message.Text, "С начала прошло") || !strings.Contains(message.Text, "Бумаги (2) — AAPL, NVDA") {
-		t.Fatalf("unexpected status reply: %q", message.Text)
+		if strings.Contains(start.Text, "Лимит вызовов модели") {
+			t.Fatalf("start notification advertised a historical quota: %q", start.Text)
+		}
+		stub.click(1, ownerID, findButton(t, start, "Проверить статус"))
+		if message := reply(t, ctx, stub); !message.Edited || !strings.Contains(message.Text, "Ожидается ответ.") ||
+			!strings.Contains(message.Text, "С начала прошло") || !strings.Contains(message.Text, "Бумаги (2) — AAPL, NVDA") {
+			t.Fatalf("unexpected status reply: %q", message.Text)
+		}
+		waitFor(t, ctx, func() bool { return startAckAttempts.Load() == 1 })
+	}) {
+		return
 	}
 	statusRequested.Store(true)
+	bot, stub := telegramCommands(t)
+	receipts := openTestDeliveryReceipts(t, t.Context(), dsn, bot)
+	ctx := startCommandsWithReceipts(t, bot, "", research.URL, token, receipts)
 	if message := reply(t, ctx, stub).Text; !strings.Contains(message, "Все попытки исчерпаны") ||
-		!strings.Contains(message, jobID) || !strings.Contains(message, "уведомление worker") {
+		!strings.Contains(message, jobID) || !strings.Contains(message, "уведомление об ошибке") {
 		t.Fatalf("unexpected terminal notification after acknowledgment retry: %q", message)
 	}
 	waitFor(t, ctx, func() bool { return acknowledged.Load() == 2 })

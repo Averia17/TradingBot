@@ -24,7 +24,7 @@ def test_once_uses_only_trading_api_watchlist(tmp_path, monkeypatch, publish_res
     assert result.returncode == int(publish_result != 0)
     assert len(calls) == 1
     assert calls[0][:3] == [sys.executable, "-m", "tradingbot.publish_research_market"]
-    assert calls[0][calls[0].index("--watchlist-api") + 1] == "http://trading-api:8080"
+    assert calls[0][calls[0].index("--watchlist-api") + 1] == "http://market-watchlist-api:8080"
     assert "--watchlist" not in calls[0]
 
 

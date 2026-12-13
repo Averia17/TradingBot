@@ -24,8 +24,9 @@ func decodeAlert(raw []byte) (string, string, error) {
 		Source    string `json:"source"`
 		Code      string `json:"code"`
 		Reference string `json:"reference"`
+		Detail    string `json:"detail,omitempty"`
 	}
-	if len(raw) > 1024 {
+	if len(raw) > 16<<10 {
 		return "", "", errors.New("operational alert exceeds size limit")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -36,6 +37,15 @@ func decodeAlert(raw []byte) (string, string, error) {
 		return "", "", errors.New("invalid operational alert")
 	}
 	digest := sha256.Sum256([]byte(event.Source + "\n" + event.Code + "\n" + event.Reference))
+	if event.Source == "jupiter-autotrade" && event.Code == "research_follow_ups" {
+		if event.Detail == "" || len(event.Detail) > 3500 || strings.TrimSpace(event.Detail) != event.Detail {
+			return "", "", errors.New("invalid research brief")
+		}
+		return hex.EncodeToString(digest[:]), event.Detail + "\n\nЗадание — " + event.Reference, nil
+	}
+	if event.Detail != "" || len(raw) > 1024 {
+		return "", "", errors.New("invalid operational alert detail")
+	}
 	copy := describeAlert(event.Source, event.Code)
 	reference := "Операция — " + event.Reference
 	if event.Source == "research-worker" {

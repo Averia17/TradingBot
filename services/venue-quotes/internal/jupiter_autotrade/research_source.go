@@ -49,19 +49,23 @@ type ResearchPoll struct {
 	BatchExpiresAt     time.Time
 	ExecutionWalletSHA string
 	Usage              *ShadowModelUsage
+	OutcomeAmountRaw   string
 	Decisions          []ResearchDecision
 }
 
 // ResearchDecision carries evidence for observation. Only Signal is consumed by the runner.
 type ResearchDecision struct {
-	Symbol            string `json:"symbol"`
-	ID                string `json:"decision_id"`
-	Action            string `json:"action"`
-	ExpectedReturnPct string `json:"expected_return_pct,omitempty"`
-	MinHours          int    `json:"min_hours"`
-	MaxHours          int    `json:"max_hours"`
-	BuyUSDC           uint64 `json:"buy_usdc_raw,omitempty,string"`
-	Confidence        string `json:"confidence,omitempty"`
+	Symbol            string        `json:"symbol"`
+	ID                string        `json:"decision_id"`
+	Action            string        `json:"action"`
+	ExpectedReturnPct string        `json:"expected_return_pct,omitempty"`
+	MinHours          int           `json:"min_hours"`
+	MaxHours          int           `json:"max_hours"`
+	BuyUSDC           uint64        `json:"buy_usdc_raw,omitempty,string"`
+	Confidence        string        `json:"confidence,omitempty"`
+	Summary           string        `json:"-"`
+	Invalidation      []string      `json:"-"`
+	FollowUp          *FollowUpPlan `json:"-"`
 }
 
 type ShadowModelUsage struct {
@@ -94,6 +98,8 @@ func NewResearchSource(baseURL, token string) (*ResearchSource, error) {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
+
+func (source *ResearchSource) CloseIdleConnections() { source.http.CloseIdleConnections() }
 
 // CheckAccess verifies the Trading API actually separates scheduler and worker
 // credentials. An unprotected dev server cannot satisfy this check.
@@ -136,6 +142,19 @@ func (source *ResearchSource) Result(ctx context.Context, job ResearchJob, now t
 		!now.Before(job.Request.Portfolio.AsOf.Add(maxAge)) {
 		return ResearchPoll{}, ErrResearchResultInvalid
 	}
+	return source.readResult(ctx, job, now, maxAge, false)
+}
+
+// FollowUpResult validates a historical completion at its recorded receipt
+// time. It is read-only and does not expose a signal to an executor.
+func (source *ResearchSource) FollowUpResult(ctx context.Context, job ResearchJob) (ResearchPoll, error) {
+	if !job.valid() || job.Request.FollowUpObservation == nil {
+		return ResearchPoll{}, errResearchInput
+	}
+	return source.readResult(ctx, job, time.Now().UTC(), job.ValidUntil.Sub(job.Request.Portfolio.AsOf), true)
+}
+
+func (source *ResearchSource) readResult(ctx context.Context, job ResearchJob, now time.Time, maxAge time.Duration, historical bool) (ResearchPoll, error) {
 	path := researchJobsPath + "/" + job.ID
 	var response researchJobReceipt
 	if err := source.exchange(ctx, http.MethodGet, path, nil, maxJobResponse, &response); err != nil {
@@ -154,7 +173,18 @@ func (source *ResearchSource) Result(ctx context.Context, job ResearchJob, now t
 	if err := source.exchange(ctx, http.MethodGet, path+"/result", nil, maxResearchResponse, &result); err != nil {
 		return ResearchPoll{}, err
 	}
-	return checkResearchResult(job, response.CreatedAt, result, now.UTC(), maxAge)
+	at := now.UTC()
+	if historical && !result.CompletedAt.After(now) {
+		at = result.CompletedAt.UTC()
+	}
+	poll, err := checkResearchResult(job, response.CreatedAt, result, at, maxAge)
+	if historical {
+		if poll.Signal != nil {
+			poll.OutcomeAmountRaw = poll.Signal.RawAmount
+		}
+		poll.Signal = nil
+	}
+	return poll, err
 }
 
 func (source *ResearchSource) exchange(ctx context.Context, method, path string, body []byte, maxBody int64, decode any) error {
@@ -209,13 +239,14 @@ func (source *ResearchSource) exchange(ctx context.Context, method, path string,
 func (job ResearchJob) valid() bool {
 	request := job.Request
 	portfolio := request.Portfolio
+	available, availableValid := solana_balance.UnreservedAmount(job.USDC, job.ReservedUSDC)
 	if !solana_balance.ValidAddress(job.Owner) || !researchHashPattern.MatchString(job.SnapshotSHA256) ||
 		!researchUUIDPattern.MatchString(job.ID) || job.ID != request.ID || job.Slot.IsZero() ||
 		!researchHashPattern.MatchString(job.BindingSHA256) ||
 		portfolio.AsOf.IsZero() || portfolio.AsOf.Before(job.Slot) || !job.ValidUntil.After(portfolio.AsOf) ||
 		!researchUUIDPattern.MatchString(portfolio.ID) || portfolio.Currency != "USD" || portfolio.CashAsset != "USDC" ||
-		job.ReservedUSDC > job.USDC || request.Version != researchJobVersion || request.AnalysisMode != "prepared_provider" ||
-		!job.validTradeScope() || len(request.RequestedSymbols) != len(request.Bindings) ||
+		!availableValid || request.Version != researchJobVersion || request.AnalysisMode != "prepared_provider" ||
+		!job.validTradeScope() || !job.validFollowUp() || len(request.RequestedSymbols) != len(request.Bindings) ||
 		!validResearchBindings(request.Bindings) ||
 		!researchIDPattern.MatchString(request.PolicyVersion) || request.MaxLLMCalls != 1 ||
 		!request.DataManifest.valid() || !request.IdentityRegistry.valid() || request.DataManifest.Ref == request.IdentityRegistry.Ref {
@@ -235,7 +266,7 @@ func (job ResearchJob) valid() bool {
 	if !ok {
 		return false
 	}
-	cash, reserved := researchCash(job.USDC, job.ReservedUSDC, rate)
+	cash, reserved := researchCash(job.USDC, available, rate)
 	if cash != portfolio.Cash || reserved != portfolio.ReservedCash {
 		return false
 	}

@@ -84,8 +84,8 @@ func TestTradingControlCommandsAndOwnerApproval(t *testing.T) {
 		!strings.Contains(notice.Text, "0.00000502 SOL") || strings.Contains(notice.Text, "Котировка до") {
 		t.Fatalf("incorrect price or fee in notice: %q", notice.Text)
 	}
-	approve := findButton(t, notice, "Подтвердить")
-	_ = findButton(t, notice, "Отклонить")
+	approve := findButton(t, notice, "Подтвердить покупку")
+	_ = findButton(t, notice, "Отклонить заявку")
 	stub.click(1, ownerID, approve)
 	stub.command(2, ownerID, "/trade manual off")
 	stub.command(3, chatID, "/trade status")
@@ -95,14 +95,28 @@ func TestTradingControlCommandsAndOwnerApproval(t *testing.T) {
 	if confirmed.Load() != 0 || modeChanges.Load() != 0 {
 		t.Fatal("non-owner changed trading state")
 	}
-	stub.click(4, chatID, approve)
-	sell := reply(t, ctx, stub)
-	if !strings.Contains(sell.Text, "0.23456789 NVDAx → минимум 10 USDC") ||
-		!strings.Contains(sell.Text, "по этой цене или дороже") || findButton(t, sell, "Подтвердить") != "trade:approve:"+sellID {
-		t.Fatalf("incorrect price protection in SELL notice: %q", sell.Text)
+	stub.clickMessage(4, chatID, approve, notice.Text)
+	var sell telegramMessage
+	edited, priceChecked := false, false
+	for !edited || !priceChecked || sell.Text == "" {
+		card := reply(t, ctx, stub)
+		if !card.Edited {
+			if strings.Contains(card.Text, "Текущая цена хуже подтверждённой. Сделка не отправлена.") {
+				priceChecked = true
+			} else {
+				sell = card
+			}
+			continue
+		}
+		if !strings.Contains(card.Text, "Подтверждение принято") || len(card.Keyboard.Rows) != 1 ||
+			findButton(t, card, "Режим торговли") != "menu:trade" {
+			t.Fatalf("unexpected handled review card: %+v", card)
+		}
+		edited = true
 	}
-	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "Текущая цена хуже подтверждённой. Сделка не отправлена.") {
-		t.Fatalf("missing price check result: %q", got)
+	if !strings.Contains(sell.Text, "0.23456789 NVDAx → минимум 10 USDC") ||
+		!strings.Contains(sell.Text, "по этой цене или дороже") || findButton(t, sell, "Подтвердить продажу") != "trade:approve:"+sellID {
+		t.Fatalf("incorrect price protection in SELL notice: %q", sell.Text)
 	}
 	stub.command(5, chatID, "/trade manual off")
 	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "Manual OFF · Live ON") || !strings.Contains(got, "Автоматические покупки и продажи") {

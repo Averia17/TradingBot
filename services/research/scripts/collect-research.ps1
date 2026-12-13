@@ -4,8 +4,7 @@ param(
     [string]$Output,
     [ValidateNotNullOrEmpty()]
     [string[]]$Symbols,
-    [string]$SecUserAgent = $env:TRADINGBOT_SEC_USER_AGENT,
-    [string]$CashUSD = "1000"
+    [string]$SecUserAgent = $env:TRADINGBOT_SEC_USER_AGENT
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +43,7 @@ if ($symsWithFeeds.Count -gt 0) {
     $sources += @("--source", $newsPath, $newsPin)
 }
 
-uv --directory $research run --offline --frozen tradingbot prepare-research --symbols @Symbols @sources --cash-usd $CashUSD --output $prepared
+uv --directory $research run --offline --frozen tradingbot prepare-research --symbols @Symbols @sources --output $prepared
 if ($LASTEXITCODE -ne 0) {
     throw "Research snapshot preparation failed"
 }

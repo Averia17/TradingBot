@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -15,8 +16,13 @@ import (
 
 const briefTitle = "Краткий анализ"
 
-var actionInRussian = map[string]string{
-	"HOLD": "Без изменений", "BUY": "Купить", "ADD": "Докупить", "SELL": "Продать", "REDUCE": "Сократить",
+var actionPresentation = map[string]struct {
+	priority int
+	marker   string
+}{
+	"BUY": {0, "🟢 "}, "SELL": {0, "🔴 "},
+	"ADD": {1, "🟢 "}, "REDUCE": {1, "🔴 "},
+	"HOLD": {2, ""},
 }
 
 func portfolioBrief(intents []contract.Intent, archivedReasons map[string]string) researchSection {
@@ -25,8 +31,11 @@ func portfolioBrief(intents []contract.Intent, archivedReasons map[string]string
 	}
 	var body strings.Builder
 	reasonLimit := max(55, min(200, 2900/len(intents)-30))
-	for _, intent := range intents {
-		fmt.Fprintf(&body, "%s · %s (%s)\n", intent.Symbol, intent.Action, actionInRussian[intent.Action])
+	ordered := slices.Clone(intents)
+	slices.SortStableFunc(ordered, func(a, b contract.Intent) int {
+		return actionPresentation[a.Action].priority - actionPresentation[b.Action].priority
+	})
+	for _, intent := range ordered {
 		var reason string
 		if len(intent.Thesis) > 0 && isRussianThesis(intent.Thesis[0]) {
 			reason = intent.Thesis[0]
@@ -36,8 +45,12 @@ func portfolioBrief(intents []contract.Intent, archivedReasons map[string]string
 		if reason == "" {
 			reason = "Обоснование сохранено в полном отчёте на языке оригинала."
 		}
-		body.WriteString(shortenRussianReason(reason, reasonLimit))
-		body.WriteString("\n\n")
+		if intent.Action == "HOLD" {
+			fmt.Fprintf(&body, "%s · HOLD — %s\n", intent.Symbol, shortenRussianReason(reason, min(90, reasonLimit)))
+		} else {
+			fmt.Fprintf(&body, "%s%s · %s\n%s\n\n", actionPresentation[intent.Action].marker,
+				intent.Symbol, intent.Action, shortenRussianReason(reason, reasonLimit))
+		}
 	}
 	return researchSection{Title: briefTitle, Text: strings.TrimSpace(body.String())}
 }

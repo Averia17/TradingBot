@@ -1,5 +1,82 @@
 {
   "$defs": {
+    "FollowUp": {
+      "additionalProperties": false,
+      "properties": {
+        "delay_seconds": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Delay Seconds",
+          "type": "integer"
+        },
+        "interval_seconds": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Interval Seconds",
+          "type": "integer"
+        },
+        "max_checks": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "title": "Max Checks",
+          "type": "integer"
+        },
+        "price_operator": {
+          "anyOf": [
+            {
+              "enum": [
+                "at_or_above",
+                "at_or_below"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Price Operator"
+        },
+        "source": {
+          "anyOf": [
+            {
+              "enum": [
+                "timer",
+                "jupiter_bid",
+                "session_close",
+                "sec_earnings"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Source"
+        },
+        "price_usd": {
+          "anyOf": [
+            {
+              "pattern": "^(?:0|[1-9][0-9]{0,11})(?:\\.[0-9]{1,8})?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Price Usd"
+        }
+      },
+      "required": [
+        "delay_seconds",
+        "interval_seconds",
+        "max_checks",
+        "price_operator",
+        "price_usd"
+      ],
+      "title": "FollowUp",
+      "type": "object"
+    },
     "Horizon": {
       "additionalProperties": false,
       "properties": {
@@ -110,6 +187,17 @@
           "minimum": 0,
           "title": "Max Execution Cost Bps",
           "type": "integer"
+        },
+        "follow_up": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FollowUp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "decision_id": {
           "format": "uuid",

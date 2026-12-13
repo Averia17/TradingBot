@@ -19,6 +19,7 @@ from tradingbot_evaluation.replay import (
     MAX_INPUT_BYTES,
     MAX_PREFIX_EVENTS,
     MAX_PREFIX_SYMBOLS,
+    MAX_REPLAY_SHARES,
     NativeAccountState,
     Order,
     Quote,
@@ -508,7 +509,7 @@ def _matching_order(
         quantity = int(notional // reference)
         if quantity > held_quantity or (intent.action == "REDUCE" and quantity == held_quantity):
             return None, "size_mismatch"
-    if not 1 <= quantity <= 1_000_000:
+    if not 1 <= quantity <= MAX_REPLAY_SHARES:
         return None, "unsupported_order_quantity"
 
     audit["quantity"] = quantity

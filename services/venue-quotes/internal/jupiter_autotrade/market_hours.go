@@ -5,7 +5,10 @@ import (
 	_ "time/tzdata" // Include IANA time zones in the scratch production image.
 )
 
-const XStocksResearchOffset = 7 * time.Minute
+// XStocksResearchInterval is the cadence of regular portfolio research in whole minutes.
+const XStocksResearchInterval = time.Hour
+
+const XStocksResearchOffset = (7 * time.Minute) % XStocksResearchInterval
 
 var newYork, newYorkError = time.LoadLocation("America/New_York")
 
@@ -72,22 +75,27 @@ func shadowRegularSession(at time.Time) bool {
 	return minute >= 9*60+30 && minute < closeMinute
 }
 
-// NextXStocksResearchRun returns the next open :07 slot, or zero when calendar
+// XStocksResearchSlot identifies the regular portfolio occurrence for at.
+func XStocksResearchSlot(at time.Time) time.Time {
+	return at.UTC().Truncate(XStocksResearchInterval)
+}
+
+// NextXStocksResearchRun returns the next open slot, or zero when calendar
 // coverage ends. It does not replay passed slots after downtime.
 func NextXStocksResearchRun(after time.Time) time.Time {
 	if newYorkError != nil {
 		return time.Time{}
 	}
-	next := after.UTC().Truncate(time.Hour).Add(XStocksResearchOffset)
-	if !next.After(after) {
-		next = next.Add(time.Hour)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, newYork)
+	if after.Before(start) {
+		after = start.Add(-time.Nanosecond)
 	}
-	start := time.Date(2026, 1, 1, 0, 0, 0, 0, newYork).UTC().Add(XStocksResearchOffset)
-	if next.Before(start) {
-		next = start
+	next := XStocksResearchSlot(after).Add(XStocksResearchOffset)
+	if !next.After(after) {
+		next = next.Add(XStocksResearchInterval)
 	}
 	end := time.Date(marketCalendarLastYear+1, 1, 1, 0, 0, 0, 0, newYork)
-	for ; next.Before(end); next = next.Add(time.Hour) {
+	for ; next.Before(end); next = next.Add(XStocksResearchInterval) {
 		if XStocksResearchOpen(next) {
 			return next
 		}

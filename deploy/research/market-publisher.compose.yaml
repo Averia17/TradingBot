@@ -10,7 +10,9 @@ services:
 
   trading-api:
     restart: ${TRADINGBOT_DESKTOP_RESTART_POLICY:-unless-stopped}
-    networks: [market-collection]
+    networks:
+      market-collection:
+        aliases: [market-watchlist-api]
     depends_on:
       trading-api-accounts:
         condition: service_healthy
@@ -34,11 +36,15 @@ services:
       - /run/secrets/research_refresh_token
       - --sec-contact-file
       - /run/secrets/sec_contact
+      - --follow-up-port
+      - '8088'
+      - --follow-up-token-file
+      - /run/secrets/follow_up_capture_token
     depends_on:
       trading-api:
         condition: service_healthy
     networks: [market-collection, market-egress]
-    secrets: [research_refresh_token, sec_contact]
+    secrets: [research_refresh_token, sec_contact, follow_up_capture_token]
     volumes:
       - type: bind
         source: ${TRADINGBOT_RESEARCH_ARCHIVE_DIR:?set the shared research archive}
@@ -60,3 +66,5 @@ networks:
 secrets:
   sec_contact:
     file: ${TRADINGBOT_MARKET_SEC_CONTACT_FILE:?set the SEC User-Agent file}
+  follow_up_capture_token:
+    file: ${TRADINGBOT_MARKET_FOLLOW_UP_TOKEN_FILE:-${TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_SECRET_FILE:?set the research refresh token file}}

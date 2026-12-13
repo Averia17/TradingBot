@@ -2,6 +2,8 @@ package notifications
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -69,10 +72,17 @@ func (c *PortfolioCommands) ConfigureHealth(config string, brokers, topics []str
 
 type healthResult struct{ name, code string }
 
-func (c *PortfolioCommands) sendHealth(ctx context.Context) error {
+const summaryFailureLimit = 5
+
+type cachedHealthReport struct {
+	key   string
+	pages []string
+}
+
+func (c *PortfolioCommands) sendHealth(ctx context.Context, messageID int64, detailed bool) error {
 	h := c.health
 	if h == nil {
-		return c.telegram.Send(ctx, "НЕ OK · проверки /health не настроены")
+		return c.showScreen(ctx, messageID, "Проверки состояния системы пока не настроены.", nil)
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -84,35 +94,87 @@ func (c *PortfolioCommands) sendHealth(ctx context.Context) error {
 		workers.Go(func() { results[i+1] = h.probe(checkCtx, target) })
 	}
 	workers.Wait()
-	lines := []string{"OK · Notifications / Telegram"}
-	failed := 0
+	passed := []string{"OK · Notifications / Telegram"}
+	var failed []string
 	for _, group := range results {
 		for _, result := range group {
 			if result.code == "ok" {
-				lines = append(lines, "OK · "+result.name)
+				passed = append(passed, "OK · "+result.name)
 			} else {
-				lines = append(lines, "НЕ OK · "+result.name+" ("+result.code+")")
-				failed++
+				failed = append(failed, "🔴 "+result.name+" ("+result.code+")")
 			}
 		}
 	}
 	if len(h.targets) == 0 {
-		lines = append(lines, "НЕ OK · список сервисов и внешних API пуст")
-		failed++
+		failed = append(failed, "🔴 Список сервисов и внешних API пуст")
 	}
-	header := fmt.Sprintf("Проверка системы · %d сбоев", failed)
+	header := fmt.Sprintf("✅ Состояние системы\nПроверок пройдено — %d", len(passed))
+	if len(failed) != 0 {
+		header = fmt.Sprintf("⚠️ Состояние системы\nСбоев — %d · проверок пройдено — %d", len(failed), len(passed))
+	}
+	rows := [][]telegramButton{{
+		{Text: "Проверить снова", CallbackData: menuCallbackPrefix + "health"},
+		{Text: "Все проверки", CallbackData: menuCallbackPrefix + "health_details"},
+	}}
+	lines := failed
+	if detailed {
+		lines = append(lines, passed...)
+	} else if len(lines) > summaryFailureLimit {
+		hidden := len(lines) - summaryFailureLimit
+		lines = append(lines[:summaryFailureLimit:summaryFailureLimit], fmt.Sprintf("Ещё сбоев — %d", hidden))
+	}
+	var pages []string
 	page := header
 	for _, line := range lines {
 		// 1500 code points comfortably fit even with UTF-16 surrogate pairs.
 		if len([]rune(page))+len([]rune(line))+1 > 1500 {
-			if err := c.telegram.Send(ctx, page); err != nil {
-				return err
-			}
+			pages = append(pages, page)
 			page = header
 		}
 		page += "\n" + line
 	}
-	return c.telegram.Send(ctx, page)
+	if !detailed {
+		return c.showScreen(ctx, messageID, page, rows)
+	}
+	pages = append(pages, page)
+	sum := sha256.Sum256([]byte(strings.Join(pages, "\n")))
+	c.healthReport = cachedHealthReport{base64.RawURLEncoding.EncodeToString(sum[:12]), pages}
+	return c.showHealthPage(ctx, messageID, 0)
+}
+
+func (c *PortfolioCommands) handleHealthPage(ctx context.Context, id, data string, messageID int64) error {
+	key, pageText, found := strings.Cut(data, ":")
+	page, err := strconv.Atoi(pageText)
+	if !found || len(c.healthReport.pages) == 0 || err != nil || page < 0 ||
+		page >= len(c.healthReport.pages) || key != c.healthReport.key {
+		c.acknowledgeCallback(ctx, id, "")
+		return c.showScreen(ctx, messageID, "Этот список проверок устарел.",
+			[][]telegramButton{{menuButton("Проверить заново", "health_details")}})
+	}
+	c.acknowledgeCallback(ctx, id, "")
+	return c.showHealthPage(ctx, messageID, page)
+}
+
+func (c *PortfolioCommands) showHealthPage(ctx context.Context, messageID int64, page int) error {
+	report := c.healthReport
+	text := report.pages[page]
+	var rows [][]telegramButton
+	if len(report.pages) > 1 {
+		pageButton := func(label string, target int) telegramButton {
+			return telegramButton{Text: label, CallbackData: fmt.Sprintf("health-page:%s:%d", report.key, target)}
+		}
+		var nav []telegramButton
+		if page > 0 {
+			nav = append(nav, pageButton("← Предыдущая", page-1))
+		}
+		if page+1 < len(report.pages) {
+			nav = append(nav, pageButton("Следующая →", page+1))
+		}
+		rows = append(rows, nav)
+		text += fmt.Sprintf("\n\nСтраница %d из %d", page+1, len(report.pages))
+	}
+	rows = append(rows, []telegramButton{menuButton("К сводке", "health"), menuButton("Повторить все проверки", "health_details")})
+	return c.showScreen(ctx, messageID, text, rows)
 }
 
 func (h *healthChecks) probe(ctx context.Context, target healthTarget) []healthResult {

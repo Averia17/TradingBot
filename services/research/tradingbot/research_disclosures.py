@@ -54,10 +54,7 @@ def _bind_disclosures(
 def collect_disclosures(
     root: Path, executable: Path, contact_file: Path, entries: Sequence[RegistryEntry], *, urgent: set[str] | None = None,
 ) -> list[ArchiveRecord]:
-    with contact_file.open("r", encoding="utf-8") as source:
-        contact = source.read(513).strip()
-    if not contact or len(contact) > 512 or any(char in contact for char in "\r\n\x00"):
-        raise ValueError("invalid SEC User-Agent file")
+    contact = _read_contact(contact_file)
 
     cache = root / ".sec-disclosures"
     cache.mkdir(exist_ok=True)
@@ -85,16 +82,10 @@ def collect_disclosures(
     with TemporaryDirectory(dir=cache) as staging:
         stage = Path(staging)
         draft = stage / "capture.json"
-        args = [str(executable.resolve(strict=True)), "--symbols", ",".join(due), "--out", str(draft)]
+        args = ["--symbols", ",".join(due), "--out", str(draft)]
         for entry in due.values():
             args.extend(["--issuer", f"{entry.symbol}={entry.sec_cik}"])
-        try:
-            subprocess.run(
-                args, env=os.environ | {"TRADINGBOT_SEC_USER_AGENT": contact}, timeout=150,
-                stdout=subprocess.DEVNULL, check=True,
-            )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            raise DisclosureCaptureError("SEC capture failed for " + ", ".join(due)) from exc
+        _capture(executable, contact, args, timeout=150)
 
         grouped: dict[str, list[ArchiveRecord]] = defaultdict(list)
         for record in _read_archive(draft).records:
@@ -109,3 +100,35 @@ def collect_disclosures(
             candidate.write_text(stored.model_dump_json(), encoding="utf-8")
             candidate.replace(paths[symbol])
     return result
+
+
+def collect_follow_up_earnings(
+    executable: Path, contact_file: Path, entry: RegistryEntry, after: datetime,
+) -> tuple[ArchiveRecord, ...]:
+    if entry.sec_cik is None:
+        raise ValueError(f"{entry.symbol}: no SEC CIK in the pinned registry")
+    with TemporaryDirectory() as staging:
+        draft = Path(staging) / "earnings.json"
+        args = ["--symbols", entry.symbol, "--issuer", f"{entry.symbol}={entry.sec_cik}",
+                "--out", str(draft), "--earnings-after", after.isoformat()]
+        _capture(executable, _read_contact(contact_file), args, timeout=25)
+        records = _read_archive(draft).records
+    return _bind_disclosures(records, entry) if records else ()
+
+
+def _read_contact(contact_file: Path) -> str:
+    with contact_file.open("r", encoding="utf-8") as source:
+        contact = source.read(513).strip()
+    if not contact or len(contact) > 512 or any(char in contact for char in "\r\n\x00"):
+        raise ValueError("invalid SEC User-Agent file")
+    return contact
+
+
+def _capture(executable: Path, contact: str, args: Sequence[str], *, timeout: int) -> None:
+    try:
+        subprocess.run(
+            [str(executable.resolve(strict=True)), *args], env=os.environ | {"TRADINGBOT_SEC_USER_AGENT": contact},
+            timeout=timeout, stdout=subprocess.DEVNULL, check=True,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise DisclosureCaptureError("SEC capture failed for " + args[1]) from exc

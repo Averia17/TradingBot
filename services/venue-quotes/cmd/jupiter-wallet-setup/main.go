@@ -86,7 +86,7 @@ func readSetup(config, payer, policy, signature, approvalURL, owner, mintList st
 		}
 		symbols := make([]string, 0, len(accounts))
 		for _, account := range accounts {
-			symbols = append(symbols, jupiter_wallet_setup.SetupOnlySymbol(account.Mint.String()))
+			symbols = append(symbols, solana_balance.XStockSymbol(account.Mint.String()))
 		}
 		return setup{Payer: payer, Owner: owner, SetupOnly: true, Symbols: symbols, accounts: accounts}, nil
 	}

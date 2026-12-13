@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -74,6 +75,9 @@ func TestResearchSourceSendsEntirePublishedWatchlist(t *testing.T) {
 		if symbol == "NVDA" || i == 0 {
 			action, notional = "BUY", "10"
 		}
+		if symbol == "NVDA" {
+			notional = "11990"
+		}
 		intents = append(intents, map[string]any{
 			"symbol": symbol, "action": action, "notional_usd": notional,
 			"confidence": 0.6, "expected_return_pct": 5, "horizon": map[string]int{"min_hours": 1, "max_hours": 24},
@@ -89,7 +93,7 @@ func TestResearchSourceSendsEntirePublishedWatchlist(t *testing.T) {
 		MaxPositionPct: "1", MaxMarkAge: time.Minute, MaxArchiveAge: time.Hour, Scope: scope}
 	wallet := jupiter_autotrade.ResearchSnapshot{Owner: "So11111111111111111111111111111111111111112",
 		SnapshotSHA256: strings.Repeat("a", 64), AsOf: now, Slot: now, MarkObservedAt: now,
-		USDC: 100_000_000, USDCUSD: "1", MarkUSD: "100"}
+		USDC: 12_500_000_000, ReservedUSDC: 500_000_000, USDCUSD: "1", MarkUSD: "100"}
 	job, err := jupiter_autotrade.BuildResearchJob(config, wallet)
 	if err != nil || !slices.Equal(job.Request.RequestedSymbols, symbols) || job.ExecutionSymbol != "NVDA" {
 		t.Fatalf("published watchlist was not preserved: %v, %v", job.Request.RequestedSymbols, err)
@@ -109,7 +113,7 @@ func TestResearchSourceSendsEntirePublishedWatchlist(t *testing.T) {
 		"model_id": "fixture-model", "model_provider": "chatgpt", "archive_source_mode": "local_archive",
 		"projected_snapshot_sha256": strings.Repeat("d", 64),
 	}
-	var partial atomic.Bool
+	var partial, overBudget atomic.Bool
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -134,6 +138,11 @@ func TestResearchSourceSendsEntirePublishedWatchlist(t *testing.T) {
 			batchIntents := intents
 			if partial.Load() {
 				batchIntents = intents[1:]
+			}
+			if overBudget.Load() {
+				batchIntents = slices.Clone(intents)
+				batchIntents[29] = maps.Clone(intents[29])
+				batchIntents[29]["notional_usd"] = "12000.00000001"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"job_id": job.ID, "status": "completed", "attempt": 1, "completed_at": completed,
@@ -164,7 +173,7 @@ func TestResearchSourceSendsEntirePublishedWatchlist(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := source.Result(t.Context(), job, completed, time.Minute)
-	if err != nil || result.Signal == nil || result.DecisionID != intents[29]["decision_id"] {
+	if err != nil || result.Signal == nil || result.Signal.RawAmount != "11990000000" || result.DecisionID != intents[29]["decision_id"] {
 		t.Fatalf("did not preserve the authorized execution candidate: %+v, %v", result, err)
 	}
 	if len(result.Decisions) != 30 || result.Decisions[0].Symbol != "TEST00" ||
@@ -175,6 +184,11 @@ func TestResearchSourceSendsEntirePublishedWatchlist(t *testing.T) {
 	partial.Store(true)
 	if _, err := source.Result(t.Context(), job, completed, time.Minute); !errors.Is(err, jupiter_autotrade.ErrResearchResultInvalid) {
 		t.Fatalf("accepted partial watchlist result: %v", err)
+	}
+	partial.Store(false)
+	overBudget.Store(true)
+	if _, err := source.Result(t.Context(), job, completed, time.Minute); !errors.Is(err, jupiter_autotrade.ErrResearchResultInvalid) {
+		t.Fatalf("accepted a purchase above the free balance: %v", err)
 	}
 }
 

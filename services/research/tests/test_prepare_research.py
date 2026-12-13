@@ -59,17 +59,17 @@ def test_prepare_research_success(tmp_path, monkeypatch):
         "--source", *filings, "--source", *news,
     )
     assert result.returncode == 0, result.stderr.decode()
-    book = json.loads((output / "portfolio.json").read_bytes())
+    assert not (output / "portfolio.json").exists()
     archive_bytes = (output / "data-archive.json").read_bytes()
-    assert json.loads(result.stdout)["archive_sha256"] == hashlib.sha256(archive_bytes).hexdigest()
+    receipt = json.loads(result.stdout)
+    assert receipt["archive_sha256"] == hashlib.sha256(archive_bytes).hexdigest()
     archive = json.loads(archive_bytes)
     assert captured == ["NVDA", "TSLA"]
-    assert book["cash_usd"] == "1000" and not book["positions"]
     assert archive["source_mode"] == "local_archive"
     assert len(archive["records"]) == 6
     assert {item["symbol"] for item in archive["records"]} == {"NVDA", "TSLA"}
     for item in archive["records"]:
-        assert datetime.fromisoformat(item["ingested_at"]) <= datetime.fromisoformat(book["as_of"])
+        assert datetime.fromisoformat(item["ingested_at"]) <= datetime.fromisoformat(receipt["as_of"])
 
 
 @pytest.mark.parametrize("invalid_digest", [True, False], ids=["invalid_archive_hash", "missing_news"])

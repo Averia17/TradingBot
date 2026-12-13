@@ -8,8 +8,8 @@ from threading import Thread
 import pytest
 from service import cli
 
+from tradingbot import follow_up_capture, research_disclosures
 from tradingbot import publish_research_market as publisher
-from tradingbot import research_disclosures
 from tradingbot.security_identity import RegistryEntry, SecurityBinding, load_identity_snapshot
 from tradingbot.snapshots import ArchiveRecord, ArchiveReference
 
@@ -153,6 +153,64 @@ def test_publish_success(source, monkeypatch):
         next(item.event_time for item in snapshot.records if item.record_id == "market-price") == at
     )
     assert publish(path, registry).stdout == result.stdout
+
+
+@pytest.mark.parametrize("trigger", ["session_close", "sec_earnings"])
+def test_follow_up_capture_publishes_only_requested_evidence(source, monkeypatch, trigger):
+    path, original, registry, archive, _ = source
+    original["research_scope"] = {"watchlist_revision": 1, "securities": [BINDING.model_dump(mode="json")]}
+    dump(path, original)
+    collection = publisher.MarketCollection(
+        schema_version="1.0", watchlist_revision=1, account_version=1,
+        input_ref=path.name, identity_registry=registry, securities=(BINDING,),
+    )
+    monkeypatch.setattr(follow_up_capture, "datetime", publisher.datetime)
+    monkeypatch.setattr(follow_up_capture, "_read_collection", lambda *_: collection)
+    requested = []
+
+    def yahoo(symbol, *, include_calendar):
+        requested.append(("yahoo", symbol))
+        assert not include_calendar
+        trade, close = observations(NOW)
+        return trade, close.model_copy(update={"payload": close.payload | {"session_date": "2026-12-01"}})
+
+    def sec(_executable, _contact, entry, _after):
+        requested.append(("sec", entry.symbol))
+        return (ArchiveRecord.model_validate(record(
+            "filing", "sec-edgar", "new-earnings", NOW,
+            {"security_id": entry.security_id, "cik": "0001045810", "form": "8-K", "items": "2.02"},
+        )),)
+
+    monkeypatch.setattr(follow_up_capture, "capture_market", yahoo)
+    monkeypatch.setattr(follow_up_capture, "collect_follow_up_earnings", sec)
+    server = follow_up_capture.capture_server(("127.0.0.1", 0), path.parent, "a" * 64, "b" * 64, path)
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    body = follow_up_capture.CaptureRequest(
+        schema_version="1.0", source=trigger, after=NOW - timedelta(minutes=10),
+        symbol=BINDING.symbol, security_id=BINDING.security_id, base_archive_sha256=archive.sha256,
+    ).model_dump_json()
+    connection = HTTPConnection(*server.server_address, timeout=5)
+    try:
+        for token, status in (("a" * 64, 401), ("b" * 64, 200)):
+            connection.request("POST", "/v1/follow-up-evidence", body, {
+                "Authorization": "Bearer " + token, "Content-Type": "application/json",
+            })
+            with connection.getresponse() as response:
+                assert response.status == status
+                raw = response.read()
+    finally:
+        connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    pin = ArchiveReference.model_validate_json(raw)
+    evidence = json.loads((path.parent / pin.ref).read_bytes())["records"]
+    expected = "completed-daily-technical" if trigger == "session_close" else "new-earnings"
+    assert [row["symbol"] for row in evidence if row["record_id"] == expected] == [BINDING.symbol]
+    assert requested == [("yahoo" if trigger == "session_close" else "sec", BINDING.symbol)]
+    assert json.loads(path.read_bytes()) == original
+    assert hashlib.sha256((path.parent / archive.ref).read_bytes()).hexdigest() == archive.sha256
 
 
 def test_publish_pins_one_benchmark_without_adding_a_watchlist_security(source, monkeypatch):

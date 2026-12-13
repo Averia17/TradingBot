@@ -22,7 +22,7 @@ type settings struct {
 	MarketInputRef        string        `json:"market_input_ref"`
 	Identity              assetIdentity `json:"identity"`
 	ResearchPolicyVersion string        `json:"research_policy_version"`
-	MaxPositionPct        string        `json:"research_max_position_pct"`
+	LegacyMaxPositionPct  string        `json:"research_max_position_pct,omitempty"` // Accepted for existing settings files.
 	MaxArchiveAge         string        `json:"max_archive_age"`
 	Signer                struct {
 		Backend      string `json:"backend,omitempty"`
@@ -93,7 +93,7 @@ func readConfig(path, owner string) (settings, error) {
 			return settings{}, errors.New("invalid legacy NVDAx settings")
 		}
 		config.Assets = []assetSettings{{Identity: config.Identity, Buy: config.Buy, Sell: config.Sell}}
-	} else if len(config.Assets) == 0 || len(config.Assets) > 16 || config.Identity != (assetIdentity{}) ||
+	} else if len(config.Assets) == 0 || len(config.Assets) > solana_balance.MaxXStockPortfolio || config.Identity != (assetIdentity{}) ||
 		config.Buy.Owner != "" || config.Sell.Owner != "" {
 		return settings{}, errors.New("multi-asset settings require explicit per-asset route profiles")
 	}
@@ -102,7 +102,7 @@ func readConfig(path, owner string) (settings, error) {
 		research := jupiter_autotrade.ResearchConfig{
 			IdentityRegistry: jupiter_autotrade.ResearchReference{Ref: asset.Identity.Ref, SHA256: asset.Identity.SHA256},
 			ArchiveRoot:      config.ArchiveRoot, SecurityID: asset.Identity.Security, InstrumentID: asset.Identity.Holding,
-			PolicyVersion: config.ResearchPolicyVersion, MaxPositionPct: config.MaxPositionPct,
+			PolicyVersion: config.ResearchPolicyVersion, MaxPositionPct: "1",
 			MaxMarkAge: 15 * time.Second, MaxArchiveAge: archiveAge,
 		}
 		mint := research.AssetMint()
@@ -112,7 +112,8 @@ func readConfig(path, owner string) (settings, error) {
 			return settings{}, errors.New("invalid or duplicate autotrade asset identity")
 		}
 		if config.SchemaVersion == "2" && (asset.Buy.NVDAxCLMM == nil || asset.Sell.NVDAxCLMM == nil ||
-			!solana_balance.ValidAddress(asset.Buy.NVDAxCLMM.Pool) || !solana_balance.ValidAddress(asset.Sell.NVDAxCLMM.Pool)) {
+			!solana_balance.ValidAddress(asset.Buy.NVDAxCLMM.Pool) || !solana_balance.ValidAddress(asset.Sell.NVDAxCLMM.Pool) ||
+			!asset.Buy.NVDAxCLMM.Venue.Supported() || !asset.Sell.NVDAxCLMM.Venue.Supported()) {
 			return settings{}, errors.New("both directions require a pinned direct Raydium pool")
 		}
 		seen[mint] = true

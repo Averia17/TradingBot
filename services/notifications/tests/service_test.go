@@ -2,14 +2,17 @@ package tests
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
@@ -18,6 +21,11 @@ import (
 )
 
 func startCommands(t *testing.T, bot *notifications.Telegram, analytics, research, refreshToken string) context.Context {
+	t.Helper()
+	return startCommandsWithReceipts(t, bot, analytics, research, refreshToken, nil)
+}
+
+func startCommandsWithReceipts(t *testing.T, bot *notifications.Telegram, analytics, research, refreshToken string, receipts *notifications.DeliveryReceipts) context.Context {
 	t.Helper()
 	commands, err := notifications.NewPortfolioCommands(bot, analytics, fmt.Sprint(ownerID))
 	if err != nil {
@@ -29,7 +37,7 @@ func startCommands(t *testing.T, bot *notifications.Telegram, analytics, researc
 		}
 	}
 	if refreshToken != "" {
-		if err := commands.ConfigureResearchRefresh(refreshToken); err != nil {
+		if err := commands.ConfigureResearchRefresh(refreshToken, receipts); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -204,11 +212,17 @@ func committedOffset(ctx context.Context, client *kgo.Client, topic, group strin
 
 func startConsumer(t *testing.T, ctx context.Context, brokers []string, topic, group string, bot *notifications.Telegram) <-chan error {
 	t.Helper()
+	return startConsumerWithDatabase(t, ctx, brokers, topic, group, bot, notificationTestDatabase(t, ctx))
+}
+
+func startConsumerWithDatabase(t *testing.T, ctx context.Context, brokers []string, topic, group string, bot *notifications.Telegram, dsn string) <-chan error {
+	t.Helper()
+	receipts := openTestDeliveryReceipts(t, ctx, dsn, bot)
 	run, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() {
 		defer close(done)
-		done <- notifications.Consume(run, brokers, topic, group, bot.Send)
+		done <- notifications.Consume(run, brokers, topic, group, receipts, bot.Send)
 	}()
 	t.Cleanup(func() {
 		stop()
@@ -222,4 +236,55 @@ func startConsumer(t *testing.T, ctx context.Context, brokers []string, topic, g
 		}
 	})
 	return done
+}
+
+func openTestDeliveryReceipts(t *testing.T, ctx context.Context, dsn string, bot *notifications.Telegram) *notifications.DeliveryReceipts {
+	t.Helper()
+	receipts, err := notifications.OpenDeliveryReceipts(ctx, dsn, bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(receipts.Close)
+	return receipts
+}
+
+func researchNotificationTestDatabase(t *testing.T) string {
+	t.Helper()
+	if os.Getenv("TRADINGBOT_TEST_DATABASE_URL") == "" {
+		t.Skip("set TRADINGBOT_TEST_DATABASE_URL to test delivery from the research outbox")
+	}
+	return notificationTestDatabase(t, t.Context())
+}
+
+func notificationTestDatabase(t *testing.T, ctx context.Context) string {
+	t.Helper()
+	base := os.Getenv("TRADINGBOT_TEST_DATABASE_URL")
+	if base == "" {
+		t.Fatal("set TRADINGBOT_TEST_DATABASE_URL to a disposable PostgreSQL database for Kafka notification tests")
+	}
+	dsn, err := url.Parse(base)
+	if err != nil || (dsn.Scheme != "postgresql" && dsn.Scheme != "postgres") {
+		t.Fatal("expected a PostgreSQL test URI")
+	}
+	admin, err := pgx.Connect(ctx, base)
+	if err != nil {
+		t.Fatal("connect to test PostgreSQL")
+	}
+	schema := "notification_" + strings.ToLower(rand.Text())
+	quoted := pgx.Identifier{schema}.Sanitize()
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		defer admin.Close(cleanup)
+		if _, err := admin.Exec(cleanup, "DROP SCHEMA IF EXISTS "+quoted+" CASCADE"); err != nil {
+			t.Errorf("drop notification test schema: %v", err)
+		}
+	})
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+quoted); err != nil {
+		t.Fatal(err)
+	}
+	query := dsn.Query()
+	query.Set("search_path", schema)
+	dsn.RawQuery = query.Encode()
+	return dsn.String()
 }

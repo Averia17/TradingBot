@@ -36,6 +36,7 @@ type researchClient struct {
 	client       *http.Client
 	endpoint     url.URL
 	refreshToken string
+	receipts     *DeliveryReceipts
 }
 
 type researchReport struct {
@@ -142,55 +143,57 @@ func (r researchReport) valid() bool {
 }
 
 func researchOpenButton() telegramButton {
-	return telegramButton{Text: "Аналитика TradingAgents", CallbackData: researchOpenCallback}
+	return telegramButton{Text: "Последний отчёт", CallbackData: researchOpenCallback}
 }
 
-func (c *PortfolioCommands) sendResearch(ctx context.Context) error {
+func (c *PortfolioCommands) sendResearch(ctx context.Context, messageID int64) error {
 	report, key, err := c.research.fetch(ctx)
 	if err != nil {
 		slog.Warn("TradingAgents report unavailable", "error", err)
-		return c.sendResearchStatus(ctx, "Отчёт TradingAgents сейчас недоступен.")
+		return c.showScreen(ctx, messageID, "Отчёт TradingAgents сейчас недоступен.",
+			[][]telegramButton{{{Text: "Попробовать снова", CallbackData: researchOpenCallback}}})
 	}
 	if report.Status == "not_available" {
-		return c.sendResearchStatus(ctx, "Сохранённых отчётов TradingAgents по портфелю и списку наблюдения пока нет.")
+		var rows [][]telegramButton
+		if c.refreshEnabled() {
+			rows = append(rows, []telegramButton{researchRefreshButton()})
+		}
+		return c.showScreen(ctx, messageID, "Сохранённых отчётов TradingAgents пока нет.", rows)
 	}
-	return c.sendResearchPage(ctx, 0, c.cacheResearch(report, key, ""))
+	return c.sendResearchPage(ctx, messageID, 0, c.cacheResearch(report, key, ""))
 }
 
-func (c *PortfolioCommands) sendResearchStatus(ctx context.Context, message string) error {
-	return c.telegram.sendMessage(ctx, message, &telegramKeyboard{Rows: [][]telegramButton{{researchOpenButton()}}})
-}
-
-func (c *PortfolioCommands) handleResearchCallback(ctx context.Context, id, data string) error {
+func (c *PortfolioCommands) handleResearchCallback(ctx context.Context, id, data string, messageID int64) error {
 	if data == researchOpenCallback {
-		c.acknowledgeCallback(ctx, id)
-		return c.sendResearch(ctx)
+		c.acknowledgeCallback(ctx, id, "Загружаю отчёт…")
+		return c.sendResearch(ctx, messageID)
 	}
 	if data == researchRefreshCallback && c.refreshEnabled() {
-		c.acknowledgeCallback(ctx, id)
-		return c.startResearch(ctx, "callback:"+id)
+		c.acknowledgeCallback(ctx, id, "Запрашиваю запуск…")
+		return c.startResearch(ctx, messageID, "callback:"+id)
 	}
 	if jobID, ok := strings.CutPrefix(data, "research:job:"); ok {
 		if !c.refreshEnabled() || !researchUUID.MatchString(jobID) {
-			return nil
+			return c.answerCallback(ctx, id, "Статус этого задания недоступен.")
 		}
-		c.acknowledgeCallback(ctx, id)
-		return c.sendResearchJobStatus(ctx, jobID)
+		c.acknowledgeCallback(ctx, id, "Проверяю статус…")
+		return c.sendResearchJobStatus(ctx, messageID, jobID)
 	}
 	parts := strings.Split(data, ":")
 	if len(parts) != 3 {
-		return nil
+		return c.answerCallback(ctx, id, "Кнопка устарела. Откройте /start.")
 	}
 	page, err := strconv.Atoi(parts[2])
 	if err != nil || page < 0 {
-		return nil
+		return c.answerCallback(ctx, id, "Страница недоступна.")
 	}
 	report := c.findResearch(parts[1])
 	if page >= len(report.pages) {
-		return c.answerCallback(ctx, id, "Откройте отчёт заново через соответствующую кнопку.")
+		c.acknowledgeCallback(ctx, id, "")
+		return c.showScreen(ctx, messageID, "Эта страница отчёта устарела.", [][]telegramButton{{researchOpenButton()}})
 	}
-	c.acknowledgeCallback(ctx, id)
-	return c.sendResearchPage(ctx, page, report)
+	c.acknowledgeCallback(ctx, id, "")
+	return c.sendResearchPage(ctx, messageID, page, report)
 }
 
 func (c *PortfolioCommands) cacheResearch(report researchReport, key, jobID string) cachedResearch {
@@ -217,20 +220,20 @@ func (c *PortfolioCommands) findResearch(key string) cachedResearch {
 	return cachedResearch{}
 }
 
-func (c *PortfolioCommands) sendResearchPage(ctx context.Context, page int, report cachedResearch) error {
+func (c *PortfolioCommands) sendResearchPage(ctx context.Context, messageID int64, page int, report cachedResearch) error {
 	navigation := func(label string, index int) telegramButton {
 		return telegramButton{Text: label, CallbackData: fmt.Sprintf("research:%s:%d", report.key, index)}
 	}
 	var nav []telegramButton
 	if page > 0 {
-		label := "Назад"
+		label := "← Предыдущая"
 		if report.pages[page-1].Title == researchBriefTitle && report.pages[page].Title != researchBriefTitle {
 			label = "К краткому анализу"
 		}
 		nav = append(nav, navigation(label, page-1))
 	}
 	if page+1 < len(report.pages) {
-		label := "Дальше"
+		label := "Следующая →"
 		if report.pages[page].Title == researchBriefTitle && report.pages[page+1].Title != researchBriefTitle {
 			label = "Полный отчёт"
 		}
@@ -242,18 +245,14 @@ func (c *PortfolioCommands) sendResearchPage(ctx context.Context, page int, repo
 	}
 	heading := "Сохранённый отчёт TradingAgents"
 	if report.jobID == "" {
-		rows = append(rows, []telegramButton{{Text: "Открыть последний отчёт", CallbackData: researchOpenCallback}})
+		rows = append(rows, []telegramButton{{Text: "Обновить отчёт", CallbackData: researchOpenCallback}})
 	} else {
 		heading = "Анализ TradingAgents завершён"
 	}
 	content := report.pages[page]
 	text := fmt.Sprintf("%s\nПоследний портфельный снимок: %s\nСтраница %d из %d\n\n%s\n\n%s",
 		heading, timestamp(report.asOf), page+1, len(report.pages), content.Title, content.Text)
-	var keyboard *telegramKeyboard
-	if len(rows) > 0 {
-		keyboard = &telegramKeyboard{Rows: rows}
-	}
-	return c.telegram.sendMessageWithPreview(ctx, text, keyboard, true)
+	return c.showScreen(ctx, messageID, text, rows)
 }
 
 func researchPages(sections []researchSection) []researchSection {

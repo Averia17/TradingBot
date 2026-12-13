@@ -27,6 +27,14 @@ const (
 
 var ErrUnavailable = errors.New("Solana wallet balance unavailable")
 
+// UnreservedAmount is the spendable part of a raw finalized balance.
+func UnreservedAmount(total, reserved uint64) (uint64, bool) {
+	if reserved > total {
+		return 0, false
+	}
+	return total - reserved, true
+}
+
 type Snapshot struct {
 	SchemaVersion string                 `json:"schema_version"`
 	Network       string                 `json:"network"`

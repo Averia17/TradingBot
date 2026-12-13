@@ -101,6 +101,103 @@ def prepared_job(root, source_mode):
     }, registry
 
 
+@pytest.mark.parametrize("source", ["session_close", "sec_earnings"])
+def test_scoped_follow_up_sends_only_pinned_archive_trigger(tmp_path, monkeypatch, source):
+    request, registry = prepared_job(tmp_path, "local_archive")
+    binding, = request["security_bindings"]
+    registry_path = tmp_path / registry["ref"]
+    identities = json.loads(registry_path.read_bytes())
+    entry = next(row for row in identities["entries"] if row["security_id"] == binding["security_id"])
+    entry["record_providers"] = list(dict.fromkeys([*entry["record_providers"], "yahoo-finance"]))
+    entry["sec_cik"] = "0001318605"
+    registry_bytes = json.dumps(identities).encode()
+    registry_path.write_bytes(registry_bytes)
+    registry["sha256"] = hashlib.sha256(registry_bytes).hexdigest()
+    request["identity_registry"] = registry
+
+    occurred = datetime(2026, 11, 18, 21, tzinfo=UTC)
+    ingested = occurred + timedelta(minutes=2)
+    evidence = {"security_id": binding["security_id"]}
+    if source == "session_close":
+        provider, kind, record_id = "yahoo-finance", "bar", "completed-daily-technical"
+        evidence.update(currency="USD", event_time_basis="daily_bar_label", session_date="2026-11-18", close="98.25")
+        event_time = occurred - timedelta(hours=16)
+        operator, threshold = "at_or_below", "100"
+    else:
+        provider, kind, record_id = "sec-edgar", "filing", "sec-earnings-fixture"
+        evidence.update(form="8-K", items="2.02,9.01", cik=entry["sec_cik"])
+        event_time = occurred
+        operator, threshold = None, None
+    archive_path = tmp_path / request["data_manifest"]["ref"]
+    archive = json.loads(archive_path.read_bytes())
+    archive["records"].append({
+        "kind": kind, "provider": provider, "record_id": record_id, "symbol": "TSLA", "revision": 1,
+        "event_time": event_time.isoformat(), "available_at": ingested.isoformat(),
+        "ingested_at": ingested.isoformat(), "payload": evidence,
+    })
+    archive_bytes = json.dumps(archive).encode()
+    archive_path.write_bytes(archive_bytes)
+    request["data_manifest"]["sha256"] = hashlib.sha256(archive_bytes).hexdigest()
+    as_of = datetime.now(UTC)
+    deadline = as_of + timedelta(minutes=5)
+    request["portfolio"]["as_of"] = as_of.isoformat()
+    request["strategy_profile"] = "jupiter_portfolio_v1"
+    event = {
+        "provider": provider, "record_id": record_id, "revision": 1,
+        "occurred_at": occurred.isoformat(), "ingested_at": ingested.isoformat(),
+    }
+    if source == "session_close":
+        event["price_usd"] = "98.25"
+    request["follow_up_observation"] = {
+        "parent_job_id": str(uuid4()), "expires_at": deadline.isoformat(),
+        "observed_at": as_of.isoformat(), "observed_price_usd": "105",
+        "trigger": {
+            "delay_seconds": 25, "interval_seconds": 60, "max_checks": 2, "source": source,
+            "price_operator": operator, "price_usd": threshold,
+        },
+        "parent_decision": {
+            "decision_id": str(uuid4()), "action": "HOLD", "as_of": (occurred - timedelta(hours=1)).isoformat(),
+            "thesis": "Wait for the evidence", "invalidation_conditions": ["Reassess after publication"],
+        },
+        "archive_event": event,
+    }
+    prompt_inputs = []
+    receipts = []
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-provider-token")
+
+    def provider_boundary(entrypoint, request, authorize, **_kwargs):
+        assert entrypoint == "provider.mjs"
+        prompt_inputs.append(json.loads(request["prompt"]))
+        assert authorize({"kind": "authorize_model_call"}) == {"authorized": True}
+        intent = PROPOSALS["intents"][0] | {
+            "action": "HOLD", "notional_usd": "0", "confidence": None, "expected_return_pct": None,
+            "follow_up": None,
+        }
+        return {"text": json.dumps({"intents": [intent]}), "usage": {"inputTokens": 80, "outputTokens": 50}}
+
+    monkeypatch.setattr(prepared_provider, "run_engine_bridge", provider_boundary)
+    options = dict(
+        archive_root=tmp_path, owner_identity_registry=ArchiveReference.model_validate(registry),
+        provider_config=prepared_provider.ProviderConfig.model_validate(CONFIG | {"llm_provider": "openai"}),
+        authorize_call=lambda _call_id: None, record_call=receipts.append,
+    )
+    result = prepared_provider.analyze_prepared_provider(request, 1, deadline, Event(), **options)
+    assert result["batch"]["intents"][0]["action"] == "HOLD"
+    assert len(receipts) == len(prompt_inputs) == 1
+    observation = prompt_inputs[0]["follow_up_observation"]
+    assert observation["parent_decision"]["thesis"] == "Wait for the evidence"
+    assert observation["archive_event"]["record_id"] == record_id
+    assert observation["observed_price_usd"] == "105"
+    if source == "session_close":
+        assert observation["archive_event"]["price_usd"] == "98.25"
+
+    event["record_id"] = "missing-from-pinned-archive"
+    with pytest.raises(prepared_provider.ResearchFailure) as failure:
+        prepared_provider.analyze_prepared_provider(request, 1, deadline, Event(), **options)
+    assert failure.value.code == prepared_provider.ResearchFailureCode.ARCHIVE_UNAVAILABLE
+    assert len(prompt_inputs) == 1
+
+
 def archive_adjusted_closes(root, job, registry):
     registry_path = root / registry["ref"]
     registry_doc = json.loads(registry_path.read_bytes())
@@ -433,25 +530,31 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
 
 
 @pytest.mark.parametrize(
-    ("provider", "failure", "compose_default", "key_file", "portfolio"),
+    ("provider", "failure", "compose_default", "key_file", "portfolio", "action"),
     [
-        ("chatgpt", None, True, False, False),
-        ("chatgpt", None, False, False, False),
-        ("openai", None, False, False, False),
-        ("openai", None, False, True, False),
-        ("chatgpt", "model_401", False, False, False),
-        ("chatgpt", "keys_network_once", False, False, False),
-        ("chatgpt", "refresh_400", False, False, False),
-        ("chatgpt", "refresh_network", False, False, False),
-        ("chatgpt", "model_network", False, False, False),
-        ("openai", "model_429", False, False, False),
-        ("openai", "invalid_json", False, False, False),
-        ("chatgpt", None, True, False, True),
-        ("openai", "invalid_json", False, False, True),
+        ("chatgpt", None, True, False, False, "BUY"),
+        ("chatgpt", None, False, False, False, "BUY"),
+        ("openai", None, False, False, False, "HOLD"),
+        ("openai", None, False, True, False, "BUY"),
+        ("chatgpt", "model_401", False, False, False, "BUY"),
+        ("chatgpt", "keys_network_once", False, False, False, "BUY"),
+        ("chatgpt", "refresh_400", False, False, False, "BUY"),
+        ("chatgpt", "refresh_network", False, False, False, "BUY"),
+        ("chatgpt", "model_network", False, False, False, "BUY"),
+        ("openai", "model_429", False, False, False, "BUY"),
+        ("openai", "invalid_json", False, False, False, "BUY"),
+        ("chatgpt", None, True, False, True, "BUY"),
+        ("chatgpt", None, False, False, True, "HOLD"),
+        ("openai", None, False, False, True, "HOLD"),
+        ("chatgpt", None, False, False, True, "ADD"),
+        ("chatgpt", None, False, False, True, "SELL"),
+        ("chatgpt", None, False, False, True, "REDUCE"),
+        ("chatgpt", "null_forecast", False, False, True, "REDUCE"),
+        ("openai", "invalid_json", False, False, True, "BUY"),
     ],
 )
 def test_native_tradingagents_provider_dispatches_at_most_once(
-    tmp_path, monkeypatch, provider, failure, compose_default, key_file, portfolio,
+    tmp_path, monkeypatch, provider, failure, compose_default, key_file, portfolio, action,
 ):
     request, registry = prepared_job(tmp_path, "local_archive")
     if portfolio:
@@ -490,12 +593,45 @@ def test_native_tradingagents_provider_dispatches_at_most_once(
         monkeypatch.setenv("OPENAI_API_KEY", credential)
     monkeypatch.setenv("TRADINGAGENTS_OPENAI_REASONING_EFFORT", "medium")
     sent = tmp_path / "provider-dispatched"
-    proposals = PROPOSALS
-    if portfolio:
-        proposals = {"intents": [
-            intent | {"horizon": intent["horizon"] | {"review_after_hours": 24}}
-            for intent in PROPOSALS["intents"]
-        ]}
+    response_format = tmp_path / "provider-response-format.json"
+    held = portfolio and action != "BUY"
+    if held:
+        request["portfolio"]["positions"] = [{
+            "symbol": "TSLA", "instrument_id": "fixture:TSLA",
+            "quantity": "1", "mark_price_usd": "110",
+        }]
+    review_hours = 24 if portfolio and action != "SELL" else None
+    follow_up_plan = {
+        "delay_seconds": 137, "interval_seconds": 23, "max_checks": 73,
+        "price_operator": "at_or_below", "price_usd": "105.25", "source": "jupiter_bid",
+    }
+    is_scoped_follow_up = portfolio and action == "HOLD" and provider == "openai"
+    follow_up = follow_up_plan if portfolio and action == "HOLD" and not is_scoped_follow_up else None
+    observation_expiry = None
+    if is_scoped_follow_up:
+        at = datetime.now(UTC)
+        observation_expiry = at + timedelta(minutes=10)
+        request["portfolio"]["as_of"] = at.isoformat()
+        request["follow_up_observation"] = {
+            "parent_job_id": str(uuid4()), "expires_at": observation_expiry.isoformat(),
+            "observed_at": at.isoformat(), "observed_price_usd": "105.25", "trigger": follow_up_plan,
+            "parent_decision": {
+                "decision_id": str(uuid4()), "action": "HOLD", "as_of": (at - timedelta(minutes=1)).isoformat(),
+                "thesis": "Wait for the original trigger", "invalidation_conditions": ["Reassess below the reference"],
+            },
+        }
+    fixture = PROPOSALS["intents"][0]
+    proposals = {"intents": [fixture | {
+        "action": action,
+        "notional_usd": {"HOLD": "0", "ADD": "40", "SELL": "110", "REDUCE": "50"}.get(action, "100"),
+        "confidence": None if action == "HOLD" else 0.8,
+        "expected_return_pct": None if failure == "null_forecast" else {
+            "BUY": 6.0, "ADD": 0, "HOLD": None, "SELL": -4.0, "REDUCE": -2.0,
+        }[action],
+        "horizon": fixture["horizon"] | {"review_after_hours": review_hours},
+        "evidence_ids": [] if action == "HOLD" else fixture["evidence_ids"],
+        "follow_up": follow_up,
+    }]}
     sse = "".join(f"data: {json.dumps(event)}\n\n" for event in [
         {"type": "response.output_item.added", "output_index": 0,
          "item": {"id": "msg_fixture", "type": "message"}},
@@ -510,7 +646,7 @@ def test_native_tradingagents_provider_dispatches_at_most_once(
     preload = tmp_path / "provider-fixture.mjs"
     preload.write_text(f"""
 import assert from "node:assert/strict";
-import {{ appendFileSync }} from "node:fs";
+import {{ appendFileSync, writeFileSync }} from "node:fs";
 const failure = {json.dumps(failure)};
 const renewBeforeDispatch = {json.dumps(renew_before_dispatch)};
 const authFailure = renewBeforeDispatch || failure === "model_401";
@@ -549,12 +685,16 @@ globalThis.fetch = async (input, init) => {{
     assert.equal(body.reasoning.effort, {json.dumps(effort)});
     assert.equal(body.stream, true);
     assert.equal(body.store, false);
-    assert.equal(body.text.format.name, "IntentProposals");
-    assert.equal(body.text.format.schema.additionalProperties, false);
-    assert.equal(body.text.format.schema.$defs.IntentProposal.properties.notional_usd.type, "string");
+    writeFileSync({json.dumps(str(response_format))}, JSON.stringify(body.text.format));
     assert.equal(body.input[0].role, "developer");
     assert.equal(body.input[1].role, "user");
+    assert.match(JSON.stringify(body.input[0]), /BUY, ADD, SELL and REDUCE require/);
     if ({json.dumps(portfolio)}) assert.match(JSON.stringify(body.input[0]), /Choose at most one non-HOLD intent/);
+    if ({json.dumps(is_scoped_follow_up)}) {{
+        assert.match(JSON.stringify(body.input[1]), /follow_up_observation/);
+        assert.match(JSON.stringify(body.input[1]), /Wait for the original trigger/);
+        assert.ok(JSON.stringify(body.input[1]).includes("105.25"));
+    }}
     record("model");
     if (failure === "model_network") throw new TypeError("network reset");
     if (failure === "model_401") return Response.json({{}}, {{ status: 401 }});
@@ -589,6 +729,31 @@ globalThis.fetch = async (input, init) => {{
         }.get(failure, ["model"])
         events.append(call)
 
+    def check_response_format():
+        wire = json.loads(response_format.read_bytes())
+        assert wire["name"] == "IntentProposals"
+        assert wire["strict"] is True
+        schema = wire["schema"]
+        for node in [schema, *schema["$defs"].values()]:
+            assert node["additionalProperties"] is False
+            assert set(node["required"]) == set(node["properties"])
+
+        def properties(ref):
+            return schema["$defs"][ref["$ref"].rsplit("/", 1)[-1]]["properties"]
+
+        variants = [properties(ref) for ref in schema["properties"]["intents"]["items"]["anyOf"]]
+        hold = next(variant for variant in variants if variant["action"].get("const") == "HOLD")
+        trade = next(variant for variant in variants if "REDUCE" in variant["action"].get("enum", []))
+        assert set(trade["action"]["enum"]) == {"ADD", "BUY", "REDUCE", "SELL"}
+        for variant in [hold, trade]:
+            review = properties(variant["horizon"])["review_after_hours"]
+            assert {option["type"] for option in review["anyOf"]} == {"integer", "null"}
+            assert variant["notional_usd"]["type"] == "string"
+        for field in ["confidence", "expected_return_pct"]:
+            assert trade[field]["type"] == "number"
+            assert {option["type"] for option in hold[field]["anyOf"]} == {"number", "null"}
+        assert trade["evidence_ids"]["minItems"] == 1
+
     monkeypatch.setattr(prepared_provider, "run_engine_bridge", mock_network)
     attempt_deadline = datetime.now(UTC) + timedelta(minutes=31)
     arguments = dict(
@@ -604,6 +769,7 @@ globalThis.fetch = async (input, init) => {{
             "model_network": ("provider_network_error", None),
             "model_429": ("provider_rate_limit", 429),
             "invalid_json": ("provider_invalid_json", None),
+            "null_forecast": ("provider_invalid_schema", None),
         }[failure]
         with pytest.raises(ValueError, match=rf"typed portfolio output failed.*{code}") as raised:
             prepared_provider.analyze_prepared_provider(request, 1, attempt_deadline, Event(), **arguments)
@@ -617,17 +783,31 @@ globalThis.fetch = async (input, init) => {{
             assert sent.read_text().splitlines() == ["keys", "refresh"]
             return
         run_id, call = events
+        check_response_format()
         assert call.run_id == run_id and call.provider == provider
-        if failure == "invalid_json":
+        if failure in {"invalid_json", "null_forecast"}:
             assert call.status == "completed" and call.output_tokens == 240
             return
         assert call.status == "failed"
         assert call.usage_source == "unavailable"
         return
     result = prepared_provider.analyze_prepared_provider(request, 1, attempt_deadline, Event(), **arguments)
+    check_response_format()
     run_id, call = events
     assert call.run_id == run_id and call.provider == provider and call.status == "completed"
     assert call.model == model
     assert (call.input_tokens, call.output_tokens) == (80, 240)
     assert (call.cache_read_tokens, call.reasoning_tokens) == (10, 5)
-    assert result["batch"]["intents"][0]["action"] == "BUY"
+    result_intent = result["batch"]["intents"][0]
+    assert result_intent["action"] == action
+    assert result_intent["expected_return_pct"] == proposals["intents"][0]["expected_return_pct"]
+    if follow_up is None:
+        assert "follow_up" not in result_intent
+    else:
+        assert result_intent["follow_up"] == follow_up
+    if observation_expiry is not None:
+        assert datetime.fromisoformat(result["batch"]["expires_at"]) == observation_expiry
+    if review_hours is None:
+        assert "review_after_hours" not in result_intent["horizon"]
+    else:
+        assert result_intent["horizon"]["review_after_hours"] == review_hours

@@ -10,16 +10,20 @@ import (
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
-// AutomationBudget limits economic exposure over the lifetime of one exact
-// signed owner policy. Version 4 explicitly permits an unlimited trade count.
+// AutomationBudget records approved spends. Legacy policies also place limits
+// on cumulative spending under one exact signature.
 type AutomationBudget struct {
 	MaximumTrades            uint32            `json:"maximum_trades"`
 	UnlimitedTrades          bool              `json:"unlimited_trades,omitempty"`
 	MaximumInputAmountByMint map[string]string `json:"maximum_input_amount_by_mint"`
 	MaximumTotalFeeLamports  string            `json:"maximum_total_fee_lamports"`
+	WalletBalanceOnly        bool              `json:"-"` // Derived from a verified version 5 policy.
 }
 
 func (budget AutomationBudget) valid() bool {
+	if budget.WalletBalanceOnly {
+		return budget.MaximumTrades == 0 && !budget.UnlimitedTrades && len(budget.MaximumInputAmountByMint) == 0 && budget.MaximumTotalFeeLamports == ""
+	}
 	if (budget.MaximumTrades == 0) != budget.UnlimitedTrades || budget.MaximumTrades > 10_000 ||
 		len(budget.MaximumInputAmountByMint) == 0 || len(budget.MaximumInputAmountByMint) > 32 {
 		return false
@@ -41,6 +45,7 @@ type budgetChargeCheck struct {
 	availableFee    uint64
 	availableTrades uint32
 	countLimited    bool
+	walletOnly      bool
 	retry           bool
 }
 
@@ -49,7 +54,7 @@ func newBudgetChargeCheck(limits AutomationBudget, requested BudgetCharge) budge
 	fee, _ := quotes.PositiveAmount(limits.MaximumTotalFeeLamports)
 	return budgetChargeCheck{
 		requested: requested, availableInput: input, availableFee: fee,
-		availableTrades: limits.MaximumTrades, countLimited: !limits.UnlimitedTrades,
+		availableTrades: limits.MaximumTrades, countLimited: !limits.UnlimitedTrades, walletOnly: limits.WalletBalanceOnly,
 	}
 }
 
@@ -60,7 +65,7 @@ func (check *budgetChargeCheck) apply(charge BudgetCharge) error {
 		}
 		check.retry = true
 	}
-	if charge.PolicySHA256 != check.requested.PolicySHA256 {
+	if check.walletOnly || charge.PolicySHA256 != check.requested.PolicySHA256 {
 		return nil
 	}
 	fee, _ := quotes.PositiveAmount(charge.FeeLamports)
@@ -82,6 +87,9 @@ func (check *budgetChargeCheck) apply(charge BudgetCharge) error {
 }
 
 func (check budgetChargeCheck) result() (bool, error) {
+	if check.walletOnly {
+		return check.retry, nil
+	}
 	input, _ := quotes.PositiveAmount(check.requested.InputAmount)
 	fee, _ := quotes.PositiveAmount(check.requested.FeeLamports)
 	if !check.retry && ((check.countLimited && check.availableTrades == 0) || input > check.availableInput || fee > check.availableFee) {

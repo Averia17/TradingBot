@@ -15,11 +15,24 @@ import (
 )
 
 type alertReporter func(context.Context, string, string)
+type operationReporter func(context.Context, string, string, string) error
 
 func loadAlertReporter(getenv func(string) string) (alertReporter, error) {
+	publish, err := loadOperationReporter(getenv)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, code, reference string) {
+		if err := publish(context.WithoutCancel(ctx), code, reference, ""); err != nil {
+			slog.Error("operations alert not confirmed by outbox", "code", code, "reference", reference)
+		}
+	}, nil
+}
+
+func loadOperationReporter(getenv func(string) string) (operationReporter, error) {
 	raw := getenv("TRADINGBOT_ALERT_URL")
 	if raw == "" {
-		return func(context.Context, string, string) {}, nil
+		return func(context.Context, string, string, string) error { return nil }, nil
 	}
 	target, err := url.Parse(raw)
 	if err != nil || target.Hostname() == "" || target.User != nil || target.RawQuery != "" ||
@@ -34,11 +47,15 @@ func loadAlertReporter(getenv func(string) string) (alertReporter, error) {
 	client := &http.Client{Timeout: 2500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	return func(ctx context.Context, code, reference string) {
-		body, _ := json.Marshal(map[string]string{
+	return func(ctx context.Context, code, reference, detail string) error {
+		event := map[string]string{
 			"schema_version": "1", "source": "jupiter-autotrade", "code": code, "reference": reference,
-		})
-		req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), http.MethodPost, target.String(), bytes.NewReader(body))
+		}
+		if detail != "" {
+			event["detail"] = detail
+		}
+		body, _ := json.Marshal(event)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(body))
 		if err == nil {
 			req.Header.Set("Authorization", "Bearer "+token)
 			req.Header.Set("Content-Type", "application/json")
@@ -46,10 +63,10 @@ func loadAlertReporter(getenv func(string) string) (alertReporter, error) {
 			if err == nil {
 				res.Body.Close()
 				if res.StatusCode == http.StatusAccepted {
-					return
+					return nil
 				}
 			}
 		}
-		slog.Error("operations alert not confirmed by outbox", "code", code, "reference", reference)
+		return errors.New("operations alert not confirmed by outbox")
 	}, nil
 }

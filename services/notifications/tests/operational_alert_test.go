@@ -33,6 +33,7 @@ func TestOperationalAlertDelivery(t *testing.T) {
 		{"paper_cash", "accounts", "paper_insufficient_cash", "job-9", "Accounts не смог зарезервировать деньги PAPER на покупку и комиссию."},
 		{"short_fee_limit", "short-execution", "execution_fee_limit", "short-1", "Комиссия Hyperliquid превышает предел для шорта."},
 		{"unknown_source_code_pair", "trading-api", "execution_fee_limit", "job-10", "В уведомлении нет расшифровки причины."},
+		{"research_follow_ups", "jupiter-autotrade", "research_follow_ups", "job-11", "Краткий анализ TradingAgents\nNVDA · HOLD\nПоставлены задачи дополнительной проверки — NVDA"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkOperationalAlertDelivery(t, tc.source, tc.code, tc.reference, tc.reason)
@@ -50,6 +51,10 @@ func checkOperationalAlertDelivery(t *testing.T, source, code, reference, reason
 	id := fmt.Sprintf("%x", sha256.Sum256([]byte(source+"\n"+code+"\n"+reference)))
 	event := fmt.Appendf(nil, `{"schema_version":"1","source":%q,"code":%q,"reference":%q}`, source, code, reference)
 	fields := []string{source, code, reason}
+	if code == "research_follow_ups" {
+		event = fmt.Appendf(event[:len(event)-1], `,"detail":%q}`, reason)
+		fields = []string{reason}
+	}
 	if jobID, attempt, found := strings.Cut(reference, ":"); source == "research-worker" && found {
 		fields = append(fields, "Задание — "+jobID, "Попытка — "+attempt)
 	} else if code == "provider_network_error" {

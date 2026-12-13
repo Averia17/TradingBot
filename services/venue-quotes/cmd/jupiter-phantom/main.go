@@ -94,7 +94,8 @@ func run(ctx context.Context, getenv func(string) string, directRPC, checkOnly b
 			return errors.New("Phantom requires verified direct CLMM profiles")
 		}
 		market, err = jupiter.NewBuildMarkets(jupiterClient, chain, config.Buy.OutputMint,
-			config.Buy.NVDAxCLMM.Pool, config.Sell.NVDAxCLMM.Pool, config.BuyMaxAccounts, config.SellMaxAccounts)
+			jupiter.BuildRoute{Pool: config.Buy.NVDAxCLMM.Pool, Venue: config.Buy.NVDAxCLMM.Venue, MaxAccounts: config.BuyMaxAccounts},
+			jupiter.BuildRoute{Pool: config.Sell.NVDAxCLMM.Pool, Venue: config.Sell.NVDAxCLMM.Venue, MaxAccounts: config.SellMaxAccounts})
 		if err != nil {
 			return err
 		}

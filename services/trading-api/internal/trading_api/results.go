@@ -270,6 +270,12 @@ func (d resultDocument) validate(job jobs.Job, dbNow time.Time, maxAge time.Dura
 		!request.StrategyProfile.AllowsEntries(d.checkedBatch) {
 		return errInvalidResult
 	}
+	for _, intent := range d.checkedBatch.Intents {
+		if intent.FollowUp != nil && (request.StrategyProfile != contract.JupiterPortfolioProfile ||
+			request.FollowUpObservation != nil) {
+			return errInvalidResult
+		}
+	}
 	if metadata, ok := d.Metadata.(workerResultMetadata); ok && metadata.PortfolioTradeRisk != nil &&
 		!metadata.PortfolioTradeRisk.MatchesBatch(d.checkedBatch, portfolio) {
 		return errInvalidResult

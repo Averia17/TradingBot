@@ -90,7 +90,8 @@ func (budget *PostgresBudget) Charge(ctx context.Context, limits AutomationBudge
 
 func checkPostgresBudgetCharge(ctx context.Context, tx pgx.Tx, limits AutomationBudget, charge BudgetCharge) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT `+signerBudgetColumns+` FROM jupiter_signer_budget_charges
-		WHERE policy_sha256 = $1 OR intent_id = $2 OR reservation_id = $3`, charge.PolicySHA256, charge.IntentID, charge.ReservationID)
+		WHERE (NOT $4 AND policy_sha256 = $1) OR intent_id = $2 OR reservation_id = $3`,
+		charge.PolicySHA256, charge.IntentID, charge.ReservationID, limits.WalletBalanceOnly)
 	if err != nil {
 		return false, err
 	}

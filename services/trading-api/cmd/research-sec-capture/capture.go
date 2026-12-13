@@ -33,12 +33,13 @@ var (
 )
 
 type collector struct {
-	client      *http.Client
-	userAgent   string
-	dataRoot    string
-	archiveRoot string
-	now         func() time.Time
-	lastRequest time.Time
+	client        *http.Client
+	userAgent     string
+	dataRoot      string
+	archiveRoot   string
+	now           func() time.Time
+	lastRequest   time.Time
+	earningsAfter time.Time
 }
 
 type recentFilings struct {
@@ -117,12 +118,15 @@ func (c *collector) capture(ctx context.Context, symbol, cik string, asOf time.T
 	var earnings, periodic *filing
 	for i := range filings {
 		item := &filings[i]
-		if earnings == nil && item.form == "8-K" && hasItem(item.items, "2.02") {
+		if earnings == nil && item.form == "8-K" && hasItem(item.items, "2.02") && item.accepted.After(c.earningsAfter) {
 			earnings = item
 		}
 		if periodic == nil && (item.form == "10-Q" || item.form == "10-K") {
 			periodic = item
 		}
+	}
+	if !c.earningsAfter.IsZero() && earnings == nil {
+		return nil, nil
 	}
 	if earnings == nil && periodic == nil {
 		return nil, errors.New("SEC recent filings contain no available earnings or periodic report")
@@ -134,6 +138,9 @@ func (c *collector) capture(ctx context.Context, symbol, cik string, asOf time.T
 		payload["summary"] = "The filing announces results; numerical quarterly statements, when present below, are separately bound to their own filing and period."
 		c.attachRelease(ctx, payload, cik, *earnings)
 		records = append(records, c.makeRecord("filing", "sec-earnings-"+earnings.accession, symbol, *earnings, payload))
+	}
+	if !c.earningsAfter.IsZero() {
+		return records, nil
 	}
 	if periodic != nil {
 		payload := c.filingPayload(symbol, cik, *periodic, endpoint, raw)

@@ -12,7 +12,7 @@ import (
 
 func TestXStockSettlementPair(t *testing.T) {
 	const apple = "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp"
-	const asml = "XshuHQ6o6SVpUNawvnnTMxsZ4tacZsNgVCLorv7TkFq"
+	const abbvie = "XswbinNKyPmzTa5CskMbCPvMW6G5CMnZXZEeQSSQoie"
 
 	for _, test := range []struct {
 		name        string
@@ -24,7 +24,7 @@ func TestXStockSettlementPair(t *testing.T) {
 	}{
 		{"buy", usdcMint, apple, 6, 8, true},
 		{"sell", apple, usdcMint, 8, 6, true},
-		{"excluded_mint", usdcMint, asml, 6, 8, false},
+		{"excluded_mint", usdcMint, abbvie, 6, 8, false},
 		{"wrong_decimals", apple, usdcMint, 6, 6, false},
 		{"wrong_quote_asset", apple, usdtMint, 8, 6, false},
 	} {
@@ -55,8 +55,8 @@ func TestXStockIssuerIdentity(t *testing.T) {
 	}{
 		{"apple", "AAPLx", "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp", true},
 		{"berkshire", "BRK.Bx", "Xs6B6zawENwAbWVi7w92rjazLuAr5Az59qgWKcNb45x", true},
-		{"asml_excluded", "ASMLx", "XshuHQ6o6SVpUNawvnnTMxsZ4tacZsNgVCLorv7TkFq", false},
-		{"tsm_excluded", "TSMx", "XsafvsGtzFqqHgTnA3aPC83EAMkacU5mcGtcSayhpVV", false},
+		{"asml", "ASMLx", "XshuHQ6o6SVpUNawvnnTMxsZ4tacZsNgVCLorv7TkFq", true},
+		{"tsm", "TSMx", "XsafvsGtzFqqHgTnA3aPC83EAMkacU5mcGtcSayhpVV", true},
 		{"abbvie_excluded", "ABBVx", "XswbinNKyPmzTa5CskMbCPvMW6G5CMnZXZEeQSSQoie", false},
 		{"ticker_mint_mismatch", "TSLAx", "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp", false},
 		{"unsupported_mint", "AAPLx", usdtMint, false},

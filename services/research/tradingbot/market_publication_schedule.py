@@ -5,8 +5,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from threading import Thread
 
-from tradingbot.publish_research_market import COMPOSE_WATCHLIST_ORIGIN
+from tradingbot.follow_up_capture import capture_server
+from tradingbot.publish_research_market import COMPOSE_WATCHLIST_ORIGIN, _read_collection_token
 
 INTERVAL_SECONDS = 3600
 PUBLISH_OFFSET_SECONDS = 55 * 60
@@ -32,9 +34,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--archive-root", type=Path, required=True)
     parser.add_argument("--watchlist-token-file", type=Path, required=True)
     parser.add_argument("--sec-contact-file", type=Path)
+    parser.add_argument("--follow-up-port", type=int)
+    parser.add_argument("--follow-up-token-file", type=Path)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
     archive = args.archive_root.resolve()
+    if bool(args.follow_up_port) != bool(args.follow_up_token_file):
+        parser.error("--follow-up-port and --follow-up-token-file must be configured together")
+    if args.follow_up_port and args.once:
+        parser.error("--once cannot serve follow-up capture")
+    if args.follow_up_port:
+        server = capture_server(
+            ("0.0.0.0", args.follow_up_port), archive,
+            _read_collection_token(args.watchlist_token_file), _read_collection_token(args.follow_up_token_file),
+            args.sec_contact_file,
+        )
+        Thread(target=server.serve_forever, daemon=True).start()
 
     disclosures = []
     if args.sec_contact_file:

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/goware/pgkit/v2"
+	"github.com/goware/pgqueue"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -60,6 +63,12 @@ var tradeAssetMintMigration string
 //go:embed 009_position_reviews.sql
 var positionReviewsMigration string
 
+//go:embed 010_research_follow_ups.sql
+var researchFollowUpsMigration string
+
+//go:embed 011_follow_up_outcomes.sql
+var followUpOutcomesMigration string
+
 const (
 	storeAttemptColumns = `owner, slot_utc, decision_id, intent_id::text, reservation_id::text,
 		side, raw_amount, expires_at, wallet_sha256, max_execution_cost_bps, asset_mint, review_after_hours, position_before_raw, signature`
@@ -72,7 +81,8 @@ const (
 // Postgres preserves the autonomous account writer's decisions and the
 // checkpoints before submission. The execution journal owns delivery/finality.
 type Postgres struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	queue *pgqueue.Queue
 }
 
 var _ Store = (*Postgres)(nil)
@@ -124,6 +134,17 @@ func MigratePostgres(ctx context.Context, databaseURL string) error {
 	if _, err := tx.Exec(ctx, positionReviewsMigration); err != nil {
 		return storeDatabaseError(err)
 	}
+	queueDDL, err := pgqueue.Migrations.ReadFile("migrations/001_create_tasks.sql")
+	if err != nil {
+		return err
+	}
+	queueUp, _, ok := strings.Cut(string(queueDDL), "-- +goose Down")
+	if !ok {
+		return errors.New("missing pgqueue migration boundary")
+	}
+	if _, err := tx.Exec(ctx, queueUp+"\n"+researchFollowUpsMigration+"\n"+followUpOutcomesMigration); err != nil {
+		return storeDatabaseError(err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return storeDatabaseError(err)
 	}
@@ -132,10 +153,15 @@ func MigratePostgres(ctx context.Context, databaseURL string) error {
 
 // OpenPostgres requires the migrated journal and its deduplication constraints.
 func OpenPostgres(ctx context.Context, databaseURL string) (*Postgres, error) {
-	pool, err := openStorePool(ctx, databaseURL)
+	config, err := storePoolConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
+	db, err := pgkit.ConnectWithPGX("jupiter-autotrade", config)
+	if err != nil {
+		return nil, storeDatabaseError(err)
+	}
+	pool := db.Conn
 	if _, err := pool.Exec(ctx, "SELECT "+storeAttemptColumns+
 		", claimed_at, outcome, finished_at FROM jupiter_autotrade_attempts LIMIT 0"); err != nil {
 		pool.Close()
@@ -149,21 +175,29 @@ func OpenPostgres(ctx context.Context, databaseURL string) (*Postgres, error) {
 		pool.Close()
 		return nil, storeDatabaseError(err)
 	}
-	return &Postgres{pool: pool}, nil
+	return &Postgres{pool: pool, queue: pgqueue.New(db)}, nil
 }
 
 func openStorePool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	config, err := storePoolConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, storeDatabaseError(err)
+	}
+	return pool, nil
+}
+
+func storePoolConfig(databaseURL string) (*pgxpool.Config, error) {
 	config, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil || databaseURL == "" {
 		return nil, ErrStoreInvalid
 	}
 	config.MaxConns = 4
 	config.ConnConfig.RuntimeParams["synchronous_commit"] = "on"
-	pool, err := pgxpool.NewWithConfig(ctx, config)
-	if err != nil {
-		return nil, storeDatabaseError(err)
-	}
-	return pool, nil
+	return config, nil
 }
 
 func checkStoreConstraints(ctx context.Context, pool *pgxpool.Pool) error {

@@ -21,7 +21,7 @@ import (
 
 func TestJupiterOwnerApproval(t *testing.T) {
 	binary := buildCommand(t, "jupiter-owner-approval")
-	for _, version := range []string{"3", "4"} {
+	for _, version := range []string{"3", "4", "5"} {
 		t.Run("version_"+version, func(t *testing.T) {
 			checkJupiterOwnerApproval(t, binary, version)
 		})
@@ -53,6 +53,11 @@ func checkJupiterOwnerApproval(t *testing.T, binary, version string) {
 		policy.AutomationBudget.MaximumTrades = 0
 		policy.AutomationBudget.UnlimitedTrades = true
 		tradeCount = "Без лимита"
+	} else if version == "5" {
+		policy.AutomationBudget = nil
+		for i := range policy.Routes {
+			policy.Routes[i].MaximumInputAmount = ""
+		}
 	}
 	canonical, err := json.Marshal(policy)
 	if err != nil {
@@ -126,11 +131,18 @@ func checkJupiterOwnerApproval(t *testing.T, binary, version string) {
 	}
 	wire := jupiter_signing.OwnerPolicyMessage(canonical)
 	status, page := request(http.MethodGet, "", "", "", "")
-	if status != http.StatusOK || !strings.Contains(page, tradingAddress) || !strings.Contains(page, "В пределах доступного баланса кошелька") ||
-		!strings.Contains(page, "BUY") || !strings.Contains(page, "SELL") || !strings.Contains(page, base64.StdEncoding.EncodeToString(wire)) ||
-		!strings.Contains(page, "<dd>"+tradeCount+"</dd>") || !strings.Contains(page, "11000 лампортов") ||
-		!strings.Contains(page, "1000000 в минимальных единицах токена") {
+	if status != http.StatusOK || !strings.Contains(page, tradingAddress) ||
+		!strings.Contains(page, "BUY") || !strings.Contains(page, "SELL") || !strings.Contains(page, base64.StdEncoding.EncodeToString(wire)) {
 		t.Fatalf("policy review did not display the required values, HTTP %d", status)
+	}
+	if version == "5" {
+		if !strings.Contains(page, "В пределах доступного баланса кошелька") || !strings.Contains(page, "Подпись разрешает TradingBot совершать сделки") ||
+			strings.Contains(page, "Бюджет на весь срок политики") {
+			t.Fatal("wallet-funded policy did not display the automatic spending authorization")
+		}
+	} else if !strings.Contains(page, "<dd>"+tradeCount+"</dd>") || !strings.Contains(page, "11000 лампортов") ||
+		!strings.Contains(page, "1000000 в минимальных единицах токена") || !strings.Contains(page, "18446744073709551615 в минимальных единицах токена") {
+		t.Fatal("legacy policy did not display its exact limits")
 	}
 	encoded := base64.StdEncoding.EncodeToString(ed25519.Sign(private, wire))
 	wrong := base64.StdEncoding.EncodeToString(ed25519.Sign(private, canonical))

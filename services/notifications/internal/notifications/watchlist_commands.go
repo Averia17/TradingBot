@@ -48,16 +48,16 @@ type watchlistFailure string
 func (e watchlistFailure) Error() string { return string(e) }
 
 func watchlistButton() telegramButton {
-	return telegramButton{Text: "Список бумаг", CallbackData: watchlistOpenCallback}
+	return telegramButton{Text: "Список наблюдения", CallbackData: watchlistOpenCallback}
 }
 
 func (c *PortfolioCommands) handleWatchlistCommand(ctx context.Context, args []string, messageID int64) error {
 	if len(args) == 0 {
-		return c.sendWatchlist(ctx, false, "", nil)
+		return c.sendWatchlist(ctx, 0, watchlistView{}, nil)
 	}
 	action := args[0]
 	if action == "available" && len(args) == 1 {
-		return c.sendWatchlist(ctx, true, "", nil)
+		return c.sendWatchlist(ctx, 0, watchlistView{action: "add"}, nil)
 	}
 	if len(args) != 2 || !watchlistTicker.MatchString(strings.ToUpper(args[1])) {
 		return c.telegram.Send(ctx, watchlistHelp)
@@ -65,7 +65,7 @@ func (c *PortfolioCommands) handleWatchlistCommand(ctx context.Context, args []s
 	symbol := strings.ToUpper(args[1])
 	switch action {
 	case "available":
-		return c.sendWatchlist(ctx, true, symbol, nil)
+		return c.sendWatchlist(ctx, 0, watchlistView{action: "add", prefix: symbol}, nil)
 	case "add", "remove":
 	default:
 		return c.telegram.Send(ctx, watchlistHelp)
@@ -75,37 +75,37 @@ func (c *PortfolioCommands) handleWatchlistCommand(ctx context.Context, args []s
 	}
 	request := watchlistRequest{SchemaVersion: "1.0", ID: c.researchRequestID(fmt.Sprintf("watchlist:message:%d", messageID)),
 		Action: action, Symbol: symbol}
-	return c.sendWatchlist(ctx, false, "", &request)
+	return c.sendWatchlist(ctx, 0, watchlistView{}, &request)
 }
 
-func (c *PortfolioCommands) sendWatchlist(ctx context.Context, available bool, prefix string, change *watchlistRequest) error {
-	list, err := c.research.requestWatchlist(ctx, available, prefix, change)
+func (c *PortfolioCommands) sendWatchlist(ctx context.Context, messageID int64, view watchlistView, change *watchlistRequest) error {
+	list, err := c.research.requestWatchlist(ctx, view.action == "add", view.prefix, change)
 	if err != nil {
+		text := "Список наблюдения сейчас недоступен."
+		rows := [][]telegramButton{{watchlistButton()}}
 		switch {
 		case errors.Is(err, watchlistFailure("security_unavailable")):
-			return c.telegram.Send(ctx, "Для "+change.Symbol+" нет однозначной записи в реестре или нужных архивных данных. Доступные бумаги можно посмотреть через /papers available.")
+			text = "Для " + change.Symbol + " нет однозначной записи в реестре или нужных архивных данных."
+			rows = append(rows, []telegramButton{{Text: "Добавить другую бумагу", CallbackData: watchlistAvailableCallback}})
 		case errors.Is(err, watchlistFailure("watchlist_full")):
-			return c.telegram.Send(ctx, "Достигнут лимит в 30 бумаг с учётом позиций PAPER. Откройте /papers и уберите из списка бумагу, которую больше не отслеживаете.")
+			text = "Достигнут лимит в 30 бумаг с учётом позиций PAPER. Освободите место в списке наблюдения."
 		default:
 			slog.Warn("Telegram watchlist request failed", "error", err)
 			if change != nil {
-				return c.telegram.Send(ctx, "Изменение не подтверждено. Текущий список можно проверить через /papers.")
+				text = "Изменение пока не подтверждено. Проверьте текущий список."
 			}
-			return c.telegram.Send(ctx, "Список бумаг сейчас недоступен. Проверьте Trading API через /health.")
 		}
+		return c.showScreen(ctx, messageID, text, rows)
+	}
+	symbols := make([]string, len(list.Securities))
+	for i, entry := range list.Securities {
+		symbols[i] = entry.Symbol
+	}
+	if view.action != "" {
+		return c.showWatchlistPicker(ctx, messageID, view, symbols, list.More)
 	}
 	title := "Список наблюдения TradingAgents"
-	hint := "\n\n" + watchlistHelp
-	button := telegramButton{Text: "Доступные бумаги", CallbackData: watchlistAvailableCallback}
-	empty := "Список пуст."
 	switch list.Status {
-	case "available":
-		title = "Бумаги, доступные для анализа"
-		empty = "Подходящих бумаг для добавления сейчас нет."
-		button = watchlistButton()
-		if list.More {
-			hint = "\n\nПоказаны первые 30. Уточните начало тикера через /papers available [префикс]." + hint
-		}
 	case "added":
 		title = change.Symbol + " добавлена в список наблюдения."
 	case "removed":
@@ -119,15 +119,13 @@ func (c *PortfolioCommands) sendWatchlist(ctx context.Context, available bool, p
 	case "replayed":
 		title = "Эта команда уже обработана. Текущий список наблюдения"
 	}
-	symbols := make([]string, len(list.Securities))
-	for i, entry := range list.Securities {
-		symbols[i] = entry.Symbol
-	}
-	content := empty
+	content := "Список пуст."
+	rows := [][]telegramButton{{{Text: "Добавить бумагу", CallbackData: watchlistAvailableCallback, Style: "primary"}}}
 	if len(symbols) > 0 {
 		content = strings.Join(symbols, ", ")
+		rows[0] = append(rows[0], telegramButton{Text: "Убрать из списка", CallbackData: (watchlistView{action: "remove"}).callback()})
 	}
-	return c.telegram.sendMessage(ctx, title+"\n\n"+content+hint, &telegramKeyboard{Rows: [][]telegramButton{{button}}})
+	return c.showScreen(ctx, messageID, title+"\n\n"+content, rows)
 }
 
 func (c *researchClient) requestWatchlist(ctx context.Context, available bool, prefix string, change *watchlistRequest) (watchlistReply, error) {

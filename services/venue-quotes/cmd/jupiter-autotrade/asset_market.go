@@ -81,5 +81,6 @@ func buildForAsset(market *jupiter.Client, chain *solana_balance.Client, profile
 		return jupiter.BuildMarkets{}, errors.New("direct CLMM profiles are required for both sides")
 	}
 	return jupiter.NewBuildMarkets(market, chain, profile.Research.AssetMint(),
-		profile.Buy.NVDAxCLMM.Pool, profile.Sell.NVDAxCLMM.Pool, profile.BuyMaxAccounts, profile.SellMaxAccounts)
+		jupiter.BuildRoute{Pool: profile.Buy.NVDAxCLMM.Pool, Venue: profile.Buy.NVDAxCLMM.Venue, MaxAccounts: profile.BuyMaxAccounts},
+		jupiter.BuildRoute{Pool: profile.Sell.NVDAxCLMM.Pool, Venue: profile.Sell.NVDAxCLMM.Venue, MaxAccounts: profile.SellMaxAccounts})
 }

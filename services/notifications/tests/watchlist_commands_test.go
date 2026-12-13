@@ -64,19 +64,45 @@ func TestWatchlistCommands(t *testing.T) {
 	ctx := startCommands(t, bot, "", research.URL, token)
 	stub.command(1, ownerID+1, "/paper_remove NVDA")
 	stub.command(2, ownerID, "/start")
-	stub.click(3, ownerID, findButton(t, reply(t, ctx, stub), "Список бумаг"))
-	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "NVDA") {
-		t.Fatalf("invalid list: %q", got)
+	stub.click(3, ownerID, findButton(t, reply(t, ctx, stub), "Список наблюдения"))
+	list := reply(t, ctx, stub)
+	if !list.Edited || !strings.Contains(list.Text, "NVDA") || strings.Contains(list.Text, "/papers add") {
+		t.Fatalf("invalid list: %+v", list)
 	}
-	for _, step := range []struct{ command, expected string }{
-		{"/papers available aa", "AAPL"},
-		{"/papers add aapl", "AAPL добавлена"},
+	stub.command(4, ownerID, "/papers available aa")
+	picker := reply(t, ctx, stub)
+	stub.click(5, ownerID, findButton(t, picker, "Найти по тикеру"))
+	prompt := reply(t, ctx, stub)
+	if prompt.Edited || !prompt.Keyboard.ForceReply {
+		t.Fatalf("search did not prompt for a Telegram reply: %+v", prompt)
+	}
+	stub.updates <- json.RawMessage(fmt.Sprintf(`{"update_id":6,"message":{"message_id":50,
+		"from":{"id":%d},"chat":{"id":%d,"type":"private"},"text":"aa",
+		"reply_to_message":{"from":{"id":123456,"is_bot":true},"text":%q}}}`, ownerID, chatID, prompt.Text))
+	stub.click(7, ownerID, findButton(t, reply(t, ctx, stub), "AAPL"))
+	confirmation := reply(t, ctx, stub)
+	if !confirmation.Edited || !strings.Contains(confirmation.Text, "Добавить AAPL в список") || mutations.Load() != 0 {
+		t.Fatalf("picking a ticker should ask for confirmation: %+v", confirmation)
+	}
+	stub.click(8, ownerID+1, findButton(t, confirmation, "Добавить AAPL"))
+	stub.click(9, ownerID, findButton(t, confirmation, "Добавить AAPL"))
+	list = reply(t, ctx, stub)
+	if !list.Edited || !strings.Contains(list.Text, "AAPL добавлена") || mutations.Load() != 1 {
+		t.Fatalf("unexpected result after confirmation: %+v", list)
+	}
+	stub.click(10, ownerID, findButton(t, list, "Убрать из списка"))
+	stub.click(11, ownerID, findButton(t, reply(t, ctx, stub), "NVDA"))
+	stub.click(12, ownerID, findButton(t, reply(t, ctx, stub), "Отмена"))
+	if picker := reply(t, ctx, stub); !picker.Edited || mutations.Load() != 1 {
+		t.Fatalf("cancelling removal mutated the list: %+v", picker)
+	}
+	for i, step := range []struct{ command, expected string }{
 		{"/papers remove NVDA", "NVDA убрана"},
 		{"/paper_add FAKE", "нет однозначной записи"},
 		{"/paper_remove", "/papers remove ТИКЕР"},
 		{"/papers add AAPL NVDA", "/papers add ТИКЕР"},
 	} {
-		stub.command(stub.offset.Load()+10, ownerID, step.command)
+		stub.command(int64(13+i), ownerID, step.command)
 		if got := reply(t, ctx, stub).Text; !strings.Contains(got, step.expected) {
 			t.Fatalf("%s: %q, want %q", step.command, got, step.expected)
 		}

@@ -28,10 +28,13 @@ type telegramButton struct {
 }
 
 type telegramMessage struct {
-	ChatID   int64  `json:"chat_id"`
-	Text     string `json:"text"`
-	Keyboard struct {
-		Rows [][]telegramButton `json:"inline_keyboard"`
+	ChatID    int64  `json:"chat_id"`
+	MessageID int64  `json:"message_id"`
+	Text      string `json:"text"`
+	Edited    bool   `json:"-"`
+	Keyboard  struct {
+		Rows       [][]telegramButton `json:"inline_keyboard"`
+		ForceReply bool               `json:"force_reply"`
 	} `json:"reply_markup"`
 	Preview struct {
 		Disabled bool `json:"is_disabled"`
@@ -39,10 +42,13 @@ type telegramMessage struct {
 }
 
 type telegramStub struct {
-	updates chan json.RawMessage
-	replies chan telegramMessage
-	offset  atomic.Int64
-	clicks  atomic.Int64
+	updates   chan json.RawMessage
+	replies   chan telegramMessage
+	menus     chan []string
+	menuSet   atomic.Bool
+	offset    atomic.Int64
+	clicks    atomic.Int64
+	editError atomic.Pointer[string]
 }
 
 func testTelegram(t *testing.T, handler http.HandlerFunc) *notifications.Telegram {
@@ -82,7 +88,9 @@ func (transport telegramTransport) RoundTrip(req *http.Request) (*http.Response,
 
 func telegramCommands(t *testing.T) (*notifications.Telegram, *telegramStub) {
 	t.Helper()
-	stub := &telegramStub{updates: make(chan json.RawMessage, 16), replies: make(chan telegramMessage, 16)}
+	stub := &telegramStub{
+		updates: make(chan json.RawMessage, 16), replies: make(chan telegramMessage, 16), menus: make(chan []string, 1),
+	}
 	bot := testTelegram(t, func(w http.ResponseWriter, r *http.Request) {
 		method, valid := strings.CutPrefix(r.URL.Path, "/bot"+fakeToken+"/")
 		if !valid || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
@@ -91,6 +99,44 @@ func telegramCommands(t *testing.T) (*notifications.Telegram, *telegramStub) {
 			return
 		}
 		switch method {
+		case "setMyCommands":
+			var body struct {
+				Scope struct {
+					Type   string `json:"type"`
+					ChatID int64  `json:"chat_id"`
+				}
+				Commands []struct{ Command, Description string }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Scope.Type != "chat" || body.Scope.ChatID != chatID {
+				t.Errorf("invalid Telegram command menu scope: %+v (%v)", body.Scope, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var commands []string
+			for _, entry := range body.Commands {
+				if entry.Description == "" {
+					t.Errorf("Telegram menu command %q has no description", entry.Command)
+				}
+				commands = append(commands, entry.Command)
+			}
+			select {
+			case stub.menus <- commands:
+			default:
+				t.Error("Telegram command list registered twice")
+			}
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "setChatMenuButton":
+			var body struct {
+				ChatID int64                 `json:"chat_id"`
+				Button struct{ Type string } `json:"menu_button"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ChatID != chatID || body.Button.Type != "commands" {
+				t.Errorf("invalid Telegram menu button: %+v (%v)", body, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			stub.menuSet.Store(true)
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
 		case "getUpdates":
 			var body struct{ Offset int64 }
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -108,12 +154,23 @@ func telegramCommands(t *testing.T) (*notifications.Telegram, *telegramStub) {
 		case "answerCallbackQuery":
 			stub.clicks.Add(1)
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
-		case "sendMessage":
+		case "sendMessage", "editMessageText":
 			var body telegramMessage
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ChatID != chatID {
 				t.Errorf("invalid Telegram message: %v", err)
 				w.WriteHeader(http.StatusBadRequest)
 				return
+			}
+			body.Edited = method == "editMessageText"
+			if body.Edited {
+				if body.MessageID != 10 {
+					t.Errorf("editing unexpected message ID %d", body.MessageID)
+				}
+				if description := stub.editError.Swap(nil); description != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprintf(w, `{"ok":false,"error_code":400,"description":%q}`, *description)
+					return
+				}
 			}
 			select {
 			case stub.replies <- body:
@@ -134,8 +191,13 @@ func (s *telegramStub) command(updateID, user int64, text string) {
 }
 
 func (s *telegramStub) click(updateID, user int64, data string) {
-	s.updates <- json.RawMessage(fmt.Sprintf(`{"update_id":%d,"callback_query":{"id":"fixture",
-		"from":{"id":%d},"message":{"chat":{"id":%d,"type":"private"}},"data":%q}}`, updateID, user, chatID, data))
+	s.clickMessage(updateID, user, data, "")
+}
+
+func (s *telegramStub) clickMessage(updateID, user int64, data, message string) {
+	s.updates <- json.RawMessage(fmt.Sprintf(`{"update_id":%d,"callback_query":{"id":"fixture-%d",
+		"from":{"id":%d},"message":{"message_id":10,"chat":{"id":%d,"type":"private"},"text":%q},"data":%q}}`,
+		updateID, updateID, user, chatID, message, data))
 }
 
 func writeTelegramSuccess(w http.ResponseWriter) {

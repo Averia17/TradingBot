@@ -101,17 +101,18 @@ type ResearchJob struct {
 }
 
 type researchJobRequest struct {
-	Version          string                    `json:"job_schema_version"`
-	AnalysisMode     string                    `json:"analysis_mode"`
-	StrategyProfile  string                    `json:"strategy_profile"`
-	ID               string                    `json:"job_id"`
-	Portfolio        researchPortfolioSnapshot `json:"portfolio"`
-	RequestedSymbols []string                  `json:"requested_symbols"`
-	DataManifest     ResearchReference         `json:"data_manifest"`
-	PolicyVersion    string                    `json:"policy_version"`
-	MaxLLMCalls      int                       `json:"max_llm_calls"`
-	IdentityRegistry ResearchReference         `json:"identity_registry"`
-	Bindings         []ResearchSecurityBinding `json:"security_bindings"`
+	Version             string                    `json:"job_schema_version"`
+	AnalysisMode        string                    `json:"analysis_mode"`
+	StrategyProfile     string                    `json:"strategy_profile"`
+	ID                  string                    `json:"job_id"`
+	Portfolio           researchPortfolioSnapshot `json:"portfolio"`
+	RequestedSymbols    []string                  `json:"requested_symbols"`
+	DataManifest        ResearchReference         `json:"data_manifest"`
+	PolicyVersion       string                    `json:"policy_version"`
+	MaxLLMCalls         int                       `json:"max_llm_calls"`
+	IdentityRegistry    ResearchReference         `json:"identity_registry"`
+	Bindings            []ResearchSecurityBinding `json:"security_bindings"`
+	FollowUpObservation *FollowUpObservation      `json:"follow_up_observation,omitempty"`
 }
 
 type researchPortfolioSnapshot struct {
@@ -141,11 +142,12 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 	asOf := balance.AsOf.UTC().Truncate(time.Microsecond)
 	markAt := balance.MarkObservedAt.UTC().Truncate(time.Microsecond)
 	stableRate, stableValid := parseResearchPrice(balance.USDCUSD)
+	available, availableValid := solana_balance.UnreservedAmount(balance.USDC, balance.ReservedUSDC)
 	mark, markValid := parseResearchPrice(balance.MarkUSD)
 	markRequired := balance.NVDAx != 0 || len(config.TradableMints) == 0
 	if !solana_balance.ValidAddress(balance.Owner) || !researchHashPattern.MatchString(balance.SnapshotSHA256) ||
 		asOf.IsZero() || balance.Slot.IsZero() || asOf.Before(balance.Slot) ||
-		!stableValid || (markRequired && !markValid) || balance.ReservedUSDC > balance.USDC || markAt.IsZero() || markAt.After(asOf) ||
+		!stableValid || (markRequired && !markValid) || !availableValid || markAt.IsZero() || markAt.After(asOf) ||
 		!asOf.Before(markAt.Add(config.MaxMarkAge)) {
 		return ResearchJob{}, errResearchInput
 	}
@@ -163,7 +165,7 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 		symbols[i] = binding.Symbol
 	}
 
-	cash, reserved := researchCash(balance.USDC, balance.ReservedUSDC, stableRate)
+	cash, reserved := researchCash(balance.USDC, available, stableRate)
 	positions := []researchPosition{}
 	if balance.NVDAx > 0 {
 		quantity := researchRawUnits(balance.NVDAx, 8)
@@ -208,11 +210,11 @@ func BuildResearchJob(config ResearchConfig, balance ResearchSnapshot) (Research
 	return job, nil
 }
 
-func researchCash(total, reserved uint64, rate *big.Rat) (string, string) {
+func researchCash(total, available uint64, rate *big.Rat) (string, string) {
 	// Round both total and spendable dollars down. The difference preserves a
 	// conservative spendable limit even when the price has extra precision.
 	gross := researchFloorRaw(new(big.Rat).Mul(researchRawUnits(total, 6), rate), 8)
-	free := researchFloorRaw(new(big.Rat).Mul(researchRawUnits(total-reserved, 6), rate), 8)
+	free := researchFloorRaw(new(big.Rat).Mul(researchRawUnits(available, 6), rate), 8)
 	locked := new(big.Int).Sub(gross, free)
 	return formatResearchDecimal(new(big.Rat).SetFrac(gross, researchPowerTen(8)), 8),
 		formatResearchDecimal(new(big.Rat).SetFrac(locked, researchPowerTen(8)), 8)
@@ -245,6 +247,9 @@ func (ref ResearchReference) valid() bool {
 }
 
 func (job ResearchJob) occurrenceID() string {
+	if job.Request.FollowUpObservation != nil {
+		return job.followUpID()
+	}
 	if job.Request.StrategyProfile == portfolioStrategy {
 		key := fmt.Sprintf("tradingbot/jupiter-portfolio-research/v1/%s/%s", job.Owner, job.Slot.UTC().Format(time.RFC3339Nano))
 		return researchUUID(sha256.Sum256([]byte(key)))

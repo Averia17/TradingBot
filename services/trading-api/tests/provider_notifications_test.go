@@ -28,6 +28,7 @@ func TestPreparedProviderPaperNotifications(t *testing.T) {
 		"TRADINGBOT_TEST_JUPITER_NOTIFICATION_EVENTS="+events,
 		"TRADINGBOT_TEST_JUPITER_NOTIFICATION_ACCOUNTS_URL="+owner.url,
 		"TRADINGBOT_TEST_JUPITER_NOTIFICATION_TOKEN="+outboxToken,
+		"TRADINGBOT_TEST_DATABASE_URL="+dsn,
 		"TRADINGBOT_TEST_KAFKA_BROKERS="+brokers,
 	)
 	if output, err := cmd.CombinedOutput(); err != nil {

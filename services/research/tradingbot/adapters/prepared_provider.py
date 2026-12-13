@@ -5,19 +5,20 @@ import json
 import os
 import re
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 from pathlib import Path
 from threading import Event
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Literal, Self, get_args
 from urllib.parse import quote
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.runnables import RunnableLambda
 from langsmith import tracing_context
-from pydantic import Field, ValidationError
+from pydantic import AwareDatetime, Field, ValidationError, model_validator
 
 from tradingbot.adapters.tradingagents_worker import (
     WorkerDiagnostic,
@@ -32,6 +33,9 @@ from tradingbot.contracts import (
     AddOnlyCashReserveBPS,
     Contract,
     DecisionBatch,
+    FollowUp,
+    IntentProposals,
+    Money,
     StrategyProfile,
 )
 from tradingbot.failures import ResearchFailure, ResearchFailureCode
@@ -64,12 +68,78 @@ class ProviderConfig(Contract):
     request_timeout_seconds: Annotated[int, Field(strict=True, ge=1, le=1_800)] | None = None
 
 
+class FollowUpParent(Contract):
+    decision_id: UUID
+    action: Literal["BUY", "ADD", "HOLD", "REDUCE", "SELL"]
+    as_of: AwareDatetime
+    thesis: Annotated[str, Field(min_length=1, max_length=1024)]
+    invalidation_conditions: Annotated[tuple[Annotated[str, Field(max_length=512)], ...], Field(max_length=4)]
+
+
+class FollowUpArchiveEvent(Contract):
+    provider: Literal["yahoo-finance", "sec-edgar"]
+    record_id: Identifier
+    revision: Annotated[int, Field(ge=1, strict=True)]
+    occurred_at: AwareDatetime
+    ingested_at: AwareDatetime
+    price_usd: Money | None = None
+
+
+class FollowUpObservation(Contract):
+    parent_job_id: UUID
+    expires_at: AwareDatetime
+    observed_at: AwareDatetime
+    observed_price_usd: Money
+    trigger: FollowUp
+    parent_decision: FollowUpParent | None = None
+    archive_event: FollowUpArchiveEvent | None = None
+
+
 class PreparedProviderJob(IdentityResearchJob):
     job_schema_version: Literal["0.3"]
     analysis_mode: Literal["prepared_provider"]
     max_llm_calls: Annotated[int, Field(strict=True, ge=1, le=1)] | None = None
     strategy_profile: StrategyProfile = None
     add_only_cash_reserve_bps: AddOnlyCashReserveBPS = None
+    follow_up_observation: FollowUpObservation | None = None
+
+    @model_validator(mode="after")
+    def valid_follow_up(self) -> Self:
+        observation = self.follow_up_observation
+        if observation is None:
+            return self
+        if (
+            self.strategy_profile != JUPITER_PORTFOLIO_PROFILE or len(self.requested_symbols) != 1
+            or observation.parent_job_id == self.job_id or observation.observed_price_usd <= 0
+            or not self.portfolio.as_of - timedelta(seconds=30) <= observation.observed_at <= self.portfolio.as_of
+            or not self.portfolio.as_of < observation.expires_at <= self.portfolio.as_of + timedelta(hours=1)
+        ):
+            raise ValueError("invalid single-symbol follow-up observation")
+        parent, event = observation.parent_decision, observation.archive_event
+        if parent is not None and parent.as_of > self.portfolio.as_of:
+            raise ValueError("follow-up thesis is newer than the portfolio snapshot")
+        kind = observation.trigger.trigger_source
+        price, threshold = observation.observed_price_usd, observation.trigger.price_usd
+        if kind in {"session_close", "sec_earnings"}:
+            if (
+                event is None or parent is None
+                or not parent.as_of < event.occurred_at <= event.ingested_at <= self.portfolio.as_of
+                or kind == "session_close" and (
+                    event.provider != "yahoo-finance" or event.price_usd is None or event.price_usd <= 0
+                )
+                or kind == "sec_earnings" and (event.provider != "sec-edgar" or event.price_usd is not None)
+            ):
+                raise ValueError("follow-up archive event does not match the trigger")
+            if event.price_usd is not None:
+                price = event.price_usd
+        elif event is not None:
+            raise ValueError("unexpected archive event for a quote or timer trigger")
+        if threshold is not None and (
+            (observation.trigger.price_operator == "at_or_above" and price < threshold)
+            or (observation.trigger.price_operator == "at_or_below" and price > threshold)
+        ):
+            raise ValueError("follow-up observation does not meet the price trigger")
+        return self
 
 
 class _LeasedUsage(CallBudget):
@@ -202,7 +272,7 @@ class _PreparedProviderModel:
         self.usage = usage
         self.timeout = timeout
 
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema: type[IntentProposals]):
         return RunnableLambda(lambda prompt: self._invoke(schema, prompt))
 
     def _invoke(self, schema, prompt):
@@ -212,14 +282,13 @@ class _PreparedProviderModel:
             "model": self.config["deep_think_llm"],
             "system": prompt[0]["content"],
             "prompt": prompt[1]["content"],
-            "schema": schema.model_json_schema(mode="serialization"),
+            "schema": schema.model_response_schema(),
             "reasoning": self.config["reasoning_effort"],
             "timeout_ms": max(1, int(self.timeout * 1_000)),
             "max_output_tokens": self.config["max_output_tokens"],
         }
         if self.config.get("portfolio_agent"):
             request["portfolio_agent"] = True
-            request["schema"] = schema.model_json_schema(mode="validation")
         env = {}
         if provider == "chatgpt":
             try:
@@ -305,6 +374,9 @@ def analyze_prepared_provider(
         raise ResearchFailure(ResearchFailureCode.JOB_INPUT_INVALID) from exc
     if job.identity_registry != owner_identity_registry or job.portfolio.as_of > datetime.now(UTC):
         raise ResearchFailure(ResearchFailureCode.JOB_INPUT_INVALID)
+    if job.follow_up_observation is not None:
+        attempt_deadline = min(attempt_deadline, job.follow_up_observation.expires_at)
+        ensure_active()
     try:
         snapshot = load_identity_snapshot(
             archive_root, job.data_manifest.model_dump(), job.identity_registry, job.portfolio.as_of,
@@ -312,6 +384,32 @@ def analyze_prepared_provider(
         )
         if snapshot.source_mode != "local_archive":
             raise ResearchFailure(ResearchFailureCode.ARCHIVE_UNAVAILABLE)
+        observation = job.follow_up_observation
+        if observation is not None and observation.archive_event is not None:
+            event = observation.archive_event
+            matches = [
+                row for row in snapshot.records
+                if row.symbol == job.requested_symbols[0] and row.provider == event.provider
+                and row.record_id == event.record_id and row.revision == event.revision
+                and row.ingested_at == event.ingested_at
+            ]
+            if len(matches) != 1:
+                raise ValueError("follow-up archive event is missing from the pinned snapshot")
+            row = matches[0]
+            if event.provider == "sec-edgar":
+                items = row.payload.get("items")
+                if isinstance(items, str):
+                    items = [item.strip() for item in items.split(",")]
+                if (row.kind != "filing" or row.payload.get("form") != "8-K" or not isinstance(items, list)
+                    or "2.02" not in items or row.event_time != event.occurred_at):
+                    raise ValueError("follow-up event is not an SEC earnings release")
+            elif (row.kind != "bar" or row.record_id != "completed-daily-technical"
+                  or row.payload.get("currency") != "USD" or row.payload.get("event_time_basis") != "daily_bar_label"
+                  or row.payload.get("session_date") != event.occurred_at.astimezone(
+                      ZoneInfo("America/New_York"),
+                  ).date().isoformat()
+                  or row.payload.get("close") != event.model_dump(mode="json")["price_usd"]):
+                raise ValueError("follow-up closing price disagrees with the archive")
         reports = build_prepared_reports(snapshot, job.requested_symbols)
         check_prepared_completion_size(reports)
     except PreparedEvidenceTooLarge as exc:
@@ -353,6 +451,8 @@ def analyze_prepared_provider(
         }
         if job.strategy_profile is not None:
             fingerprint["strategy_profile"] = job.strategy_profile
+        if job.strategy_profile == JUPITER_PORTFOLIO_PROFILE:
+            fingerprint["follow_up"] = "observation-v1" if job.follow_up_observation else "plan-v1"
         if job.add_only_cash_reserve_bps is not None:
             fingerprint["add_only_cash_reserve_bps"] = job.add_only_cash_reserve_bps
         config_hash = hashlib.sha256(json.dumps(
@@ -372,6 +472,9 @@ def analyze_prepared_provider(
                 add_only_cash_reserve_bps=job.add_only_cash_reserve_bps,
                 russian_brief=True,
                 prompt_reports=market.reports, market_context=market_context,
+                follow_up_observation=(
+                    job.follow_up_observation.model_dump(mode="json") if job.follow_up_observation else None
+                ),
             )
         usage.require_completed_receipt()
         batch = DecisionBatch.model_validate(

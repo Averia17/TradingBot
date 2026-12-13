@@ -20,6 +20,7 @@ func TestPortfolioWatchlist(t *testing.T) {
 	unauthenticated.request(t, http.MethodGet, path+"/collection", nil, 401)
 
 	type watchlist struct {
+		Status     string `json:"status"`
 		Securities []struct {
 			Symbol string `json:"symbol"`
 		} `json:"securities"`
@@ -34,18 +35,31 @@ func TestPortfolioWatchlist(t *testing.T) {
 			t.Fatalf("watchlist = %v, want %v", got, want)
 		}
 	}
+	expectStatus := func(reply response, want string) {
+		t.Helper()
+		if got := decode[watchlist](t, reply.body).Status; got != want {
+			t.Fatalf("watchlist status = %q, want %q", got, want)
+		}
+	}
 	change := func(id int, action, symbol string) object {
 		return object{"schema_version": "1.0", "request_id": testID(id), "action": action, "symbol": symbol}
 	}
-	expect(api.request(t, http.MethodGet, path, nil, 200), "NVDA")
-	expect(api.request(t, http.MethodGet, path+"/available?prefix=A", nil, 200), "AAPL")
+	ready := api.request(t, http.MethodGet, path, nil, 200)
+	expect(ready, "NVDA")
+	expectStatus(ready, "ready")
+	available := api.request(t, http.MethodGet, path+"/available?prefix=A", nil, 200)
+	expect(available, "AAPL")
+	expectStatus(available, "available")
 	expect(api.request(t, http.MethodGet, path+"/available", nil, 200), "AAPL", "TSLA")
 	api.request(t, http.MethodPost, path, change(91, "add", "MSFT"), 422)
 	api.request(t, http.MethodPost, path, change(92, "add", "FAKE"), 422)
 	api.request(t, http.MethodPost, path, change(93, "add", "bad ticker"), 400)
 	api.request(t, http.MethodPost, path, change(93, "add", "AMD"), 422)
 	unauthenticated.request(t, http.MethodPost, path, change(93, "remove", "NVDA"), 401)
-	expect(api.request(t, http.MethodPost, path, fixture(t, "valid-portfolio-watchlist-change"), 200), "AAPL", "NVDA")
+	added := api.request(t, http.MethodPost, path, fixture(t, "valid-portfolio-watchlist-change"), 200)
+	expect(added, "AAPL", "NVDA")
+	expectStatus(added, "added")
+	expectStatus(api.request(t, http.MethodPost, path, change(101, "add", "AAPL"), 200), "unchanged")
 	collection := api.request(t, http.MethodGet, path+"/collection", nil, 200)
 	expect(collection, "AAPL", "NVDA")
 	scope := decode[struct {
@@ -55,9 +69,13 @@ func TestPortfolioWatchlist(t *testing.T) {
 	if scope.InputRef != "current.json" || scope.Revision != 1 {
 		t.Fatalf("unexpected collection scope: %s", collection.body)
 	}
-	expect(api.request(t, http.MethodPost, path, change(95, "remove", "NVDA"), 200), "AAPL")
+	removed := api.request(t, http.MethodPost, path, change(95, "remove", "NVDA"), 200)
+	expect(removed, "AAPL")
+	expectStatus(removed, "removed")
 	expect(api.request(t, http.MethodPost, path, change(96, "remove", "AAPL"), 200))
-	expect(api.request(t, http.MethodPost, path, change(94, "add", "AAPL"), 200))
+	replayed := api.request(t, http.MethodPost, path, change(94, "add", "AAPL"), 200)
+	expect(replayed)
+	expectStatus(replayed, "replayed")
 	api.request(t, http.MethodPost, path, change(94, "add", "TSLA"), 409)
 
 	restarted := start()

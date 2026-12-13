@@ -71,6 +71,7 @@ type jobRequest struct {
 	AnalysisMode          string                           `json:"analysis_mode,omitempty"`
 	StrategyProfile       contract.ResearchStrategyProfile `json:"strategy_profile,omitempty"`
 	AddOnlyCashReserveBPS contract.AddOnlyCashReserveBPS   `json:"add_only_cash_reserve_bps,omitempty"`
+	FollowUpObservation   *contract.FollowUpObservation    `json:"follow_up_observation,omitempty"`
 }
 
 func validIdentityRegistry(registry *manifest) bool {
@@ -153,6 +154,15 @@ func (h jobHTTP) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_portfolio")
 		return
 	}
+	if followUp := request.FollowUpObservation; followUp != nil {
+		if request.StrategyProfile != contract.JupiterPortfolioProfile || len(request.RequestedSymbols) != 1 ||
+			followUp.ParentJobID == request.ID || !followUp.Valid(portfolio.AsOf) {
+			writeError(w, http.StatusUnprocessableEntity, "invalid_job_request")
+			return
+		}
+		followUp.ExpiresAt = followUp.ExpiresAt.UTC()
+		followUp.ObservedAt = followUp.ObservedAt.UTC()
+	}
 	// The snapshot is part of the submitted research evidence. The canonical
 	// payload has deterministic JSON fields and keeps financial values as strings.
 	portfolio.ID = strings.ToLower(portfolio.ID)
@@ -177,7 +187,8 @@ func (h jobHTTP) create(w http.ResponseWriter, r *http.Request) {
 		Snapshot:   snapshot,
 	}, func() error {
 		now := h.now()
-		if portfolio.AsOf.After(now) || now.Sub(portfolio.AsOf) > h.maxResearchAge {
+		if portfolio.AsOf.After(now) || now.Sub(portfolio.AsOf) > h.maxResearchAge ||
+			request.FollowUpObservation != nil && !now.Before(request.FollowUpObservation.ExpiresAt) {
 			return errSnapshotAge
 		}
 		return nil

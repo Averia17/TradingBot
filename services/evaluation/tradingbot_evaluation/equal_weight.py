@@ -22,6 +22,7 @@ from tradingbot_evaluation.replay import (
     Order,
     Replay,
     Timestamp,
+    _affordable_shares,
     _nanoseconds,
     _ReplayStrategy,
     _run_replay,
@@ -145,15 +146,12 @@ class _ScheduledStrategy(_ReplayStrategy):
             return order.quantity
         ask = int(_scaled_usd(tick.ask_price.as_decimal(), 1 / factor) * 100)
         budget = min(self.buy_budgets[order.intent_id], self._free_cash())
-        quantity = min(order.quantity, self._affordable(budget, ask))
+        quantity = min(order.quantity, _affordable_shares(budget, ask, self.commission_bps))
         return quantity - quantity % factor.numerator
 
     def _free_cash(self):
         account = self.portfolio.account(Venue("PAPER"))
         return int(account.balance_free(USD).as_decimal() * 100)
-
-    def _affordable(self, budget, ask):
-        return max(0, budget) * 10_000 // (ask * (10_000 + self.commission_bps))
 
     def _account(self, cutoff):
         positions = {
@@ -226,7 +224,7 @@ class _ScheduledStrategy(_ReplayStrategy):
                 continue
             bid, ask, factor = prices[symbol]
             raw = (target - holdings.get(symbol, 0)) * factor
-            quantity = min(int(raw), 1_000_000)
+            quantity = int(raw)
             quantity -= quantity % factor.numerator
             held_value = _whole_shares(holdings.get(symbol, 0) * factor) * bid
             available = self.sleeve_cents - held_value
@@ -240,7 +238,7 @@ class _ScheduledStrategy(_ReplayStrategy):
             # Allocate only cash actually visible after the sell interval.
             # Integer division preserves any unallocated fractional cent as cash.
             budget = min(cost, max(0, cash) * cost // total)
-            affordable = self._affordable(budget, ask)
+            affordable = _affordable_shares(budget, ask, self.commission_bps)
             intent = self._queue(
                 index, symbol, "BUY", min(target, affordable), cycle.funding, cycle.expires, factor
             )
@@ -248,7 +246,6 @@ class _ScheduledStrategy(_ReplayStrategy):
                 self.buy_budgets[intent] = budget
 
     def _queue(self, index, symbol, side, quantity, ready, expires, factor):
-        quantity = min(quantity, 1_000_000)
         quantity -= quantity % factor.numerator
         if quantity <= 0:
             return

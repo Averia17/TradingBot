@@ -76,6 +76,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	agent := flags.String("user-agent", os.Getenv("TRADINGBOT_SEC_USER_AGENT"), "truthful SEC User-Agent identifying the requesting organization/contact")
 	path := flags.String("out", "", "new archive JSON file; omitted writes the archive to stdout")
 	cutoff := flags.String("as-of", "", "UTC cutoff in RFC3339; defaults to capture start")
+	earningsAfter := flags.String("earnings-after", "", "collect only a new Item 2.02 8-K after this RFC3339 cutoff")
 	configuredIssuers := maps.Clone(issuers)
 	explicit := make(map[string]bool)
 	flags.Func("issuer", "explicit SYMBOL=CIK from an owner-pinned registry (repeatable)", func(value string) error {
@@ -104,6 +105,13 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var after time.Time
+	if *earningsAfter != "" {
+		after, err = time.Parse(time.RFC3339Nano, *earningsAfter)
+		if err != nil || after.IsZero() || !after.Before(asOf) || len(selected) != 1 {
+			return errors.New("--earnings-after requires one issuer and a cutoff before --as-of")
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	client := &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -112,7 +120,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		return nil
 	}}
-	source := collector{client: client, userAgent: *agent, dataRoot: "https://data.sec.gov", archiveRoot: "https://www.sec.gov", now: time.Now}
+	source := collector{client: client, userAgent: *agent, dataRoot: "https://data.sec.gov", archiveRoot: "https://www.sec.gov", now: time.Now, earningsAfter: after}
 	result := archive{Version: "0.1", Source: "local_archive", Records: []record{}}
 	for _, symbol := range selected {
 		rows, err := source.capture(ctx, symbol, configuredIssuers[symbol], asOf)

@@ -355,9 +355,12 @@ func TestResearchShadowObservations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer journal.Close()
-	budget, err := jupiter_autotrade.ShadowProbeAmount("")
+	if amount, err := jupiter_autotrade.ShadowProbeAmount(""); err != nil || amount != "" {
+		t.Fatalf("shadow observations must require an explicit probe: %q, %v", amount, err)
+	}
+	budget, err := jupiter_autotrade.ShadowProbeAmount("10000000")
 	if err != nil || budget != "10000000" {
-		t.Fatalf("shadow observations must default to a 10 USDC probe: %q, %v", budget, err)
+		t.Fatalf("configured probe changed: %q, %v", budget, err)
 	}
 	at := time.Now().UTC()
 	job, root, profiles := shadowResearchJob(t, at, 0)

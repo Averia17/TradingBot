@@ -14,9 +14,7 @@ type ShadowQuoter interface {
 
 func ShadowProbeAmount(value string) (string, error) {
 	switch value {
-	case "":
-		return "10000000", nil // 10 USDC at six decimals.
-	case "0":
+	case "", "0":
 		return "", nil
 	default:
 		if _, ok := quotes.PositiveAmount(value); !ok {

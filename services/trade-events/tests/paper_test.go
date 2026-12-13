@@ -21,7 +21,7 @@ func TestPaperFillRelay(t *testing.T) {
 	offset := s.end(t, fill_event.PaperTopic)
 	source, acks := paperFillSource(t, entry)
 	s.start(t, func(ctx context.Context) error { return outbox.RelayPaperFillsDirect(ctx, s.producer, source) })
-	const publications = 2
+	const publications = 1
 	for range publications {
 		record := s.record(t, consumer)
 		got := decode[map[string]any](t, record.Value)
