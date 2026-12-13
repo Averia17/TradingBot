@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "self-custody-ai-trader"
-version = "0.1.1"
+version = "0.2.0"
 description = "Portfolio-aware TradingAgents research boundary; no live execution"
 requires-python = ">=3.12,<3.13"
 dependencies = [
