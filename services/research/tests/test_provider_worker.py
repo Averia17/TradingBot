@@ -538,6 +538,8 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
         ("openai", None, False, True, False, "BUY"),
         ("chatgpt", "model_401", False, False, False, "BUY"),
         ("chatgpt", "keys_network_once", False, False, False, "BUY"),
+        ("chatgpt", "keys_403_once", False, False, True, "BUY"),
+        ("chatgpt", "keys_403", False, False, True, "BUY"),
         ("chatgpt", "refresh_400", False, False, False, "BUY"),
         ("chatgpt", "refresh_network", False, False, False, "BUY"),
         ("chatgpt", "model_network", False, False, False, "BUY"),
@@ -568,7 +570,8 @@ def test_native_tradingagents_provider_dispatches_at_most_once(
     effort = "max" if compose_default else "medium"
     events = []
     credential = "synthetic-test-provider-token"
-    renew_before_dispatch = failure in {"keys_network_once", "refresh_400", "refresh_network"}
+    keys_recover = failure in {"keys_network_once", "keys_403_once"}
+    renew_before_dispatch = keys_recover or failure in {"keys_403", "refresh_400", "refresh_network"}
     auth_file = tmp_path / "chatgpt-auth.json"
     auth_file.write_text(
         json.dumps({
@@ -664,6 +667,9 @@ globalThis.fetch = async (input, init) => {{
     if (authFailure && String(input) === "https://auth.openai.com/.well-known/jwks.json") {{
         record("keys");
         if (++keyRequests === 1 && failure === "keys_network_once") throw new TypeError("network reset");
+        if (failure === "keys_403" || (failure === "keys_403_once" && keyRequests === 1)) {{
+            return new Response("Forbidden", {{ status: 403 }});
+        }}
         return Response.json({{ keys: [{{ kty: "RSA", kid: "fixture", n: "AQ", e: "AQAB" }}] }});
     }}
     if (authFailure && String(input) === "https://auth.openai.com/api/accounts/oauth/token") {{
@@ -714,7 +720,7 @@ globalThis.fetch = async (input, init) => {{
         }, **kwargs)
 
     def authorize(run_id):
-        if failure == "keys_network_once":
+        if keys_recover:
             assert sent.read_text().splitlines() == ["keys", "keys", "refresh"]
         else:
             assert not sent.exists()
@@ -723,10 +729,10 @@ globalThis.fetch = async (input, init) => {{
 
     def record(call):
         assert events == [call.run_id]
-        assert sent.read_text().splitlines() == {
-            "model_401": ["model", "keys", "refresh"],
-            "keys_network_once": ["keys", "keys", "refresh", "model"],
-        }.get(failure, ["model"])
+        expected = ["keys", "keys", "refresh", "model"] if keys_recover else ["model"]
+        if failure == "model_401":
+            expected += ["keys", "refresh"]
+        assert sent.read_text().splitlines() == expected
         events.append(call)
 
     def check_response_format():
@@ -761,9 +767,10 @@ globalThis.fetch = async (input, init) => {{
         provider_config=prepared_provider.ProviderConfig.model_validate(config),
         authorize_call=authorize, record_call=record,
     )
-    if failure and failure != "keys_network_once":
+    if failure and not keys_recover:
         code, status = {
             "model_401": ("provider_auth_rejected", 401),
+            "keys_403": ("chatgpt_auth_unavailable", 403),
             "refresh_400": ("chatgpt_refresh_rejected", 400),
             "refresh_network": ("chatgpt_auth_unavailable", None),
             "model_network": ("provider_network_error", None),
@@ -780,7 +787,8 @@ globalThis.fetch = async (input, init) => {{
         assert diagnostic.model_dispatched == (not renew_before_dispatch)
         if renew_before_dispatch:
             assert not events
-            assert sent.read_text().splitlines() == ["keys", "refresh"]
+            expected = ["keys"] * 3 if failure == "keys_403" else ["keys", "refresh"]
+            assert sent.read_text().splitlines() == expected
             return
         run_id, call = events
         check_response_format()

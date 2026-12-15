@@ -7,13 +7,13 @@ const AUTH_REFRESH = "https://auth.openai.com/api/accounts/oauth/token";
 const MAX_REPLY_BYTES = 1024 * 1024;
 
 async function fetchSigningKeys(input, options) {
-    // The signing keys are a read. Refresh tokens rotate and model requests may be billable.
+    // The public key endpoint can briefly refuse reads. Refresh tokens rotate and model requests may be billable.
     for (const delay of [500, 1000]) {
         const response = await fetch(input, options).catch((error) => {
             if (options.signal.aborted || !(error instanceof TypeError)) throw error;
             return null;
         });
-        if (response && ![408, 500, 502, 503, 504].includes(response.status)) return response;
+        if (response && ![403, 408, 500, 502, 503, 504].includes(response.status)) return response;
         await response?.body?.cancel().catch(() => {});
         await wait(delay, undefined, { signal: options.signal });
     }

@@ -66,7 +66,7 @@ func TestPaperPortfolioRefreshRunsWhenScheduleEnabled(t *testing.T) {
 func assertScheduledPortfolioRefresh(t *testing.T, settings ...string) {
 	t.Helper()
 	env, createTopic := portfolioDispatchBroker(t)
-	api := portfolioRefreshFixture(t, false, append(env, settings...)...)()
+	api := portfolioRefreshFixture(t, false, append(env, settings...)...)(nil)
 	requestID := testID(201)
 	// Wait through the worker's public jobs endpoint without submitting a refresh.
 	worker := api
@@ -95,10 +95,54 @@ func assertScheduledPortfolioRefresh(t *testing.T, settings ...string) {
 	}
 }
 
+func TestScheduledPortfolioRefreshWaitsForExpiringJob(t *testing.T) {
+	const path = trading_api.PortfolioRefreshPath
+	const maxAge = 20 * time.Second
+	env, createTopic := portfolioDispatchBroker(t)
+	start := portfolioRefreshFixture(t, false, env...)
+	api := start(nil)
+	request := object{"request_id": testID(90)}
+	before := time.Now()
+	old := decode[struct {
+		ID string `json:"job_id"`
+	}](t, api.request(t, http.MethodPost, path, request, http.StatusAccepted).body)
+	oldExpiresBy := time.Now().Add(maxAge)
+
+	restarted := start([]string{"-max-research-age=" + maxAge.String()}, "TRADINGBOT_PAPER_RESEARCH_SCHEDULE_ENABLED=true")
+	if time.Since(before) >= maxAge {
+		t.Fatal("original job expired before the scheduler started")
+	}
+	collection := restarted.request(t, http.MethodGet, "/v1/research/portfolio-watchlist/collection", nil, 200)
+	registry := decode[struct {
+		IdentityRegistry struct{ SHA256 string } `json:"identity_registry"`
+	}](t, collection.body)
+	worker := restarted
+	worker.token = strings.Repeat("c", 64)
+	claim := claimInput()
+	claim["analysis_mode"] = "prepared_provider"
+	claim["identity_registry_sha256"] = registry.IdentityRegistry.SHA256
+	worker.request(t, http.MethodPost, jobsPath+"/claim", claim, http.StatusNoContent)
+
+	// Restore Kafka only after the queued job's original snapshot has expired.
+	time.Sleep(time.Until(oldExpiresBy))
+	createTopic()
+	fresh := claimPortfolioRefresh(t, worker, claim)
+	if fresh.JobID == old.ID {
+		t.Fatalf("scheduler reused the expiring job %s", old.ID)
+	}
+	replay := restarted.request(t, http.MethodPost, path, request, http.StatusOK)
+	if got := decode[struct {
+		ID     string `json:"job_id"`
+		Status string `json:"status"`
+	}](t, replay.body); got.ID != old.ID || got.Status != "expired" {
+		t.Fatalf("original request replay = %+v, want expired job %s", got, old.ID)
+	}
+}
+
 func TestDevelopmentPortfolioRefreshRequiresManualRequest(t *testing.T) {
 	env, createTopic := portfolioDispatchBroker(t)
 	createTopic()
-	api := portfolioRefreshFixture(t, false, append(env, "TRADINGBOT_ENV=dev")...)()
+	api := portfolioRefreshFixture(t, false, append(env, "TRADINGBOT_ENV=dev")...)(nil)
 	worker := api
 	worker.token = strings.Repeat("c", 64)
 	collection := api.request(t, http.MethodGet, "/v1/research/portfolio-watchlist/collection", nil, 200)
@@ -133,7 +177,7 @@ func TestPortfolioRefreshNotifications(t *testing.T) {
 	env, createTopic := portfolioDispatchBroker(t)
 	createTopic()
 	start := portfolioRefreshFixture(t, false, append(env, "TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST=NVDA=nvidia,TSLA=tesla")...)
-	api := start()
+	api := start(nil)
 	unauthenticated := api
 	unauthenticated.token = ""
 	unauthenticated.request(t, http.MethodGet, feed, nil, 401)
@@ -219,7 +263,7 @@ func TestPortfolioRefreshNotifications(t *testing.T) {
 	}
 	assertStage("preparing_inputs")
 	completePortfolioRefresh(t, worker, claimed.jobLease, claimed.Request, assertStage)
-	restarted := start()
+	restarted := start(nil)
 	if replay := withDetails(restarted, feed); !reflect.DeepEqual(replay, event) {
 		t.Fatalf("pending start after restart = %+v, want %+v", replay, event)
 	}
@@ -264,7 +308,7 @@ func TestPortfolioRefreshNotifications_ExpiredSnapshot(t *testing.T) {
 	env, createTopic := portfolioDispatchBroker(t)
 	createTopic()
 	start := portfolioRefreshFixture(t, false, env...)
-	api := start()
+	api := start(nil)
 	job := decode[struct {
 		ID string `json:"job_id"`
 	}](t, api.request(t, http.MethodPost, path, object{"request_id": testID(92)}, 202).body)
@@ -272,7 +316,7 @@ func TestPortfolioRefreshNotifications_ExpiredSnapshot(t *testing.T) {
 	registry := decode[struct {
 		IdentityRegistry struct{ SHA256 string } `json:"identity_registry"`
 	}](t, collection.body)
-	restarted := start("-max-research-age=1ns")
+	restarted := start([]string{"-max-research-age=1ns"})
 	worker := restarted
 	worker.token = strings.Repeat("c", 64)
 	claim := claimInput()

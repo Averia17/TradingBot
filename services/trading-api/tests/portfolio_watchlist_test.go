@@ -13,7 +13,7 @@ import (
 func TestPortfolioWatchlist(t *testing.T) {
 	const path = "/v1/research/portfolio-watchlist"
 	start := portfolioRefreshFixture(t, false)
-	api := start()
+	api := start(nil)
 	unauthenticated := api
 	unauthenticated.token = ""
 	unauthenticated.request(t, http.MethodGet, path, nil, 401)
@@ -78,7 +78,7 @@ func TestPortfolioWatchlist(t *testing.T) {
 	expectStatus(replayed, "replayed")
 	api.request(t, http.MethodPost, path, change(94, "add", "TSLA"), 409)
 
-	restarted := start()
+	restarted := start(nil)
 	expect(restarted.request(t, http.MethodGet, path, nil, 200))
 	expect(restarted.request(t, http.MethodGet, path+"/collection", nil, 200))
 	expect(restarted.request(t, http.MethodPost, path, change(97, "add", "AAPL"), 200), "AAPL")
@@ -98,7 +98,7 @@ func TestPortfolioWatchlist(t *testing.T) {
 }
 
 func TestPortfolioWatchlistHeldPosition(t *testing.T) {
-	api := portfolioRefreshFixture(t, true)()
+	api := portfolioRefreshFixture(t, true)(nil)
 	reply := api.request(t, http.MethodPost, trading_api.PortfolioWatchlistPath,
 		object{"schema_version": "1.0", "request_id": testID(120), "action": "remove", "symbol": "NVDA"}, 200)
 	if !strings.Contains(string(reply.body), `"securities":[]`) {

@@ -111,7 +111,7 @@ func configurePortfolioRefresh(mux *http.ServeMux, accountID, registrySHA string
 		}
 		dispatch.Go(func() { store.RunPortfolioDispatch(ctx, brokers, topic, accountID) })
 		if scheduled {
-			runPortfolioRefreshSchedule(ctx, refresher.Start)
+			runPortfolioRefreshSchedule(ctx, refresher.StartScheduled)
 		}
 	}, nil
 }

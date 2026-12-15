@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -218,10 +219,10 @@ func startService(t *testing.T, cfg serviceConfig) endpoint {
 
 func startPortfolioRefresh(t *testing.T) endpoint {
 	t.Helper()
-	return portfolioRefreshFixture(t, false)()
+	return portfolioRefreshFixture(t, false)(nil)
 }
 
-func portfolioRefreshFixture(t *testing.T, held bool, extraEnv ...string) func(...string) endpoint {
+func portfolioRefreshFixture(t *testing.T, held bool, extraEnv ...string) func([]string, ...string) endpoint {
 	t.Helper()
 	owner := startAccounts(t, database(t))
 	createAccount(t, owner, "1000")
@@ -286,8 +287,9 @@ func portfolioRefreshFixture(t *testing.T, held bool, extraEnv ...string) func(.
 		"TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF=registry.json",
 		"TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256=" + registrySHA,
 	}
-	return func(args ...string) endpoint {
-		api := startTradingAPIWithArgs(t, args, append(env, extraEnv...)...)
+	env = append(env, extraEnv...)
+	return func(args []string, overrides ...string) endpoint {
+		api := startTradingAPIWithArgs(t, args, append(slices.Clone(env), overrides...)...)
 		api.token = token
 		return api
 	}

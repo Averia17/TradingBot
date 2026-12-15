@@ -30,7 +30,7 @@ var (
 )
 
 type portfolioRefreshStore interface {
-	StartPortfolioRefresh(context.Context, string, string, string, *jobs.RefreshInput, time.Duration) (jobs.RefreshJob, error)
+	StartPortfolioRefresh(context.Context, string, string, string, *jobs.RefreshInput, time.Duration, bool) (jobs.RefreshJob, error)
 	GetPortfolioRefresh(context.Context, string, string, string) (jobs.PortfolioRefreshReceipt, error)
 	NextPortfolioNotification(context.Context, string, string) (jobs.PortfolioNotification, error)
 	AckPortfolioNotification(context.Context, string, string, int64) error
@@ -125,7 +125,7 @@ func (h *PortfolioRefresher) start(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_refresh_request")
 		return
 	}
-	job, err := h.Start(r.Context(), request.ID)
+	job, err := h.startRefresh(r.Context(), request.ID, false)
 	if err != nil {
 		writePortfolioRefreshError(w, err)
 		return
@@ -138,11 +138,15 @@ func (h *PortfolioRefresher) start(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, portfolioRefreshResponse{SchemaVersion: "1.0", Status: job.Status, JobID: job.JobID})
 }
 
-// Start admits a research-only job through the same path for manual and scheduled refreshes.
-func (h *PortfolioRefresher) Start(ctx context.Context, requestID string) (jobs.RefreshJob, error) {
+// StartScheduled waits to bind an hourly request if the active snapshot is close to expiry.
+func (h *PortfolioRefresher) StartScheduled(ctx context.Context, requestID string) (jobs.RefreshJob, error) {
+	return h.startRefresh(ctx, requestID, true)
+}
+
+func (h *PortfolioRefresher) startRefresh(ctx context.Context, requestID string, scheduled bool) (jobs.RefreshJob, error) {
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
-	job, err := h.store.StartPortfolioRefresh(ctx, h.accountID, h.registry, requestID, nil, h.maxAge)
+	job, err := h.store.StartPortfolioRefresh(ctx, h.accountID, h.registry, requestID, nil, h.maxAge, scheduled)
 	if !errors.Is(err, jobs.ErrNotFound) {
 		return job, err
 	}
@@ -154,7 +158,7 @@ func (h *PortfolioRefresher) Start(ctx context.Context, requestID string) (jobs.
 	if err != nil {
 		return jobs.RefreshJob{}, fmt.Errorf("%w: %w", errRefreshInputUnavailable, err)
 	}
-	return h.store.StartPortfolioRefresh(ctx, h.accountID, h.registry, requestID, &input, h.maxAge)
+	return h.store.StartPortfolioRefresh(ctx, h.accountID, h.registry, requestID, &input, h.maxAge, scheduled)
 }
 
 func writePortfolioRefreshError(w http.ResponseWriter, err error) {

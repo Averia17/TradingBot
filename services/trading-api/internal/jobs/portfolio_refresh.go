@@ -20,7 +20,10 @@ type RefreshInput struct {
 	WatchlistRevision int64
 }
 
-var ErrWatchlistRefreshPending = errors.New("a refresh for a previous watchlist is still active")
+var (
+	ErrWatchlistRefreshPending  = errors.New("a refresh for a previous watchlist is still active")
+	errPortfolioRefreshExpiring = errors.New("active portfolio refresh has too little snapshot lifetime for the scheduled run")
+)
 
 type PortfolioRefreshReceipt struct {
 	Job        Job
@@ -36,7 +39,7 @@ type PortfolioRefreshReceipt struct {
 // together. A nil input checks for a replay or an active job before the caller
 // reads Accounts and the market archive.
 func (s *Store) StartPortfolioRefresh(ctx context.Context, accountID, registrySHA, requestID string, input *RefreshInput,
-	maxSnapshotAge time.Duration) (RefreshJob, error) {
+	maxSnapshotAge time.Duration, scheduled bool) (RefreshJob, error) {
 	if !paperDispatchUUID.MatchString(accountID) || !validDispatchRequestID(requestID) ||
 		!registryDigest.MatchString(registrySHA) || maxSnapshotAge <= 0 {
 		return RefreshJob{}, ErrConflict
@@ -71,14 +74,24 @@ func (s *Store) StartPortfolioRefresh(ctx context.Context, accountID, registrySH
 	}
 	var snapshotAt, marketAsOf time.Time
 	var activeRevision int64
-	err = tx.QueryRow(ctx, `SELECT j.id::text, j.status, p.snapshot_at, p.market_as_of, p.watchlist_revision
+	var expiresSoon bool
+	var minRemaining time.Duration
+	if scheduled {
+		minRemaining = min(maxSnapshotAge, maxProviderAttemptDuration)
+	}
+	err = tx.QueryRow(ctx, `SELECT j.id::text, j.status, p.snapshot_at, p.market_as_of, p.watchlist_revision,
+			p.snapshot_at + make_interval(secs => $3) <= statement_timestamp() + make_interval(secs => $4)
 		FROM research_portfolio_refresh p JOIN research_jobs j ON j.id=p.job_id
 		WHERE p.account_id=$1 AND j.identity_registry_sha256=$2 AND j.status IN ('queued','leased')
-			AND p.snapshot_at > clock_timestamp() - make_interval(secs => $3)
-		ORDER BY p.snapshot_at DESC, j.id DESC LIMIT 1`, accountID, registrySHA, maxSnapshotAge.Seconds()).
-		Scan(&job.JobID, &job.Status, &snapshotAt, &marketAsOf, &activeRevision)
+			AND p.snapshot_at > statement_timestamp() - make_interval(secs => $3)
+		ORDER BY p.snapshot_at DESC, j.id DESC LIMIT 1`, accountID, registrySHA, maxSnapshotAge.Seconds(), minRemaining.Seconds()).
+		Scan(&job.JobID, &job.Status, &snapshotAt, &marketAsOf, &activeRevision, &expiresSoon)
 	if err == nil && activeRevision != revision {
 		return RefreshJob{}, ErrWatchlistRefreshPending
+	}
+	if err == nil && expiresSoon {
+		// Leave the hourly request unbound so it can prepare a fresh snapshot after the active job ends.
+		return RefreshJob{}, errPortfolioRefreshExpiring
 	}
 	created := errors.Is(err, pgx.ErrNoRows)
 	if created {
