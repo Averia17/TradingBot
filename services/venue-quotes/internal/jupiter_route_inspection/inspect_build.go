@@ -57,7 +57,13 @@ func inspectBuildRoute(ctx context.Context, getenv func(string) string, side, am
 	if !solana_balance.ValidAddress(owner) || getenv(jupiter_signing.WalletSeedEnv) != "" {
 		return errors.New("inspection requires a configured public wallet address")
 	}
-	apiKey, err := jupiter.ReadAPIKey(getenv)
+	apiKey, err := secret_file.Value(getenv, jupiter.APIKeyEnv)
+	if err != nil {
+		return err
+	}
+	if apiKey == "" && getenv(jupiter.EnvironmentEnv) != "prod" {
+		apiKey, err = jupiter.ReadAPIKey(getenv)
+	}
 	if err != nil || apiKey == "" {
 		return errors.New("inspection requires the Jupiter API key")
 	}

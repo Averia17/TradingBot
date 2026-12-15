@@ -99,6 +99,24 @@ func TestAutotradeCommand_Disabled(t *testing.T) {
 	})
 }
 
+func TestAutotradeCommand_FluxBeamInspectionWithMountedKey(t *testing.T) {
+	binary := buildCommand(t, "jupiter-autotrade")
+	apiKeyPath := filepath.Join(t.TempDir(), "jupiter_api_key")
+	if err := os.WriteFile(apiKeyPath, []byte("synthetic-inspection-key\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	environment := []string{
+		"TRADINGBOT_ENV=prod",
+		"TRADINGBOT_JUPITER_WALLET=" + fixtureOwner,
+		"TRADINGBOT_JUPITER_API_KEY_FILE=" + apiKeyPath,
+		"TRADINGBOT_SOLANA_RPC_URL=invalid",
+	}
+	output, err := runCommand(t, binary, environment, "--inspect-build-route", "--exact-price", "BUY", "10000000", nvdaMint, nvdaPool, "48", "fluxbeam")
+	if err == nil || !strings.Contains(string(output), "mainnet Solana RPC is not configured") || strings.Contains(string(output), "synthetic-inspection-key") {
+		t.Fatalf("mounted key was not accepted before validating the RPC endpoint: %v, output=%s", err, output)
+	}
+}
+
 func TestAutotradeCommand_Health(t *testing.T) {
 	binary := buildCommand(t, "jupiter-autotrade")
 	for _, status := range []int{http.StatusNoContent, http.StatusServiceUnavailable} {
