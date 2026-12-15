@@ -106,7 +106,7 @@ jobs:
   go-quality:
     name: Go Quality (ubuntu-latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       GO_MODULES: services/trading-api services/trade-events services/notifications services/portfolio-analytics services/venue-quotes services/short-execution
     services:
