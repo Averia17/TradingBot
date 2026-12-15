@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -29,6 +30,7 @@ type healthTarget struct {
 	URL      string `json:"url"`
 	Mode     string `json:"mode"`
 	TokenEnv string `json:"token_env"`
+	Alert    bool   `json:"alert"`
 }
 
 type healthChecks struct {
@@ -73,6 +75,39 @@ func (c *PortfolioCommands) ConfigureHealth(config string, brokers, topics []str
 type healthResult struct{ name, code string }
 
 const summaryFailureLimit = 5
+const healthAlertInterval = 30 * time.Second
+
+func (c *PortfolioCommands) monitorHealth(ctx context.Context, target healthTarget) {
+	ticker := time.NewTicker(healthAlertInterval)
+	defer ticker.Stop()
+	var reportedFailure bool
+	for ctx.Err() == nil {
+		var failures []string
+		for _, result := range c.health.probe(ctx, target) {
+			if result.code != "ok" {
+				failures = append(failures, result.name+" ("+result.code+")")
+			}
+		}
+		failed := len(failures) != 0
+		if failed != reportedFailure && ctx.Err() == nil {
+			message := "✅ Восстановлена готовность · " + target.Name
+			if failed {
+				message = "⚠️ Сервис недоступен · " + target.Name + "\n" + strings.Join(failures, "\n")
+			}
+			if err := c.telegram.Send(ctx, message); err != nil {
+				slog.Warn("health alert delivery not confirmed", "target", target.Name, "error", err)
+			} else {
+				reportedFailure = failed
+				slog.Info("health alert delivered", "target", target.Name, "unavailable", failed)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
 
 type cachedHealthReport struct {
 	key   string

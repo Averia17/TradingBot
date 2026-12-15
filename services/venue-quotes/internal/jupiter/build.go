@@ -355,7 +355,7 @@ func (instruction buildInstruction) swap(payer solana.PublicKey, input, output b
 	}
 	data, decoded := buildInstructionData(instruction, length)
 	_, matches := MatchExactInRouteV2(data, route.Venue, inAmount, outAmount, slippage)
-	program, poolIndex := route.Venue.poolAccounts()
+	program, poolIndex, writable := route.Venue.poolAccounts()
 	if !decoded || !matches || instruction.ProgramID != buildAggregatorProgram.String() ||
 		len(instruction.Accounts) <= poolIndex || len(instruction.Accounts) > 40 {
 		return nil, invalid
@@ -374,7 +374,7 @@ func (instruction buildInstruction) swap(payer solana.PublicKey, input, output b
 		!slices.Equal(instruction.Accounts[1:1+len(prefix)], prefix) ||
 		instruction.Accounts[9] != (buildAccount{buildAggregatorProgram.String(), false, false}) ||
 		instruction.Accounts[10] != (buildAccount{program, false, false}) ||
-		instruction.Accounts[poolIndex] != (buildAccount{route.Pool, false, true}) {
+		instruction.Accounts[poolIndex] != (buildAccount{route.Pool, false, writable}) {
 		return nil, invalid
 	}
 	accounts := make(solana.AccountMetaSlice, len(instruction.Accounts))

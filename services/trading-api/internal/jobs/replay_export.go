@@ -54,20 +54,7 @@ func ReadCompletedResearch(ctx context.Context, dsn string, ids []string) ([]Com
 }
 
 // ReadCompletedPaperResearch reads the immutable proof for a paper opening or
-// exit. Registry-bound jobs must have a durable owner dispatch. Legacy
-// reporting needs no access to the dispatch table.
-func ReadCompletedPaperResearch(ctx context.Context, dsn, id string) (CompletedPaperResearch, error) {
-	var receipt CompletedPaperResearch
-	err := withResearchReadSnapshot(ctx, dsn, func(tx pgx.Tx) error {
-		var err error
-		receipt, err = readCompletedPaperResearch(ctx, tx, id)
-		return err
-	})
-	return receipt, err
-}
-
-// ReadCompletedPaperResearch reads the owner snapshot without opening another
-// database connection configuration in a consumer.
+// exit. Registry-bound jobs must have a durable owner dispatch.
 func (s *Store) ReadCompletedPaperResearch(ctx context.Context, id string) (CompletedPaperResearch, error) {
 	var receipt CompletedPaperResearch
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly},

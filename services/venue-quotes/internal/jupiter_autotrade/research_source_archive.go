@@ -191,7 +191,7 @@ func readResearchRegistryEntries(root *os.Root, config ResearchConfig, cutoff ti
 	for i, binding := range bindings {
 		expectedSymbols[binding.Symbol] = binding.SecurityID
 		expectedIdentities[binding.SecurityID] = binding.Symbol
-		if len(config.TradableMints) != 0 {
+		if len(config.TradableMints) != 0 && config.TradableMints[i] != "" {
 			expectedInstruments[binding.Symbol] = "solana:" + config.TradableMints[i]
 		}
 	}

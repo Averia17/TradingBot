@@ -3,7 +3,6 @@ package notifications
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -117,6 +116,9 @@ func (c *researchClient) refreshRequest(ctx context.Context, method, path string
 	if method == http.MethodGet {
 		req.Header.Set("X-TradingBot-Research-Details", "1")
 		req.Header.Set("X-TradingBot-Research-Stop-Reason", "1")
+		req.Header.Set(researchChartsHeader, "1")
+		req.Header.Set(researchViewsHeader, "1")
+		req.Header.Set(researchSourcesHeader, "1")
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -245,9 +247,7 @@ func (c *PortfolioCommands) sendRefreshJob(ctx context.Context, messageID int64,
 		}
 		return c.showScreen(ctx, messageID, message+"\n\nЗадание — "+job.ID, [][]telegramButton{{researchRefreshButton()}})
 	case "completed":
-		sum := sha256.Sum256([]byte(job.ID + ":" + job.Report.ID))
-		key := base64.RawURLEncoding.EncodeToString(sum[:12])
-		return c.sendResearchPage(ctx, messageID, 0, c.cacheResearch(*job.Report, key, job.ID))
+		return c.sendResearchPage(ctx, messageID, 0, c.cacheResearch(*job.Report, job.ID))
 	default:
 		return errors.New("unknown TradingAgents job status")
 	}

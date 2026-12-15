@@ -41,9 +41,17 @@ type telegramMessage struct {
 	} `json:"link_preview_options"`
 }
 
+type telegramPhoto struct {
+	Filename string
+	Caption  string
+	Data     []byte
+	Reply    string
+}
+
 type telegramStub struct {
 	updates   chan json.RawMessage
 	replies   chan telegramMessage
+	photos    chan telegramPhoto
 	menus     chan []string
 	menuSet   atomic.Bool
 	offset    atomic.Int64
@@ -90,10 +98,11 @@ func telegramCommands(t *testing.T) (*notifications.Telegram, *telegramStub) {
 	t.Helper()
 	stub := &telegramStub{
 		updates: make(chan json.RawMessage, 16), replies: make(chan telegramMessage, 16), menus: make(chan []string, 1),
+		photos: make(chan telegramPhoto, 4),
 	}
 	bot := testTelegram(t, func(w http.ResponseWriter, r *http.Request) {
 		method, valid := strings.CutPrefix(r.URL.Path, "/bot"+fakeToken+"/")
-		if !valid || r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
+		if !valid || r.Method != http.MethodPost || method != "sendPhoto" && r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("unexpected Telegram request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -154,6 +163,26 @@ func telegramCommands(t *testing.T) (*notifications.Telegram, *telegramStub) {
 		case "answerCallbackQuery":
 			stub.clicks.Add(1)
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "sendPhoto":
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			file, header, err := r.FormFile("photo")
+			if err != nil {
+				t.Errorf("invalid Telegram photo form: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			defer file.Close()
+			data, err := io.ReadAll(file)
+			if err != nil || r.FormValue("chat_id") != fmt.Sprint(chatID) {
+				t.Errorf("invalid Telegram photo upload: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			select {
+			case stub.photos <- telegramPhoto{header.Filename, r.FormValue("caption"), data, r.FormValue("reply_parameters")}:
+				writeTelegramSuccess(w)
+			case <-r.Context().Done():
+			}
 		case "sendMessage", "editMessageText":
 			var body telegramMessage
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ChatID != chatID {

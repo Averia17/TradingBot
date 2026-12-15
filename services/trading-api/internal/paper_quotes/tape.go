@@ -22,8 +22,6 @@ import (
 	"tradingbot/trading-api/internal/paper_sim"
 )
 
-const IdentityTapeVersion = "0.3"
-
 const maxTapeBytes = 2 * 1024 * 1024
 
 var (

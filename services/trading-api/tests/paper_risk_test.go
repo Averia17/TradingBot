@@ -28,23 +28,23 @@ func TestPaperBuyBoundedByAvailableCash(t *testing.T) {
 	if err := contract.Decode(encode(t, wire), contract.PaperRiskPolicy, &policy); err != nil {
 		t.Fatalf("balance-only policy rejected: %v", err)
 	}
-	if err := paper_risk.Check(account, intent, policy, marks, now); err != nil {
+	if err := paper_risk.CheckOrder(account, intent, policy, marks, now, nil, nil); err != nil {
 		t.Fatalf("exactly funded buy rejected: %v", err)
 	}
 	t.Run("insufficient_funds_with_fee_and_reservations", func(t *testing.T) {
 		tooLarge := intent
 		tooLarge.GrossLimitUSD = "898.00000001"
-		assertPaperRiskRefusal(t, paper_risk.Check(account, tooLarge, policy, marks, now), accounts.RiskMinimumFreeCash)
+		assertPaperRiskRefusal(t, paper_risk.CheckOrder(account, tooLarge, policy, marks, now, nil, nil), accounts.RiskMinimumFreeCash)
 	})
 	t.Run("legacy_explicit_per_order_limit", func(t *testing.T) {
 		capped := policy
 		capped.MaxOrderUSD = "120"
-		assertPaperRiskRefusal(t, paper_risk.Check(account, intent, capped, marks, now), accounts.RiskOrderNotional)
+		assertPaperRiskRefusal(t, paper_risk.CheckOrder(account, intent, capped, marks, now, nil, nil), accounts.RiskOrderNotional)
 	})
 	t.Run("explicit_concentration_limit", func(t *testing.T) {
 		capped := policy
 		capped.MaxPositionBPS = 5000
-		assertPaperRiskRefusal(t, paper_risk.Check(account, intent, capped, marks, now), accounts.RiskInstrumentConcentration)
+		assertPaperRiskRefusal(t, paper_risk.CheckOrder(account, intent, capped, marks, now, nil, nil), accounts.RiskInstrumentConcentration)
 	})
 }
 

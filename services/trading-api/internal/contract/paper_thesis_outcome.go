@@ -6,4 +6,3 @@ import _ "embed"
 var paperThesisOutcomeSchema []byte
 
 var PaperThesisOutcomeRequest = compile(paperThesisOutcomeSchema, "#/$defs/Request")
-var PaperThesisOutcomeReport = compile(paperThesisOutcomeSchema, "#/$defs/Report")

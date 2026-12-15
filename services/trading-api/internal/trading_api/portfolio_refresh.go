@@ -30,6 +30,7 @@ var (
 )
 
 type portfolioRefreshStore interface {
+	portfolioResearchHistory
 	StartPortfolioRefresh(context.Context, string, string, string, *jobs.RefreshInput, time.Duration, bool) (jobs.RefreshJob, error)
 	GetPortfolioRefresh(context.Context, string, string, string) (jobs.PortfolioRefreshReceipt, error)
 	NextPortfolioNotification(context.Context, string, string) (jobs.PortfolioNotification, error)
@@ -246,7 +247,9 @@ func (h *PortfolioRefresher) status(w http.ResponseWriter, r *http.Request) {
 		response.Stage = receipt.Stage
 	}
 	if job.Status == "completed" {
-		report, err := renderPortfolioRefresh(job, receipt.Result, receipt.MarketAsOf, h.archiveRoot)
+		views := requestedReportViews(r.Header)
+		views.loadPrevious(ctx, h.store, h.accountID, h.registry, job.ID)
+		report, err := renderPortfolioRefresh(job, receipt.Result, receipt.MarketAsOf, h.archiveRoot, views)
 		if err != nil {
 			slog.Warn("portfolio refresh result unavailable", "job_id", job.ID, "error", err)
 			writeError(w, http.StatusServiceUnavailable, "report_unavailable")
@@ -264,7 +267,7 @@ func (h *PortfolioRefresher) status(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Time, archiveRoot string) (portfolioResearchReport, error) {
+func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Time, archiveRoot string, views portfolioReportViews) (portfolioResearchReport, error) {
 	document, err := decodeArchivedResearchResult(job, result)
 	metadata, ok := document.Metadata.(workerResultMetadata)
 	if err != nil || !ok || document.SchemaVersion != providerResultVersion {
@@ -294,7 +297,10 @@ func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Ti
 	brief := portfolioBrief(analysis.checkedBatch.Intents, readArchivedBrief(archiveRoot, job.ID, result.Payload))
 	sections := []researchSection{brief, {Title: "Снимок PAPER-портфеля", Text: overview.String()}, decisions}
 	for _, symbol := range request.RequestedSymbols {
-		sections = append(sections, analysis.securitySections(symbol)...)
+		sections = append(sections, analysis.securitySections(symbol, views)...)
+	}
+	if views.details {
+		sections = append(sections, views.changesSection(document))
 	}
 	asOf := portfolio.AsOf.UTC()
 	report := portfolioResearchReport{SchemaVersion: portfolioReportVersion, Status: "ready", AsOf: &asOf, Sections: sections}

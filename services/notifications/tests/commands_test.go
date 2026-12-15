@@ -63,7 +63,7 @@ func TestHelpCommand(t *testing.T) {
 		}
 		for _, command := range []string{
 			"/help", "/start", "/portfolio", "/portfolio positions", "/portfolio performance [7d|30d|all]",
-			"/research", "/research report", "/papers", "/papers available [префикс]", "/papers add ТИКЕР",
+			"/research", "/research report", "/research_report ТИКЕР", "/papers", "/papers available [префикс]", "/papers add ТИКЕР",
 			"/papers remove ТИКЕР", "/health", "/trade", "/positions", "/performance", "/paper_add", "/paper_remove", "/healthcheck",
 		} {
 			if !strings.Contains(reference.Text, command) {

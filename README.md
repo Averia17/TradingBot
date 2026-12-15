@@ -11,7 +11,7 @@
 | [`services/trading-api`](services/trading-api/) | Go API, research jobs, PostgreSQL и тесты |
 | [`services/trade-events`](services/trade-events/) | Чтение outbox Accounts по HTTP и публикация событий в Kafka через pgqueue |
 | [`services/notifications`](services/notifications/) | Kafka consumer и личные уведомления в Telegram |
-| [`services/portfolio-analytics`](services/portfolio-analytics/) | Go-проекция paper-счёта и отчёты NAV, P&L и доходности. [Запуск](docs/runbooks/paper.md#аналитика-портфеля-в-telegram) |
+| [`services/portfolio-analytics`](services/portfolio-analytics/) | Go-проекция paper-счёта и отчёты NAV, P&L и доходности. [Профиль Compose](deploy/notifications/analytics.compose.yaml) |
 | [`services/venue-quotes`](services/venue-quotes/) | Go-сервис индикативных котировок и адаптер Jupiter Swap v2. [Запуск котировок](#котировки-jupiter) |
 
 Код, зависимости и тесты принадлежат своим сервисам. В [`contracts/`](contracts/)
@@ -22,13 +22,12 @@
 | Компонент | Выбор | Использование |
 |---|---|---|
 | Research worker | TradingAgents 1.0.2 | Движок и клиенты моделей из закреплённого исходного релиза. [Скрипт обновления](services/research/scripts/update-upstream.ps1) |
-| Отдельные исследовательские отчёты | TradingAgents CLI v1.0.2 | Опциональный `upstream-report`. [Бинарные файлы выпуска](https://github.com/TauricResearch/TradingAgents/releases/tag/v1.0.2) |
 | Evaluation engine | NautilusTrader v1.231.0 | `vendor/nautilus-trader` reference; pinned binary wheel runtime |
 | Торговый маршрут | Jupiter Swap v2 | Котировки и маршрутизация свопов в Solana через Jupiter |
 | Future Solana primitives | Solana Foundation solana-go v2 | SDK, не собственная криптография |
 | Memory | Native TradingAgents baseline | FinMem concepts только после ablation; не второй runtime |
 
-Пины TradingAgents находятся в [lock-файле движка](services/research/tradingbot/tradingagents_worker_lock.json) и [lock-файле CLI](services/research/tradingbot/adapters/tradingagents_cli_lock.json). Проверку нового релиза запускаем вручную.
+Пин TradingAgents находится в [lock-файле движка](services/research/tradingbot/tradingagents_worker_lock.json). Проверку нового релиза запускаем вручную.
 
 ## Установка и запуск
 
@@ -48,7 +47,7 @@ uv --directory services/research run --frozen --extra evaluation tradingbot doct
 .\services\research\scripts\update-upstream.ps1
 ```
 
-`Quality` собирает движок и проверяет worker на Linux и Windows. В Linux дополнительно проверяются Go-модули и Compose. [Описание CI](docs/upstream-updates.md#автоматическая-проверка-свежести).
+`Quality` собирает движок и проверяет worker на Linux и Windows. В Linux дополнительно проверяются Go-модули и Compose. [Workflow](.github/workflows/quality.yml).
 
 
 ## Котировки Jupiter
@@ -136,8 +135,7 @@ Worker вызывает `POST /v1/research/jobs/claim` с `worker_id` и UUID `c
 Срок свежести снимка может сократить этот предел. После истечения
 lease задание может получить новую попытку с новым токеном, всего до трёх.
 Состояния `expired` и `failed` фиксируются при обходе очереди.
-[JSON Schema](contracts/research-job.schema.json) и
-[примеры запросов](contracts/valid-lease-requests.json).
+[JSON Schema](contracts/research-job.schema.json).
 
 Рабочий research worker берёт задания `0.3` с режимом `prepared_provider`.
 `POST /v1/research/jobs/{id}/complete` принимает для них результат `0.4`
@@ -148,7 +146,7 @@ Trading API проверяет batch по сохранённым portfolio и un
 фиксируются одной транзакцией. Первый запрос возвращает `201`. Повтор той же
 попытки с тем же содержимым возвращает прежний результат с `200`, в том числе
 после истечения lease. `GET /v1/research/jobs/{id}/result` читает результат.
-[JSON Schema результата](contracts/research-result.schema.json).
+[Пример результата](services/trading-api/tests/testdata/valid-result-request.json).
 
 Доступность вызова определяет провайдер. PostgreSQL хранит регистрацию
 вызовов и квитанции об использовании, в том числе по прерванным попыткам.
@@ -223,7 +221,7 @@ USD billing и подтверждение полноты и прав на рын
 сохраняет привязки в порядке запрошенных тикеров. Архивный воркер
 использует эти же привязки и сохраняет хеш полученного среза в результате
 `0.3`. [Пример отбора](services/research/examples/selection/identity-request.json) ·
-[Схема реестра](contracts/research-identity-registry.schema.json).
+[Схема реестра](services/trading-api/internal/contract/research-identity-registry.schema.json).
 
 ```powershell
 $env:TRADINGBOT_PAPER_ARCHIVE_DIR = (Resolve-Path services/research/examples/selection).Path
@@ -441,8 +439,8 @@ Telegram получает только URL страницы. При запрос
 версии 2 привязывает каждую бумагу к записи в архиве и к отдельным маршрутам
 покупки и продажи за USDC. Автоторговля использует один кошелёк и один журнал.
 Режим `jupiter_portfolio_v1` передаёт основному агенту закреплённого TradingAgents
-снимок кошелька и все бумаги из актуального списка наблюдения, для которых
-в конфигурации есть подписанные маршруты покупки и продажи. Агент получает
+снимок кошелька и все бумаги из актуального списка наблюдения. Для исполнения
+нужны подписанные маршруты покупки и продажи. Агент получает
 архивные отчёты, рыночный контекст и ограничения. Один проверенный ответ
 задаёт максимум одну сделку и её объём. `HOLD` по всем бумагам оставляет
 кошелёк без заявки. Контур поддерживает одну открытую позицию. Пока она
@@ -644,6 +642,8 @@ PostgreSQL хранит исходные и конечные котировки 
 профиле BUY или SELL. Политика связывает это поле с хешем маршрута. Команда сверяет
 роли аккаунтов, адрес пула и его mint с финализированным состоянием
 Solana и возвращает черновик профиля с суммами и комиссиями котировки.
+Для ручного подтверждения добавьте `--exact-price` перед `BUY` или `SELL`.
+Котировка проверяется с нулевым допуском на проскальзывание, как в Telegram.
 Подготовка черновика заканчивается на проверенной неподписанной транзакции.
 Котировки агрегатора `/order` могут включать маршрутизаторы и несколько
 шагов, которые требуют собственного протокола проверки. Подписант Whirlpool
@@ -755,6 +755,11 @@ Runner с меткой `tradingbot-prod` должен иметь Docker Compose 
 Расписание PAPER-анализа работает в контейнере Trading API, а рыночные
 снимки публикует контейнер `market-publisher`. После перехода на Docker
 удалите старые отключённые задачи автозапуска TradingBot из Планировщика Windows.
+Постоянные сервисы production Jupiter используют `restart: always`. Планировщик
+создаётся только при включении профиля `live` и работает в сохранённом режиме
+кошелька. Деплой без `--enable-live` отключает автозапуск уже созданного
+планировщика перед его остановкой. Одноразовые миграции исполняются при
+развёртывании. Перезапуск Docker не выполняет `docker compose up`.
 Порядок восстановления live описан в разделе
 [«Остановка и восстановление Jupiter»](#остановка-и-восстановление-jupiter).
 
@@ -811,6 +816,8 @@ PostgreSQL резервов, отправок и бюджета CDP из одн�
 На хосте с утверждённым `.prod.env` выполните:
 
 ```sh
+executor=$(docker compose --env-file .prod.env -f deploy/compose.prod.yaml --profile live ps --all --quiet jupiter-autotrade)
+[ -z "$executor" ] || docker update --restart no "$executor"
 docker compose --env-file .prod.env -f deploy/compose.prod.yaml --profile live stop jupiter-autotrade
 docker compose --env-file .prod.env -f deploy/compose.prod.yaml --profile live run --rm --no-deps jupiter-autotrade --reconcile
 ```
@@ -823,6 +830,8 @@ docker compose --env-file .prod.env -f deploy/compose.prod.yaml --profile live r
 владелец из восстановленного торгового кошелька. Запишите подпись,
 финализированные дельты USDC, xStock и SOL, комиссию и отклонение от котировки.
 Возобновляйте автоторговлю только после сверки журналов и остатков.
+При авторизованном восстановлении существующего планировщика верните ему
+`docker update --restart always "$executor"` после запуска и проверки готовности.
 
 ### Дополнительные сценарии research и paper
 
@@ -835,7 +844,7 @@ docker compose --env-file .prod.env -f deploy/compose.prod.yaml --profile live r
 Trading API доступен на `127.0.0.1:18080`.
 
 Для paper запустите Accounts. Compose сохраняет задания и счёт в отдельных
-томах `jobs-data` и `accounts-data`. [Границы данных](docs/decisions/005-service-databases.md)
+томах `jobs-data` и `accounts-data`.
 
 ```powershell
 docker compose --env-file .env -f deploy/research/compose.yaml up -d --build --wait trading-api trading-api-accounts
@@ -865,9 +874,8 @@ docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/researc
 Диспетчер читает закреплённую ленту напрямую, сверяет пины и выбирает котировку,
 доступную после завершения исследования. Байты котировки сохраняются вместе
 с резервом в Accounts. Для плановых пересмотров запустите
-`research-paper-review` с отдельным [планом окон](contracts/paper-review-cycle-plan.schema.json).
-[Пример плана](contracts/valid-paper-identity-entry-cycle-plan.json) ·
-[Пример ленты](contracts/valid-paper-identity-quote-tape.json).
+`research-paper-review` с отдельным планом окон.
+[Пример ленты](services/research/tests/testdata/valid-paper-identity-quote-tape.json).
 
 Для отдельного анализа в Nautilus используйте `docker compose --env-file .env -f
 deploy/research/compose.yaml run --rm --build evaluation doctor`.
@@ -896,757 +904,104 @@ Trading API, оценка и том БД при этом остаются на �
 
 ### Виртуальный paper-счёт
 
-Для доступа к внешним paper-маршрутам Compose задайте отдельный
-64-символьный токен в lowercase hex через `TRADINGBOT_PAPER_API_TOKEN`
-и отправляйте его в заголовке `Authorization: Bearer …`. При ручном
-запуске можно подключить секрет через `TRADINGBOT_PAPER_API_TOKEN_FILE`.
-Опция `--allow-unauthenticated-loopback` разрешена только для ручного
-запуска на числовом loopback-адресе вне production.
+Внешние paper-маршруты Trading API используют отдельный 64-символьный
+токен в lowercase hex. В Compose задайте `TRADINGBOT_PAPER_API_TOKEN`
+и отправляйте его в заголовке `Authorization: Bearer …`. При запуске
+бинарника можно передать путь к файлу через `TRADINGBOT_PAPER_API_TOKEN_FILE`.
 
-Trading API передаёт запрос Accounts, который создаёт виртуальный счёт через `POST /v1/paper/accounts`
-с `account_id` и `initial_cash_usd` в виде строки. Чтение счёта доступно через
-`GET /v1/paper/accounts/{id}`. Резервируйте полную BUY или SELL заявку через
-`POST /v1/paper/accounts/{id}/orders`. Она связана с версией счёта, инструментом,
-ID решения и котировки, предельной комиссией и сроком. `POST .../orders/{order}/resolve`
-пишет виртуальный исход `partially_filled`, `filled`, `unknown` или `cancelled`.
-Для частичного исполнения укажите `quantity_raw`. Полное исполнение без
-`quantity_raw` закрывает остаток. `unknown` удерживает оставшийся резерв до
-сверки. Ответ по ордеру содержит историю `fills` и исполненное и оставшееся
-количество. Для журнала используйте
-`GET /v1/paper/accounts/{id}/events?after_version=0&limit=25`.
-`GET /v1/paper/accounts/{id}/outcomes?as_of=<UTC>` восстанавливает FIFO-результаты
-с учётом fees и себестоимости ещё открытых лотов по доступной на тот момент
-версии журнала. Для `as_of` передавайте RFC3339, например `2026-11-16T17:00:00Z`.
-[JSON Schema](contracts/paper-account.schema.json).
+Accounts владеет виртуальным счётом и журналом. Через
+`POST /v1/paper/accounts` создайте счёт с `account_id` и строкой
+`initial_cash_usd`. `GET /v1/paper/accounts/{id}` возвращает состояние,
+`/events` — журнал, `/outcomes?as_of=<UTC>` — результаты FIFO к моменту
+среза. `POST /v1/paper/accounts/{id}/orders` резервирует BUY или SELL
+по версии счёта. `POST /v1/paper/accounts/{id}/orders/{order}/resolve`
+записывает виртуальный исход. При `partially_filled` укажите `quantity_raw`.
+`unknown` удерживает остаток резерва до сверки. [Схема счёта](services/trading-api/internal/contract/paper-account.schema.json).
 
-Accounts применяет исполнения виртуального счёта и фиксирует точные суммы
-и количества в PostgreSQL. `paper` передаёт исполнение, привязанное к
-сохранённому решению и закреплённой котировке.
-Котировка 0.2 с `execution: "partial"` указывает `executed_quantity_raw` и
-цену всей заявки. Симулятор рассчитывает пропорциональную сумму и комиссию
-исполненной части. Неисполненное количество остаётся в резерве до сверки.
-
-Для применения сохранённого research-решения сначала подготовьте policy
-владельца и массив наблюдавшихся цен с `at` и `available_at`. Передайте
-абсолютные пути к файлам при запуске через `go -C`. Укажите HTTP-адреса
-через `TRADINGBOT_ACCOUNTS_URL` и `TRADINGBOT_TRADING_API_URL`, а также файл
-внутреннего credential через `TRADINGBOT_PAPER_INTERNAL_TOKEN_FILE`.
-Compose передаёт эти настройки своим процессам автоматически.
+Для CLI задайте `TRADINGBOT_ACCOUNTS_URL`, `TRADINGBOT_TRADING_API_URL`
+и `TRADINGBOT_PAPER_INTERNAL_TOKEN_FILE`. При запуске через `go -C` передавайте
+абсолютные пути к файлам. Подготовьте [политику владельца](services/research/tests/testdata/valid-paper-policy.json)
+и массив наблюдавшихся цен с `at` и `available_at`.
 
 ```powershell
 go -C services/trading-api run ./cmd/paper snapshot --account $accountId --policy $policyPath --marks $marksPath
 go -C services/trading-api run ./cmd/paper apply --policy $policyPath --request $requestPath --quote $quotePath
 ```
 
-Первая команда выдаёт `portfolio` для research job и `snapshot_context` для
-последующего применения. Во второй команде передайте в запросе `job_id`,
-`snapshot_context` и `paper_apply_schema_version: "0.1"`. Go выбирает решение
-для точного инструмента из сохранённого результата и использует
-paper-котировку, наблюдавшуюся после его записи. При HOLD по всему портфелю
-`--quote` можно опустить. Если версия счёта изменилась, следующее новое
-исполнение требует свежего снимка и решения. Повтор исходных файлов
-возвращает прежний результат по ордеру.
-[Пример политики](contracts/valid-paper-policy.json) и [схема команды](contracts/paper-apply.schema.json).
+`snapshot` возвращает `portfolio` для research и `snapshot_context` для
+применения результата. Ручной `apply` принимает `job_id` и `snapshot_context`
+в запросе `0.1`. Для нового исполнения нужна котировка, наблюдавшаяся после
+сохранения результата, и прежняя версия счёта. Для HOLD по всему портфелю
+`--quote` можно опустить. Повтор входных данных возвращает прежний результат.
+[Схема применения](services/trading-api/internal/contract/paper-apply.schema.json).
 
-`paper follow` отслеживает результат привязанного задания. Если в
-записанном результате все решения HOLD, команда сохраняет квитанцию без
-заявки. Для исполнения она читает `<job_id>.json` из явно заданного
-`--quote-root`. Этот файл фиксирует путь и SHA-256 локальной котировки.
-После резерва PostgreSQL хранит принятые байты. При перезапуске можно
-продолжить тот же ордер даже при удалённом исходном файле.
+`paper follow` ждёт сохранённый результат и читает закреплённый файл котировки
+`<job_id>.json` из `--quote-root`. `paper-quote-pin` выпускает такой файл из
+локальной ленты по `--job` или ищет подходящие задания по `--account`.
+После резерва Accounts сохраняет байты котировки для восстановления исходной
+заявки. При `UNKNOWN` и частичном исполнении `paper reconcile` принимает
+отдельное наблюдение симулятора, связанное с исходной заявкой и котировкой.
+[Схема ленты](services/trading-api/internal/contract/paper-quote-tape.schema.json).
 
-```powershell
-go -C services/trading-api run ./cmd/paper follow --request $requestPath --policy $policyPath --quote-root $quoteRoot --poll-interval 5s
-```
+Для paper по устойчивому ID используйте [профиль Compose](#дополнительные-сценарии-research-и-paper).
+`paper schedule-entry` принимает результат отбора и закреплённый конфиг
+владельца. `paper review` возвращает остаток, резерв и условия пересмотра
+открытой позиции. `tradingbot prepare-identity-review` готовит срез для
+`paper schedule-review`, который создаёт задание по сроку или архивному
+катализатору. `research-paper-review` по плану окон сохраняет вход Go до
+отправки задания и повторяет тот же запрос после перезапуска. Диспетчер
+`trading-api-paper-orders-identity` применяет результат по той же ленте.
+[Пример расписания входа](services/research/tests/testdata/valid-paper-entry-schedule.json).
 
-Файл для `follow` или `orders` может выпустить `paper-quote-pin` из
-сохранённой синтетической ленты. Для задания пересмотра контекст читается
-из durable записи в PostgreSQL. Используется подходящая котировка,
-наблюдавшаяся и полученная после завершения задания и ещё не истёкшая.
+`paper-memory` экспортирует сверенные с FIFO уроки и поддерживает запись,
+отзыв и чтение истории. `paper-thesis-outcome` считает исход открытия на
+заданном горизонте. Для оценки удерживаемого остатка нужна исполнимая
+синтетическая SELL-котировка на тот момент. `paper-shadow-outcome`
+использует отдельно закреплённые наблюдения для контрфактуального сценария.
+[Отчёт по тезису](services/trading-api/internal/contract/paper-thesis-outcome.schema.json) ·
+[Контрфактуальная оценка](services/trading-api/internal/contract/paper-shadow-outcome.schema.json).
 
-```powershell
-go -C services/trading-api run ./cmd/paper-quote-pin --job $jobId --tape $tapePath --sha256 $tapeHash --quote-root $quoteRoot
-```
+`research-scheduler` создаёт durable jobs из расписания с зафиксированным
+снимком и архивом. `research-schedule-coverage` сопоставляет расписание и
+сохранённые исходы, включая пропуски. [Пример расписания](services/trading-api/tests/testdata/valid-research-schedule.json) ·
+[Запись срабатывания](services/trading-api/internal/contract/research-calendar-occurrence.schema.json).
 
-Для автоматического выбора котировок используйте архив версии `0.2` с
-`account_id`. Производитель читает привязки завершённых заданий из PostgreSQL
-и ищет подходящее наблюдение по инструменту, стороне и объёму. Для публикации
-котировка должна быть firm, поступить после завершения анализа и оставаться
-действительной в момент проверки. В режиме опроса новые задания подхватываются
-из того же хешированного файла, пока в нём есть подходящие наблюдения.
-[Схема ленты](contracts/paper-quote-tape.schema.json) ·
-[Пример ленты счёта](contracts/valid-paper-account-quote-tape.json).
+### Офлайн-оценка
 
-```powershell
-go -C services/trading-api run ./cmd/paper-quote-pin --account $accountId --tape $tapePath --sha256 $tapeHash --quote-root $quoteRoot --poll-interval 2s
-```
-
-Для сравнения синтетических котировок на одной экспозиции запустите
-`paper-quote-compare`. Формат фиксирует chain, mint, программу, decimals,
-историю коэффициента shares per token и курс settlement к USD. Команда
-исключает устаревшие или indicative котировки и при SELL сверяет held mint.
-В расчёте к сумме котировки добавляются только внешние комиссии.
-
-```powershell
-go -C services/trading-api run ./cmd/paper-quote-compare --input ../../contracts/valid-paper-quote-comparison.json
-```
-
-Для серии наблюдений `paper-quote-study` сверяет два хеша. План задаёт
-слоты по инструменту, маршруту, стороне, размеру и сессии. Файл наблюдений
-записывает полученный ответ или причину отказа. Отчёт отдельно показывает
-пропущенные слоты и ответы, которые удалось оценить.
-
-```powershell
-$plan = (Resolve-Path contracts/valid-paper-quote-study-plan.json).Path
-$observations = (Resolve-Path contracts/valid-paper-quote-study-observations.json).Path
-$planPin = (Get-FileHash $plan).Hash.ToLowerInvariant()
-$observationsPin = (Get-FileHash $observations).Hash.ToLowerInvariant()
-go -C services/trading-api run ./cmd/paper-quote-study --plan $plan --plan-sha256 $planPin --observations $observations --observations-sha256 $observationsPin
-```
-
-Для каждого набора расчёт требует заранее заданного покрытия и
-статистического минимума. P50, P95 и P99 требуют соответственно 2, 20
-и 100 наблюдений. Отчёт применяет метод ближайшего ранга к стоимости
-котировки в одну сторону и задержке. Пример использует синтетические
-значения. Сведения о реальных котировках, расходах и доступе потребуют
-отдельных подтверждений. [Схема исследования](contracts/paper-quote-study.schema.json).
-
-Для заявки `UNKNOWN` или остатка после частичного исполнения
-`paper reconcile` принимает отдельное локальное наблюдение симулятора,
-привязанное к исходной заявке и котировке. [Процедура сверки](docs/runbooks/paper.md#сверка-зависшей-виртуальной-заявки).
-
-`paper review --account $accountId --order $openingOrderId` показывает
-фактический остаток, резерв, ближайший пересмотр и срок тезиса. Время считается
-от первого исполнения, включая частичное. Чтобы проверить катализатор из
-готового расписания, добавьте `--schedule`, `--archive-root`,
-`--event-provider` и `--event-record-id`. Команда возвращает устойчивый ID
-положенного пересмотра. [Схема результата пересмотра](contracts/paper-thesis.schema.json).
-
-`schedule-review` сам строит актуальный снимок для открытой позиции и
-создаёт задание по сроку или подтверждённому архивному катализатору. Один
-триггер получает один job ID. При повторе команда возвращает уже сохранённый
-снимок. Укажите абсолютные пути к конфигу и директории архива.
-
-```powershell
-go -C services/trading-api run ./cmd/paper schedule-review --config $reviewConfig --archive-root $archiveRoot --poll-interval 30s
-```
-
-С `--poll-interval` конфиг перечитывается перед каждым проходом. Передайте
-актуальные наблюдавшиеся цены и хеш архива. Без интервала выполняется один
-проход. Воркеры читают созданные задания из обычной очереди.
-[Пример конфига](contracts/valid-paper-review-schedule.json).
-
-Для позиции, открытой по устойчивому ID, `review` возвращает `opening_identity`
-с исходным `security_id`, инструментом и хешем применения. Подготовьте расписание
-`0.2` на один момент среза. Команда `prepare-identity-review` читает `review` и
-`snapshot` через локальный `paper`, проверяет архив и вычисляет хеш
-проекции. Для нового снимка обновите вход и сохраните принятый конфиг вместе с
-хешированными файлами для повтора.
-
-```powershell
-$paperCLI = Join-Path ([System.IO.Path]::GetTempPath()) ('tradingbot-paper-' + [Guid]::NewGuid() + '.exe')
-go -C services/trading-api build -mod=readonly -o $paperCLI ./cmd/paper
-uv --directory services/research run --offline --frozen tradingbot prepare-identity-review --paper-cli $paperCLI --archive-root $archiveRoot --account $accountId --order $openingOrderId --as-of $cutoff --policy $policyPath --marks $marksPath --data-manifest-ref $manifestRef --data-manifest-sha256 $manifestHash --identity-registry-ref $registryRef --identity-registry-sha256 $registryHash --quote-tape-ref $quoteTapeRef --quote-tape-sha256 $quoteTapeHash --max-llm-calls 1 > $reviewConfig
-& $paperCLI schedule-review --config $reviewConfig --archive-root $archiveRoot --identity-registry-sha256 $registryHash
-```
-
-Передавайте время `$cutoff`, для которого цены и состояние счёта были доступны.
-Go возвращает `not_due` до положенного пересмотра. Для подтверждённого
-архивного катализатора передайте `event` в конфиге `0.2` по схеме команды.
-Закрепите реестр через `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256`.
-Для позиции, открытой в режиме `prepared_provider`, пересмотр создаёт
-задание `0.3`. Его получает `research-worker` с тем же пином. Для виртуального
-применения с котировкой из архива запустите `trading-api-paper-orders-identity`.
-
-Для автоматического пересмотра подготовьте [план окон](contracts/paper-review-cycle-plan.schema.json).
-[Синтетический пример](contracts/valid-paper-identity-review-cycle-plan.json) показывает привязку к открытию и архивному событию.
-Каждое окно задаёт ID открытия, срез, срок запуска, хеши архивов и лимит
-вызовов. На наступившем окне `research-paper-review` получает состояние счёта,
-проверяет проекцию и сохраняет точные байты запроса до передачи в Go.
-
-```powershell
-$env:TRADINGBOT_PAPER_REVIEW_PLAN_REF = 'review-plan.json'
-$env:TRADINGBOT_PAPER_REVIEW_PLAN_SHA256 = (Get-FileHash (Join-Path $env:TRADINGBOT_PAPER_ARCHIVE_DIR $env:TRADINGBOT_PAPER_REVIEW_PLAN_REF)).Hash.ToLowerInvariant()
-docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/research/provider.compose.yaml up -d --build research-worker research-paper-review trading-api-paper-orders-identity
-```
-
-Укажите пины реестра `TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF` и
-`TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256` из того же архива.
-Запуск из одного плана использует том `paper-review-journal`. После рестарта
-сохранённый запрос отправляется с прежним снимком. Если следующий срез
-приходится на уже принятый триггер, Go возвращает ID из PostgreSQL.
-Для нового плана используйте отдельный журнал. При локальном запуске
-`python -m tradingbot.review_cycles` путь задаёт `--journal`.
-Планировщик использует локально подготовленные цены и события. Диспетчер
-`trading-api-paper-orders-identity` продолжает виртуальное исполнение по той же ленте.
-
-Для первого входа `paper schedule-entry` принимает готовый результат
-отбора и конфиг владельца со снимком счёта, временем запуска, лимитом
-вызовов и SHA-256 точных байтов отбора. Go перепроверяет состояние счёта,
-разрешённые бумаги и архив. Одно расписание на один момент создаёт одно
-задание и сохраняет контекст применения в той же транзакции.
-
-```powershell
-go -C services/trading-api run ./cmd/paper schedule-entry --config $entryConfig --selection $selectionPath --archive-root $archiveRoot
-```
-
-[Контракт расписания входа](contracts/paper-apply.schema.json#/$defs/EntryScheduleRequest) · [Пример расписания](contracts/valid-paper-entry-schedule.json).
-
-Для нескольких заранее заданных срезов `tradingbot.entry_cycles` принимает
-хешированный план. Он собирает доступный снимок, запускает отбор и сохраняет
-точные входы Go в локальном журнале до отправки задания. При повторе
-используются записанные байты. Просроченный срез без записи пропускается.
-
-[Профиль на 23 бумаги](services/research/examples/entry-cycles/expanded-screening.json)
-показывает широкий отбор с синтетическими ценами базовых бумаг и устойчивыми ID.
-При `top_k=3`, бюджете 33 вызова и 16 вызовах на бумагу в исследование
-попадают максимум две бумаги за запуск. Для своего paper-плана `0.2`
-в `occurrences[].screening` укажите профиль, закрепите реестр в
-`identity_registry` и подготовьте рыночный архив, marks и ленту котировок
-на нужный срез. В примере пути к архиву и реестру заданы от корня репозитория.
-[Состав списка и критерии](docs/planning/plan.md#9-universe-selection)
-
-```powershell
-uv --directory services/research run --offline --frozen python -m tradingbot.entry_cycles --root $ownerRoot --plan-ref $cyclePlanRef --plan-sha256 $cyclePlanHash --journal $entryJournal --paper-cli $paperCLI
-```
-
-Передайте абсолютные пути к корню, постоянному журналу и собранному
-`paper`. План содержит относительные ссылки из этого корня. Чтобы
-процесс ожидал очередных окон, добавьте `--poll-interval-seconds 1`.
-В примере даты исторические. [Схема плана](contracts/paper-entry-cycle-plan.schema.json) · [Пример плана](contracts/valid-paper-entry-cycle-plan.json).
-
-Новые задания пересмотра получают запись для обработки заявок в той же
-транзакции. Диспетчер выбирает завершённые задания заданного счёта,
-сопоставляет policy владельца и выполняет `follow`. Подтверждение наступает
-после записи результата применения. Если процесс сбился между этими шагами,
-следующий проход читает ту же квитанцию. Без готовой котировки заявка
-остаётся невыполненной. После смены политики диспетчер может завершить уже
-сохранённое применение по его исходной привязке и закреплённой котировке.
-Новые резервы проходят по действующей политике.
-
-```powershell
-go -C services/trading-api run ./cmd/paper orders --account $accountId --policy $policyPath --quote-root $quoteRoot --poll-interval 5s
-```
-
-Прежняя команда `paper dispatch` остаётся совместимым алиасом.
-
-Чтобы передать фактические исходы в следующее исследование, экспортируйте
-их из paper ledger к заданному `as_of`. Команда добавит в новый архив
-ограниченное число реализованных исходов с ID исполнения и точными суммами.
-
-```powershell
-go -C services/trading-api run ./cmd/paper-memory --account $accountId --as-of $snapshotAsOf --policy $policyPath --input $marketArchivePath --input-sha256 $marketArchiveHash --output $newArchivePath
-```
-
-Журнал уроков фиксирует результат конкретного виртуального SELL по FIFO
-и связывает его с событием исполнения, решением и версией счёта.
-`record-lesson` получает суммы из ledger. `correct-lesson` добавляет событие
-отзыва или восстановления, сохраняя ранее записанные суммы и даты. Для
-повтора передавайте тот же UUID операции. `lessons` показывает ревизию,
-доступную к указанному `as_of`. Ключ `--history` выводит до 100 видимых
-событий выбранного урока.
-
-```powershell
-go -C services/trading-api run ./cmd/paper-memory record-lesson --account $accountId --fill-event $sellFillEventId --event $recordEventId
-go -C services/trading-api run ./cmd/paper-memory correct-lesson --account $accountId --lesson $lessonId --event $correctionEventId --expected-revision 1 --action retract
-go -C services/trading-api run ./cmd/paper-memory lessons --account $accountId --lesson $lessonId --as-of $snapshotAsOf --history
-```
-
-[Контракт события журнала уроков](contracts/paper-memory-lesson.schema.json).
-
-Добавьте `--durable-lessons` к команде экспорта архива, чтобы использовать
-уроки из журнала. Архив связывает отражение с активной ревизией на момент
-`as_of`. Исторический прогон добавляет его в режиме `factual_reflection`
-на том же срезе. После отзыва в новых срезах остаются исходные суммы FIFO.
-
-`paper-thesis-outcome` оценивает конкретное открытие по FIFO. Предел
-горизонта считается от первого записанного исполнения по максимальному
-сроку из решения. Для открытого остатка нужен полный по размеру,
-свежий и ещё действовавший к сроку синтетический SELL. Если
-его нет, оценка остатка остаётся неизвестной. Продажи, записанные позже,
-меняют фактический результат к `as_of`, сохраняя исход на горизонте.
-
-```powershell
-go -C services/trading-api run ./cmd/paper-thesis-outcome --input $outcomeInput --sha256 $outcomeHash
-```
-
-[Схема отчёта](contracts/paper-thesis-outcome.schema.json) · [Пример входа](contracts/valid-paper-thesis-outcome-input.json).
-
-Для открытия с устойчивым ID используйте вход `0.2` с пустым `exit_observations`.
-При оценке оставшейся позиции передайте `exit_tape` с `ref` и `sha256` ленты
-`0.3`, `exit_identity_registry` с пином её реестра и укажите `--archive-root`.
-Лента должна относиться к тому же виртуальному счёту. Реестр может обновиться,
-если исходная бумага и точный инструмент допущены в момент котировки и на
-горизонте. Отчёт сохраняет хеши открытия, ленты, реестра и выбранной котировки.
-Для реализованных сумм он проверяет сохранённое применение
-каждой отнесённой FIFO продажи. Если продажа не имеет проверяемой привязки к
-той же бумаге, команда возвращает ошибку.
-
-Для отклонённого симулятором открытия `paper-shadow-outcome` проверяет
-сохранённую квитанцию и событие отмены. Два отдельных файла фиксируют цены,
-время получения и комиссии гипотетического BUY и SELL. Записи без цены в
-нужном окне остаются без оценки. Отчёт только читает счёт, а результат
-помечается как контрфактуальный.
-
-```powershell
-go -C services/trading-api run ./cmd/paper-shadow-outcome --input $shadowInput --sha256 $shadowHash --entry $entryObservation --exit $exitObservation
-```
-
-[Контракт контрфактуальной оценки](contracts/paper-shadow-outcome.schema.json).
-
-Запишите новый файл в корень архива worker и используйте напечатанный
-`{ref,sha256}` как `data_manifest` задания. Paper-исходы идут отдельным
-контекстом, в котором учтены зафиксированные комиссии. Бенчмарк и OPEX
-в эти исходы не входят. [Схема исхода](contracts/paper-outcome.schema.json).
-
-Для создания заданий по готовому расписанию запустите `go -C services/trading-api run
-./cmd/research-scheduler --once --config <schedule.json> --archive-root <путь>`.
-Планировщик проверяет хеш архива и вычисляет ID из расписания и времени события.
-Повтор того же запуска возвращает существующее задание. Для собственного прогона
-укажите актуальные `scheduled_at` и `portfolio.as_of` и вычислите SHA-256 текущих
-байтов архива. Формат показан в [примере расписания](contracts/valid-research-schedule.json).
-Версия 0.2 также принимает ссылку на событие из архива. Событие должно уже быть
-известно и загружено к `portfolio.as_of`. ID задания для события привязан к имени
-расписания, источнику и ID записи, даже если время запуска отредактировали.
-[Пример событийного расписания](contracts/valid-research-event-schedule.json).
-
-При запуске после пропуска Go сохраняет в PostgreSQL наблюдение о явно
-заданном календарном окне, закрытом не более 24 часов назад. Для проверки
-возьмите `job_id` из лога планировщика и прочитайте запись через Trading API.
-
-```powershell
-Invoke-RestMethod "http://127.0.0.1:18080/v1/research/schedule-occurrences/$researchJobId"
-```
-
-Статус `missed` означает отсутствие задания с этим ID на момент чтения.
-`job_recorded` возвращает время сохранённого задания с тем же хешем запроса.
-`job_conflict` показывает занятой ID с другим хешем. Повтор сохраняет время
-первого наблюдения. Это ограниченный журнал календарной конфигурации и
-закрытых окон, встреченных планировщиком. Архивные катализаторы в него не входят.
-[Схема](contracts/research-calendar-occurrence.schema.json) · [Пример записи](contracts/valid-research-calendar-occurrence.json).
-
-Для просмотра целого календаря сохраните исходный файл расписания и его
-SHA-256. `research-schedule-coverage` читает PostgreSQL одним снимком и
-группирует заявленные окна по UTC. По каждому окну видны время поступления
-задания, число попыток, разрешения и записанные ответы. У закрытого окна
-отдельно показаны зарегистрированный пропуск, отсутствие сведений и
-конфликт сохранённого запроса. Пустые дни и событийные задания находятся
-вне отчёта. [Схема покрытия](contracts/research-schedule-coverage.schema.json).
-
-```powershell
-go -C services/trading-api run ./cmd/research-schedule-coverage --config $schedulePath --sha256 $scheduleHash
-```
-
-Независимый Nautilus replay читает подготовленные тестовые котировки и заявки.
-Денежные дивиденды учитываются по времени права и выплаты. Сплиты и обратные
-сплиты меняют количество на границе события, сохраняя исходные цены сделок.
-Вычисления требуют точного представления в сетке Nautilus для исходных акций
-и центов USD. `benchmarks` на том же горизонте сравнивает cash, buy-and-hold
-и равную начальную аллокацию. Дополнительный трендовый бенчмарк использует
-прошлые доступные midpoints, деньги счёта и следующую подходящую котировку.
-Порог длительности пропуска и длина истории задаются до прогона.
-
-Равновзвешенный бенчмарк с ребалансировкой принимает один или несколько
-UTC-моментов через `--rebalance-at`. `--rebalance-phase-seconds` задаёт
-длительность окна продаж и следующего окна покупок, а
-`--rebalance-max-mark-age-seconds` задаёт допустимый возраст цены.
-Размер покупок определяется после окна продаж по фактическому свободному
-кэшу симулятора. В отчёте сохраняются время расчёта, состав начального
-universe, исполненные заявки, свободный кэш и комиссии.
-Для дневной оценки зафиксируйте эталон `kind: "equal_weight_scheduled"`
-и объект `rebalance_schedule` с `rebalance_at`, `execution_phase_seconds`
-и `max_mark_age_seconds` в протоколе. `freeze-statistics` включает
-расписание в хеш протокола. [Схема протокола](contracts/evaluation-protocol.schema.json).
+Nautilus воспроизводит синтетические котировки, заявки, сплиты и выплаты.
+Бенчмарки используют тот же горизонт и доступные к соответствующему срезу
+окна торговли и цены. `research-replay-export` читает сохранённые задания
+и результаты, а `research-replay` связывает их с закреплённой лентой.
+`--require-snapshot-continuity` сверяет исходные снимки со счётом симуляции.
+Для реестра с устойчивыми ID эта сверка включена автоматически.
 
 ```powershell
 uv --directory services/evaluation run --frozen tradingbot-evaluation replay examples/quote-replay.json
 uv --directory services/evaluation run --frozen tradingbot-evaluation benchmarks examples/quote-replay.json --start-at 2026-10-02T13:30:10Z --buy-and-hold-symbol TSLA
-uv --directory services/evaluation run --frozen tradingbot-evaluation benchmarks examples/quote-replay.json --start-at 2026-10-02T13:30:10Z --buy-and-hold-symbol TSLA --trend-symbol TSLA --trend-lookback-quotes 1 --trend-max-gap-seconds 60
+uv --directory services/evaluation run --frozen tradingbot-evaluation --help
 ```
 
-Для проверки сессий включите `execution_calendar` в синтетическую ленту
-до расчёта её хеша. Для каждого тикера укажите непересекающиеся окна
-`open`, `closed` или `halted`, ID записи, начало, исключённую верхнюю
-границу и время доступности этой записи. Время наблюдения и поступления
-котировки должно попасть в одно открытое окно, уже известное к моменту
-поступления. Следующее окно требует нового наблюдения. Просроченная
-заявка истекает по своему сроку. Одни и те же окна применяются к
-исполнению, оценке позиций и бенчмаркам. Отчёт показывает причины
-пропуска котировок и ID окон исполнений и оценок. Доступность реальной
-площадки требует отдельной проверки.
-[Вход календарного прогона](contracts/valid-evaluation-replay-calendar.json) · [Схема](contracts/evaluation-replay.schema.json).
+`walk-forward` заново получает решения по историческим срезам, а
+`walk-forward-evidence` и `ablation-evidence` готовят сопоставимые ряды для
+`statistics`. Закрепите хеши входов, протокол, горизонт и эталоны до сравнения.
+`freeze-forward` фиксирует состав эксперимента, `verify-forward` сверяет
+его по сохранённому хешу. `forward-paper-report` использует дневной NAV,
+записанный `paper-nav`. `forward-paper-power` проверяет допущения проекта
+до наблюдения NAV. Для пятидневного синтетического примера блочной выборки
+недостаточно. [Протоколы и данные](services/evaluation/examples/) ·
+[Блочный bootstrap](https://doi.org/10.1214/aos/1176347265) ·
+[Дизайн симуляций](https://doi.org/10.1002/sim.8086).
 
-Для прогона сохранённых решений экспортируйте завершённые research jobs из
-PostgreSQL. `research-replay` принимает хеши экспорта и отдельной синтетической
-ленты, у которой `orders` пуст. В отчёте видны исходные ID и статусы решений.
-Для поддерживаемых заявок симулятор использует целые акции и первую подходящую
-котировку после записи результата. Исполнения используют общий синтетический
-счёт. Ключ `--require-snapshot-continuity` сверяет все исходные снимки
-с состоянием этого счёта к их времени. Проверяются cash, нулевой денежный
-резерв, точные инструменты и количества, а также midpoints удерживаемых
-бумаг. Проверка использует только котировки и события, доступные к
-соответствующему срезу. Если исполнение другой заявки или корпоративное
-действие меняет счёт до планируемого исполнения, строгий прогон сообщает
-об устаревшем снимке.
+Для `operating_net` нужен полный и закреплённый журнал расходов. Спред и
+комиссии симуляции уже входят в `execution_net`. `research-usage-export`
+выгружает зарегистрированные вызовы из PostgreSQL. `research-costs`
+оценивает их по закреплённым ставкам на дату вызова и оставляет пропущенные
+расходы неизвестными. Внешние расходы и рыночную доходность подтверждают
+по наблюдаемым данным. [Протокол затрат](services/evaluation/examples/operating-costs-protocol.json) ·
+[Пример журнала вызовов](services/evaluation/tests/testdata/valid-research-permit-archive.json).
 
-```powershell
-# Перенаправление байтов stdout поддерживается в PowerShell 7.4+.
-go -C services/trading-api run ./cmd/research-replay-export --job $jobId > $exportPath
-$exportHash = (Get-FileHash $exportPath).Hash.ToLowerInvariant()
-$tapeHash = (Get-FileHash $tapePath).Hash.ToLowerInvariant()
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation research-replay $exportPath $tapePath --export-sha256 $exportHash --tape-sha256 $tapeHash --require-snapshot-continuity
-```
-
-Для дневного сравнения сохраните экспорт, ленту и их хеши вместе с отчётом.
-Ключ `--emit-replay-input` выводит производный вход для `replay-evidence`.
-Сохраните его отдельно и укажите `normalized_input_sha256` из отчёта
-в замороженном протоколе. Для воспроизведения конечного остатка обычным
-`replay` передайте значение `evaluated_through` из отчёта через
-`--through`. [Схема экспорта](contracts/research-replay-export.schema.json).
-
-Для сохранённых решений `0.2` используйте ленту с реестром и отдельным
-ключом Nautilus на каждую бумагу. Передайте дополнительно `--identity-registry`
-с путём к файлу и `--identity-registry-sha256` с пином владельца. Сверка
-остатков, позиций и отметок включается автоматически. Все задания в таком
-прогоне должны ссылаться на те же байты реестра. Ключ `--emit-replay-input`
-сохраняет привязки вместе с нативными заявками. [Схема ленты](contracts/evaluation-identity-replay.schema.json).
-
-Для дневного сравнения сохранённых решений используйте `replay_source` в
-протоколе `0.2`. Поле `replay_sha256` берётся из `normalized_input_sha256`
-отчёта `research-replay`. В `replay_source.identity` укажите
-`research_export_sha256`, `tape_sha256`, `identity_registry_sha256` и
-`mark_max_age_seconds`. Для эталона из одной бумаги укажите `security_id`.
-Стратегия и бенчмарк используют одинаковые даты UTC, начиная с контрольной
-даты с начальным капиталом до первой заявки.
-
-```powershell
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation replay-evidence $protocolPath $tapePath --protocol-sha256 $protocolHash --research-export $exportPath --identity-registry $registryPath > $evidencePath
-```
-
-Команда заново проверяет все исходные хеши, перестраивает заявки и считает
-дневной NAV с учётом спреда и комиссий симулятора. Для статистики передайте
-хеш сохранённого отчёта. Издержки на данные, инфраструктуру и модели
-остаются неизвестными в синтетическом прогоне.
-
-`walk-forward` формирует снимок из состояния Nautilus к каждому сроку
-в плане и запрашивает новое решение у закреплённого офлайн-графа TradingAgents
-в отдельном Python-процессе. Архив передаёт только записи, полученные к
-срезу. Время окончания анализа задано синтетическим планом. До первого
-запуска проверяется общий лимит вызовов всех шагов, а в отчёте сохраняются
-снимки, хеши запросов и результатов, расход и исход каждого решения.
-
-```powershell
-$walkPlan = (Resolve-Path contracts/valid-walk-forward-plan.json).Path
-$walkTape = (Resolve-Path services/evaluation/examples/walk-forward-tape.json).Path
-$walkArchive = (Resolve-Path services/research/examples/selection).Path
-$walkPython = uv --directory services/research run --offline --frozen python -c "import sys; print(sys.executable)"
-$walkPlanHash = (Get-FileHash $walkPlan).Hash.ToLowerInvariant()
-$walkTapeHash = (Get-FileHash $walkTape).Hash.ToLowerInvariant()
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation walk-forward $walkPlan $walkTape --research-python $walkPython --archive-root $walkArchive --plan-sha256 $walkPlanHash --tape-sha256 $walkTapeHash
-```
-
-Ключ `--include-replay-input` добавляет производный вход для
-`replay-evidence`. Офлайн-модель в этом примере проверяет конвейер на
-синтетических данных и возвращает HOLD. [Схема плана](contracts/walk-forward-plan.schema.json).
-
-Для прогона с устойчивыми ID возьмите [план 0.2](services/evaluation/examples/identity-walk-plan.json)
-и [ленту 0.2](services/evaluation/examples/identity-walk-tape.json). Укажите их пути
-в предыдущей команде, пересчитайте хеши и добавьте
-`--identity-registry $walkRegistry --identity-registry-sha256 $walkRegistryHash`.
-Файл `$walkRegistry` лежит в `$walkArchive` по пути `identity-registry.json`.
-Nautilus ведёт позиции по отдельным ключам бумаг. В каждый снимок research
-попадают их точные инструменты и доступные цены. Прогон прерывается, если
-оставшуюся позицию невозможно однозначно оценить на финальном горизонте.
-
-Чтобы воспроизвести дневной отчёт, используйте `walk-forward-evidence`.
-Протокол фиксирует план, ленту, даты и бенчмарки до запуска. Команда
-выполняет анализ по каждому срезу, пересчитывает NAV и сохраняет хеш шагов
-и производного replay. Список дат должен покрывать все сутки UTC,
-а позиции стратегии и бенчмарка требуют отметок в пределах указанного
-возраста. `statistics` сверяет происхождение отчёта с протоколом. Для
-проверки сохранённого файла передайте независимо записанный хеш через
-`--evidence-sha256`. [Пример протокола](services/evaluation/examples/walk-forward-protocol.json).
-
-```powershell
-$walkProtocol = (Resolve-Path services/evaluation/examples/walk-forward-protocol.json).Path
-$walkProtocolHash = (uv --directory services/evaluation run --offline --frozen tradingbot-evaluation freeze-statistics $walkProtocol | ConvertFrom-Json).protocol_sha256
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation walk-forward-evidence $walkProtocol $walkPlan $walkTape --research-python $walkPython --archive-root $walkArchive --protocol-sha256 $walkProtocolHash > $walkEvidencePath
-$walkEvidenceHash = (Get-FileHash $walkEvidencePath).Hash.ToLowerInvariant()
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation statistics $walkProtocol $walkEvidencePath --protocol-sha256 $walkProtocolHash --evidence-sha256 $walkEvidenceHash
-```
-
-С [протоколом для устойчивых ID](services/evaluation/examples/identity-walk-protocol.json)
-передайте план и ленту `0.2`, добавив к `walk-forward-evidence`
-`--identity-registry $walkRegistry`. Хеш `walk_forward_source.identity_registry_sha256`
-должен совпасть с планом и лентой до первого анализа. Для эталона из одной
-бумаги протокол задаёт `security_id`. `statistics` сверяет хеш реестра в отчёте.
-
-Для сравнения конфигураций `ablation-evidence` выполняет все варианты
-из одного протокола на общих датах, исходном капитале, архиве и ленте.
-У каждого варианта свой виртуальный портфель. Общий лимит проверяется
-до запуска, а отчёт содержит расход вызовов, хеши шагов и конфигураций.
-В примере сравниваются полный граф, граф без памяти, один аналитик
-и граф с производной меткой фактического FIFO-исхода.
-[Протокол](services/evaluation/examples/ablation-protocol.json) · [План](contracts/valid-ablation-walk-plan.json).
-
-```powershell
-$ablationProtocol = (Resolve-Path services/evaluation/examples/ablation-protocol.json).Path
-$ablationPlan = (Resolve-Path contracts/valid-ablation-walk-plan.json).Path
-$ablationArchive = (Resolve-Path services/research/examples/paper-reflection).Path
-$ablationPin = (uv --directory services/evaluation run --offline --frozen tradingbot-evaluation freeze-statistics $ablationProtocol | ConvertFrom-Json).protocol_sha256
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation ablation-evidence $ablationProtocol $ablationPlan $walkTape --research-python $walkPython --archive-root $ablationArchive --protocol-sha256 $ablationPin > $ablationEvidencePath
-$ablationEvidenceHash = (Get-FileHash $ablationEvidencePath).Hash.ToLowerInvariant()
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation statistics $ablationProtocol $ablationEvidencePath --protocol-sha256 $ablationPin --evidence-sha256 $ablationEvidenceHash
-```
-
-Для плана и ленты `0.2` добавьте `ablation_source.identity_registry_sha256`
-в протокол `0.2` и передайте `--identity-registry $walkRegistry`. Все варианты
-используют те же байты реестра, а `statistics` сверяет его хеш в каждом варианте.
-
-Для forward-эксперимента перечислите в плане файлы запуска стратегии и
-каждого альтернативного варианта. Первая команда вычисляет
-`configuration_sha256` для протокола оценки. После заполнения этого поля
-сохраните результат `freeze-forward` и его SHA-256 отдельно от рабочих
-файлов. `verify-forward` повторно проверяет содержимое файлов, состав
-сравнений и протокол по сохранённому хешу. Время регистрации подтверждается
-внешней записью.
-
-```powershell
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation forward-config-sha256 $forwardPlan --root $workspace
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation freeze-forward $forwardPlan $protocolPath --root $workspace > $freezePath
-$freezeHash = (Get-FileHash $freezePath).Hash.ToLowerInvariant()
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation verify-forward $freezePath $protocolPath --root $workspace --freeze-sha256 $freezeHash
-```
-
-[Пример локального плана](contracts/valid-forward-plan.json) · [Схема фиксации](contracts/forward-freeze.schema.json).
-
-В forward paper до начала запишите в `paper_forward_source` ID счёта,
-стартовый капитал, источник и допустимый возраст цен, контрольные даты UTC,
-порог просадки и настройки дополнительного эталона, если он есть. Календарь
-охватывает все сутки. Хеши конкретных выгрузок сохраняются отдельно при
-подготовке отчёта за контрольный период. Следующий пример использует
-синтетический ряд и тот же `valid-forward-plan.json`.
-
-```powershell
-$workspace = (Get-Location).Path
-$forwardPlan = (Resolve-Path contracts/valid-forward-plan.json).Path
-$trialDir = Join-Path ([IO.Path]::GetTempPath()) ('tradingbot-forward-' + [guid]::NewGuid())
-[void][IO.Directory]::CreateDirectory($trialDir)
-$protocolPath = Join-Path $trialDir 'protocol.json'
-$freezePath = Join-Path $trialDir 'freeze.json'
-$config = uv --directory services/evaluation run --offline --frozen tradingbot-evaluation forward-config-sha256 $forwardPlan --root $workspace | ConvertFrom-Json
-$protocol = Get-Content -Raw services/evaluation/examples/forward-paper-protocol.json | ConvertFrom-Json
-$protocol.configuration_sha256 = $config.configuration_sha256
-[IO.File]::WriteAllText($protocolPath, ($protocol | ConvertTo-Json -Depth 20))
-$freezeJson = uv --directory services/evaluation run --offline --frozen tradingbot-evaluation freeze-forward $forwardPlan $protocolPath --root $workspace
-[IO.File]::WriteAllText($freezePath, $freezeJson)
-$freezeHash = (Get-FileHash $freezePath).Hash.ToLowerInvariant()
-
-$navPath = (Resolve-Path services/evaluation/examples/paper-cash-nav.json).Path
-$navHash = (Get-FileHash $navPath).Hash.ToLowerInvariant()
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation forward-paper-report $freezePath $protocolPath --root $workspace --freeze-sha256 $freezeHash --through 2026-10-05 --nav $navPath --nav-sha256 $navHash
-```
-
-Для нового отчёта передайте выгрузку `paper-nav` со всеми датами от
-пополнения до указанного дня включительно. При регистрации `operating_net`
-передайте `--operating-costs` и `--operating-costs-sha256` вместе. Пока
-расходы отсутствуют или неполны, для сравнения доступен только `execution_net`.
-Для индекса полной доходности передайте `--benchmark` и
-`--benchmark-sha256`. Для локального архива используйте `retrospective`
-в протоколе, `local_archive` в файле ряда и одинаковый
-`archive_source_id` в регистрации индекса и в файле. Укажите
-`theoretical_reference` или `unknown` для доступа к индексу. Оценка
-сверяет SHA-256, идентичность источника и ряда, покрытие всех
-зарегистрированных суток и время доступности значений. Доступность
-индекса владельцу, права использования данных и рыночный результат
-требуют отдельных подтверждений.
-Промежуточный отчёт описывает накопленную выборку. Статус порога доходности
-появляется на финальной дате. Просадка сверяется с
-порогом от первого дня. Хеши подтверждают содержимое файлов. Для подтверждения
-времени регистрации и происхождения наблюдений нужны независимые записи.
-
-Для связанного ряда отчётов до регистрации задайте
-`paper_forward_source.checkpoint_history = "require_prior_receipt"`.
-Первый контрольный отчёт содержит `checkpoint_receipt`. Сохраните этот
-объект в отдельном JSON и отдельно сохраните его SHA-256. Для следующего
-отчёта добавьте `--previous-receipt <файл> --previous-receipt-sha256 <хеш>`.
-Команда сверит непосредственно предыдущую зарегистрированную дату.
-Уже опубликованные строки NAV, значения индекса и записи расходов
-должны совпасть. Новые сутки добавляются после старых, а статус покрытия
-расходов относится ко всему новому периоду. Если предыдущий отчёт
-не содержал файла расходов, у него ещё нет зафиксированного ряда
-расходов. [Схема квитанции](contracts/forward-checkpoint-receipt.schema.json).
-
-`execution_cost_diagnostics` показывает дневной NAV до явно проведённых
-комиссий исполнений. Расчёт использует проведённые объёмы и цены исполнения,
-а также дневные отметки. Полный gross NAV помечен как недоступный. Для его
-расчёта нужны независимые ориентиры цены на момент исполнения и согласованная
-база дневной оценки.
-
-Поле `paper_forward_source.power_review` фиксирует эффект над минимальным
-дневным превышением эталона, предполагаемое стандартное отклонение и
-корреляцию соседних дневных доходностей, целевую вероятность обнаружения,
-число испытаний и seed симуляции. Команда проверяет проект исследования
-до получения NAV.
-
-```powershell
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation forward-paper-power $protocolPath
-```
-
-Метод `gaussian_ar1_paired_moving_block_percentile_v1` симулирует правило
-нижней границы блочного интервала и показывает долю пересечений при нулевом
-эффекте и при заданном эффекте. Интервалы Вильсона отражают погрешность
-симуляции. Каждый контрольный отчёт повторяет расчёт для зарегистрированного
-финального календаря. В пятидневном примере недостаточно блоков.
-[Методология блочного bootstrap](https://doi.org/10.1214/aos/1176347265) · [Дизайн симуляций](https://doi.org/10.1002/sim.8086).
-
-В новой регистрации можно выбрать `gaussian_ar1_paired_mean_v1`. Этот метод
-использует нормальный интервал для среднего дневного превышения, точную
-конечновыборочную дисперсию стационарной модели AR(1) и поправку Бонферрони.
-Волатильность и корреляция взяты из протокола. `forward-paper-power` сверяет
-аналитические вероятности с независимыми симуляциями нулевого и заданного
-эффектов. `model_conditional_inference` появляется с данными только на финальном
-чекпойнте и в зарегистрированной базе NAV. Блочный интервал остаётся в
-`comparisons`. Рыночная применимость допущений и прохождение G5 неизвестны.
-[Ковариация AR(1)](https://www.stat.cmu.edu/~cshalizi/dst/18/lectures/15/lecture-15.html) · [Поправка Бонферрони](https://doi.org/10.1080/01621459.1961.10482090).
-
-Настройки `paper_forward_source.regime_review` задаются до регистрации
-эксперимента, в котором основным эталоном служит индекс полной доходности.
-
-```json
-{
-  "lookback_utc_days": 10,
-  "minimum_distinct_observations": 6,
-  "rising_threshold_bps": 100,
-  "declining_threshold_bps": 100,
-  "minimum_pairs_per_regime": 5
-}
-```
-
-Для каждой пары дневных доходностей режим рассчитывается по индексным
-уровням, доступным к началу этой пары. Повтор отметки в выходные
-сохраняет дневную пару и учитывается как одно индексное наблюдение.
-Отчёт сохраняет все пары, включая неклассифицированные. По каждой
-группе видны число пар и среднее
-превышение в доступной базе NAV. Порог покрытия и средние по группам
-используются как описательные показатели. Достаточность рыночной
-выборки проверяется отдельно.
-
-Для проверки протокола сравнения `freeze-statistics` выводит SHA-256
-заранее зарегистрированных периодов, бенчмарков и параметров блочного bootstrap.
-Команда `statistics` сверяет этот хеш, даты NAV и доступность входов. Пример
-формирует отчёт на синтетическом наборе.
-
-```powershell
-uv --directory services/evaluation run --frozen tradingbot-evaluation freeze-statistics examples/statistics-protocol.json
-uv --directory services/evaluation run --frozen tradingbot-evaluation statistics examples/statistics-protocol.json examples/statistics-evidence.json --protocol-sha256 b05ddb0e27ed22643300a46ede0df85e33a4d795d3eb9cf95730e8fa1b5f1b39
-```
-
-`replay-evidence` строит вход для `statistics` непосредственно из нативного
-Nautilus replay. Используйте пару `examples/replay-evidence-protocol.json` и
-`examples/replay-evidence-quotes.json` в том же окружении. Передайте хеш из
-`freeze-statistics` через `--protocol-sha256` и сохраните JSON-вывод. Дневные
-NAV учитывают симулированный спред и комиссии. Внешние расходы неизвестны.
-
-Дневной NAV виртуального счёта экспортирует `paper-nav`. Хеш входного
-файла фиксирует точные наблюдавшиеся цены и допустимый возраст. Если
-какая-либо позиция не оценена, вывод сохраняет дату и причину, а команда
-возвращает код 1. Для сопоставимого ряда `paper-evidence` сверяет хеш отчёта,
-полный календарь UTC, cash и оценку позиций и добавляет эталон
-`uninvested-cash` с тем же стартовым капиталом.
-
-```powershell
-go -C services/trading-api run ./cmd/paper-nav --input $paperNavInput --sha256 $inputHash
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation paper-evidence examples/paper-cash-protocol.json examples/paper-cash-nav.json --protocol-sha256 811c97f1b0d0c36d9473ab8612af964d6e2e8fc1d759728e5d46c89db35e417f
-```
-
-Перед использованием сохранённого отчёта его можно воспроизвести по тому
-же входному файлу цен и PostgreSQL. Команда читает журнал в одном снимке
-и выдаёт пересчитанный NAV только при совпадении. Совпавший отчёт
-с пропущенной ценой сохраняет код 1.
-
-```powershell
-go -C services/trading-api run ./cmd/paper-nav --input $paperNavInput --sha256 $inputHash --verify-report $navPath --report-sha256 $navHash
-```
-
-Для синтетического сравнения с индексом полной доходности передайте
-`--benchmark-input`. Протокол фиксирует хеш ряда, а его файл сообщает
-время получения каждого значения и модельный расход на вход.
-Пропущенная дата, будущая или устаревшая оценка останавливают расчёт.
-[Пример протокола](services/evaluation/examples/paper-total-return-protocol.json) · [Схема бенчмарка](contracts/paper-benchmark.schema.json).
-
-Для `operating_net` используйте протокол 0.2 с хешем cost ledger и
-передайте `--operating-costs` в `statistics`. Команда учитывает отнесённые
-расходы после построения execution-net NAV. Прежние спред и комиссия
-Nautilus уже входят в этот ряд. Если часть расходов неизвестна,
-доступен только execution-net. Обе панели содержат просадку и риск
-за наблюдаемый интервал.
-[Пример протокола](services/evaluation/examples/operating-costs-protocol.json) · [Схема затрат](contracts/evaluation-operating-costs.schema.json).
-
-Для локального журнала вызовов добавьте `--usage-output <путь к новому файлу>`
-к `historical-step` или `analyze`. В журнал входят ID, роль, начало и результат
-каждого вызова, принятого в рамках лимита. Счётчики без данных остаются
-`null`. Остановка анализа через обработанную ошибку оставляет `partial`.
-При неоднозначном endpoint или тарифе поля модели и провайдера пусты.
-Команда ожидает новый файл в существующем каталоге.
-
-```powershell
-$archive = (Resolve-Path services/research/examples/selection).Path
-$usagePath = Join-Path ([IO.Path]::GetTempPath()) ('tradingbot-usage-' + [guid]::NewGuid() + '.json')
-Get-Content -Raw contracts/valid-research-historical-step.json | uv --directory services/research run --offline --frozen tradingbot historical-step --archive-root $archive --usage-output $usagePath
-```
-
-Скриптовая модель сохраняет число вызовов. Для примера расчёта ниже
-используется синтетический журнал с заданными счётчиками.
-
-```powershell
-$ratesPath = (Resolve-Path services/evaluation/examples/research-rate-schedule.json).Path
-$usagePath = (Resolve-Path contracts/valid-research-llm-usage.json).Path
-$ratesPin = (Get-FileHash $ratesPath).Hash.ToLowerInvariant()
-$usagePin = (Get-FileHash $usagePath).Hash.ToLowerInvariant()
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation research-costs --rates $ratesPath $ratesPin --usage $usagePath $usagePin
-```
-
-`research-costs` выбирает ставку по провайдеру, модели и дате UTC.
-Токены чтения и записи кеша входят во входной счётчик. Reasoning входит
-в выходной. Отчёт применяет отдельные ставки к этим долям и сохраняет
-известную часть расходов при неполном журнале. P95 описывает только
-переданные архивы, для которых удалось оценить все вызовы. Фактическая
-сумма к оплате остаётся неизвестной.
-
-Для расчёта сценарного `operating_net` передайте
-`--synthetic-opex-template <файл затрат> <хеш> --series <имя ряда NAV>`.
-Исходный файл содержит остальные статьи затрат. Команда добавляет
-дневные модельные затраты на LLM, округлённые вверх до восьми знаков.
-Перенесите поле `synthetic_operating_costs` в отдельный JSON и используйте
-его как журнал затрат. Повторное добавление LLM к тому же ряду приводит
-к ошибке. [Схема журнала](contracts/research-llm-usage.schema.json) · [Схема ставок](contracts/research-model-rates.schema.json).
-
-Для заданий worker используется журнал разрешений PostgreSQL. Каждый
-допущенный вызов занимает слот. В конце вызова worker сохраняет наблюдение
-с тем же ID. После аварии разрешение без ответа остаётся занятым и
-отображается как неизвестный расход в отчёте. Чтение включает прежние
-попытки, даже если итоговый результат пришёл от нового процесса.
-При локальной замене сначала обновите Trading API. Worker проверяет поддержку
-записи вызовов до получения задания.
-
-```powershell
-# TRADINGBOT_DATABASE_URL указывает на локальную PostgreSQL
-go -C services/trading-api run ./cmd/research-usage-export --job $researchJobId > $permitArchivePath
-$permitPin = (Get-FileHash $permitArchivePath).Hash.ToLowerInvariant()
-uv --directory services/evaluation run --offline --frozen tradingbot-evaluation research-costs --rates $ratesPath $ratesPin --permit-archive $permitArchivePath $permitPin
-```
-
-Для расходов из PostgreSQL используется дата выдачи разрешения по часам
-базы. Отчёт сохраняет и фактическое время, сообщённое callback, если оно
-доступно. Незавершённые задания, пропущенные ответы и попытки, начавшиеся
-до появления журнала разрешений, исключают оценку полной суммы и P95 для
-такого задания. Полнота относится к переданному набору архивов. Для
-расходов за период в набор включают все задания стратегии за этот период.
-[Схема выгрузки](contracts/research-permit-archive.schema.json) · [Пример выгрузки](contracts/valid-research-permit-archive.json).
-
-Для проверки копии PostgreSQL и возобновления работы есть отдельное
-локальное упражнение. [Порядок восстановления paper-контура](docs/runbooks/paper.md).
+`python tests/integration/restore_smoke.py` проверяет восстановление paper
+из копий PostgreSQL и возобновление работы в отдельном Compose-проекте.
 
 ## Уведомления о сделках
 
@@ -1703,6 +1058,34 @@ go -C services/trade-events test -mod=readonly -count=1 -v ./tests
 открываются кнопками. Период доходности можно переключить на 7 дней, 30 дней
 или всё время.
 
+В сводке TradingAgents кнопка «По бумаге» открывает список тикеров из этого
+отчёта. Нажатие на тикер отправляет отдельную карточку с решением и кнопками
+перехода к рынку, фундаментальным данным и новостям. Список остаётся доступен
+для просмотра других бумаг. Если тикер известен, `/research_report NVDA`
+сразу открывает карточку из последнего сохранённого отчёта. Команда читает архив.
+
+Кнопка «График» в карточке отправляет изображение с последними 60 доступными
+скорректированными дневными закрытиями в USD из архива этого анализа.
+На графике отмечено время записи результата. Если в архиве от 2 до 59 сессий,
+изображение показывает доступный ряд. Без такого ряда кнопка скрыта.
+Trading API отдаёт данные графика по заголовку `X-TradingBot-Research-Charts: 1`.
+[Формат данных](contracts/portfolio-research-price-chart.schema.json).
+
+«План пересмотра» в карточке показывает условия отмены тезиса, горизонт
+пересмотра и, если модель его предложила, повод и интервал дополнительной
+проверки. Постановку проверки Jupiter подтверждает своим уведомлением.
+«Что изменилось» в сводке сравнивает действия, суммы, тезисы и состав бумаг с
+предыдущим завершённым портфельным анализом того же счёта, закреплённого
+реестра и профиля. Бумаги сопоставляются по `security_id`. Trading API включает
+эти разделы по заголовку `X-TradingBot-Research-Views: 1`.
+
+«Источники решения» в карточке показывает разделы, указанные TradingAgents,
+и до пяти последних записей из каждого такого раздела в пределах размера
+карточки. Для каждой записи выводятся название, архивная дата, поставщик и
+публичная ссылка, если она сохранена. Ссылка модели относится к разделу
+целиком. Trading API включает карточку по заголовку
+`X-TradingBot-Research-Sources: 1`.
+
 | Команда | Действие |
 |---|---|
 | `/portfolio` | Показать сводку PAPER-портфеля с кнопками позиций и доходности |
@@ -1710,6 +1093,7 @@ go -C services/trade-events test -mod=readonly -count=1 -v ./tests
 | `/portfolio performance [7d\|30d\|all]` | Показать доходность за выбранный период. По умолчанию `30d` |
 | `/research` | Запустить анализ TradingAgents, если настроен ручной запуск. При подключённом архиве без ручного запуска команда открывает сохранённый отчёт |
 | `/research_report`, `/research report` | Открыть сохранённый отчёт TradingAgents |
+| `/research_report ТИКЕР`, `/research report ТИКЕР` | Показать одну бумагу из последнего сохранённого отчёта TradingAgents |
 | `/papers` | Открыть список наблюдения |
 | `/health` | Проверить состояние сервисов и показать текущие сбои |
 | `/health details` | Показать все проверки и их результаты |
@@ -1937,6 +1321,11 @@ Notifications. Обязательное поле `name` отображается
 доступной внутри процесса Notifications. URL и HTTP body провайдеров в отчёт
 не попадают. Kafka, её необходимые темы и доступность Telegram проверяются
 самим ботом.
+Для `"alert":true` бот проверяет сервис при старте и каждые 30 секунд. Он сам
+присылает первое сообщение о недоступности с результатами проверок и затем
+сообщение о восстановлении. Проверки делает Notifications, поэтому остановка
+Jupiter не мешает сообщить о ней. Отчёт TradingAgents по PAPER обозначает, что
+заявки по нему не создаются.
 
 В production Jupiter список `TRADINGBOT_TELEGRAM_HEALTH_TARGETS` может выглядеть так.
 
@@ -1946,9 +1335,14 @@ Notifications. Обязательное поле `name` отображается
   {"name":"Trading API / PostgreSQL","url":"http://prod-trading-api:8080/readyz","mode":"storage"},
   {"name":"Research worker","url":"http://prod-research-worker:8089/readyz","mode":"checks"},
   {"name":"Jupiter reservation bridge","url":"http://prod-jupiter-reservation-bridge:18087/readyz","mode":"checks"},
-  {"name":"Jupiter autotrade","url":"http://prod-trading-api:8087/readyz","mode":"checks"}
+  {"name":"Jupiter autotrade","url":"http://prod-trading-api:8087/healthz","alert":true},
+  {"name":"Зависимости Jupiter","url":"http://prod-trading-api:8087/readyz","mode":"checks"}
 ]
 ```
+
+Для production overlay передайте `--operations` при создании lock через
+`prod_config_lock.py make` и при запуске `deploy_prod.sh`. Лёгкая проверка
+`/healthz` проверяет готовность планировщика без запросов к провайдерам.
 
 Для paper и analytics используются адреса из таблицы. Включайте только
 активный вариант relay.
@@ -2093,8 +1487,9 @@ jupiter-autotrade --research-portfolio | uv --directory services/research run --
 
 ### AI по расписанию с виртуальным исполнением
 
-Для периодических отчётов о рекомендациях включите
-[почасовое исследование портфеля](docs/runbooks/paper.md#почасовой-анализ-tradingagents).
+Для почасовых отчётов включите
+[расписание портфельного анализа](deploy/research/research-schedule.compose.yaml)
+в контуре research.
 
 В identity-профиле входа задайте `"analysis_mode": "prepared_provider"`
 в закреплённом скрининге `0.3`. Скринер применяет
@@ -2140,7 +1535,7 @@ docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/researc
 Для подготовленного задания он получает durable permit до запроса модели и сохраняет квитанцию
 использования. Go принимает результат `0.4` после сверки с сохранённой
 квитанцией и привязкой к снимку. `trading-api-paper-orders-identity` применяет
-допущенное решение к виртуальному счёту. [Архитектура](docs/architecture.md)
+допущенное решение к виртуальному счёту.
 
 Офлайн-проверка использует временную PostgreSQL и тестовую модель на
 границе провайдера. Для проверки доставки тех же исполнений создайте
@@ -2171,7 +1566,7 @@ uv --directory services/research run --offline --frozen pytest -v tests/test_pro
 - Forecast/confidence — оценки модели. Доходность реального исполнения пока неизвестна.
 - Native memory/reflection upstream имеет своё fixed-window settlement; это baseline, не наш фактический net position P&L.
 - Real paid LLM run ещё не проверен. Интеграционные прогоны используют локальные данные и подмену внешнего провайдера.
-- Готовность live execution и фактическую доходность отслеживаем отдельно по [плану](docs/planning/plan.md), [backlog](docs/planning/todo.md) и [результатам проверок](docs/verification.md).
+- Production Jupiter использует отдельный протокол резервирования и подписи. [Production](#production).
 
 ## Coinbase CDP для автоторговли Jupiter
 
@@ -2258,4 +1653,3 @@ go -C services/venue-quotes test -mod=readonly ./...
 добавьте к команде `go test` флаги `-coverpkg=./... -coverprofile=coverage.out`.
 
 Тесты адаптера запускают закреплённый движок из bootstrap с тестовыми ответами модели.
-[Результаты проверок](docs/verification.md).

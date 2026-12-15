@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,24 @@ func TestAutotradeCommand_Disabled(t *testing.T) {
 			t.Fatalf("research portfolio output = %s, error = %v", output, err)
 		}
 	})
+}
+
+func TestAutotradeCommand_Health(t *testing.T) {
+	binary := buildCommand(t, "jupiter-autotrade")
+	for _, status := range []int{http.StatusNoContent, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			server := startHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/healthz" {
+					t.Errorf("unexpected readiness probe: %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(status)
+			}))
+			environment := []string{"TRADINGBOT_JUPITER_HEALTH_LISTEN=" + strings.TrimPrefix(server.URL, "http://")}
+			if output, err := runCommand(t, binary, environment, "--health"); (err == nil) != (status == http.StatusNoContent) {
+				t.Fatalf("readiness HTTP %d: error=%v output=%s", status, err, output)
+			}
+		})
+	}
 }
 
 func TestAutotradeCommand_RootEnvironment(t *testing.T) {

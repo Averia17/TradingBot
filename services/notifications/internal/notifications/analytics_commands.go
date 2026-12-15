@@ -105,6 +105,13 @@ func (c *PortfolioCommands) Run(ctx context.Context) {
 	if c.trading != nil {
 		workers.Go(func() { c.pollTradeReviews(ctx) })
 	}
+	if c.health != nil {
+		for _, target := range c.health.targets {
+			if target.Alert {
+				workers.Go(func() { c.monitorHealth(ctx, target) })
+			}
+		}
+	}
 	if c.refreshEnabled() && c.research.receipts != nil {
 		workers.Go(func() { c.pollResearchNotifications(ctx) })
 	}

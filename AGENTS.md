@@ -1,10 +1,8 @@
 # TradingBot — правила разработки
 
 Эти правила относятся к нашему коду. Явные инструкции владельца в текущей
-задаче имеют приоритет. Перед изменениями прочитать этот файл, нужный код и
-[архитектуру](docs/architecture.md). Для контекста использовать
-[основной план](docs/planning/plan.md), [backlog](docs/planning/todo.md) и
-[модель угроз](docs/threat-model.md).
+задаче имеют приоритет. Перед изменениями прочитать этот файл, нужный код,
+соответствующие разделы [README](README.md) и [действующие ADR](docs/decisions/).
 
 ## Цель продукта
 
@@ -38,10 +36,8 @@ Events владеют отдельными PostgreSQL. Процессы orders �
 данные по HTTP. Trade Events публикует исполнения из outbox Accounts напрямую
 в Kafka и подтверждает запись Accounts после Kafka ACK. Операционные события
 и поток аналитики используют pgqueue. Уведомления из Kafka отправляет Telegram consumer.
-[ADR-005](docs/decisions/005-service-databases.md).
-Подписание, live execution и развёртывание live-контура остаются в будущих
-срезах.
-[Результаты M1 и upstream-проверок](docs/verification.md) содержат evidence.
+Для Jupiter есть отдельный production-контур резервов, отправки и независимой
+подписи. Устройство запуска описано в [README](README.md#production).
 
 Документы с целевой архитектурой не являются свидетельством её реализации.
 Не объявлять job принятым до durable записи и не возвращать фиктивные fills,
@@ -65,13 +61,19 @@ balances, readiness зависимостей или результат плат�
   при выделении его полномочий. Signer — отдельный host/identity на live этапе.
 - Не выделять каждого аналитика TradingAgents в микросервис. Один monorepo,
   независимые executable/image версии, PostgreSQL для jobs/ledger. Kafka используется
-  для уведомлений о fills по [ADR-002](docs/decisions/002-trade-notifications.md).
+  для уведомлений о fills и постановки
+  [портфельного анализа](docs/decisions/portfolio-research-dispatch.md).
   Redis, Kubernetes и service mesh добавлять только при обоснованной потребности.
 
-Решение и причины: [ADR-001](docs/decisions/001-go-services-python-adapters.md).
-Порядок реализации: [service migration](docs/planning/service-migration.md).
-
 ## Поток решения
+
+Список бумаг владельца хранится в Trading API. Добавление и удаление делают
+через его watchlist API. Сборщик, research, Telegram и Jupiter используют
+ту же ревизию списка и те же привязки `security_id`. Не заводить отдельные
+списки тикеров в коде, env или настройках исполнителя. Подписанные параметры
+Jupiter определяют допуск к исполнению для бумаг из общего списка. Если
+допуск или нужные данные отсутствуют, инструмент остаётся в анализе, а
+статус и причина недоступности исполнения должны быть видны владельцу.
 
 1. Go фиксирует portfolio/data snapshot, его version/hash и policy;
    создаёт durable research job.
@@ -138,9 +140,9 @@ Go consumer; его версия, upstream SHA и lock hash входят в rele
 Ledger/jobs/reservations при смене worker не удаляются. Активные jobs сначала
 drain либо истекают по lease; повторный attempt проходит дедупликацию.
 
-Полная процедура: [upstream updates](docs/upstream-updates.md). Несовместимый
-релиз останавливается на gate; исправлять наш adapter/contract и записывать
-причину в ADR. Не объявлять совместимость непроверенных будущих релизов.
+Запуск описан в [README](README.md#установка-и-запуск).
+Несовместимый релиз останавливается на gate. Исправлять наш adapter/contract
+и записывать причину в ADR. Не объявлять совместимость непроверенных будущих релизов.
 
 ## Структура и разработка
 

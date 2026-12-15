@@ -185,7 +185,7 @@ func startAccounts(t *testing.T, dsn string) endpoint {
 		t.Fatal(err)
 	}
 	t.Cleanup(store.Close)
-	return startHTTP(t, accounts_http.NewHandler(store, accountToken, accounts.NewOutboxHandler(store, outboxToken)), accountToken)
+	return startHTTP(t, accounts_http.NewHandler(store, accountToken, accounts.NewOutboxHandler(store, outboxToken), nil), accountToken)
 }
 
 type serviceConfig struct {
@@ -223,6 +223,11 @@ func startPortfolioRefresh(t *testing.T) endpoint {
 }
 
 func portfolioRefreshFixture(t *testing.T, held bool, extraEnv ...string) func([]string, ...string) endpoint {
+	t.Helper()
+	return portfolioRefreshFixtureWithProfile(t, held, "", extraEnv...)
+}
+
+func portfolioRefreshFixtureWithProfile(t *testing.T, held bool, profile string, extraEnv ...string) func([]string, ...string) endpoint {
 	t.Helper()
 	owner := startAccounts(t, database(t))
 	createAccount(t, owner, "1000")
@@ -270,11 +275,15 @@ func portfolioRefreshFixture(t *testing.T, held bool, extraEnv ...string) func([
 	policy := paper_risk.Policy{Version: "fixture-v1", MaxOrderUSD: "100", MinFreeCashUSD: "20",
 		MaxPositionBPS: 2500, MaxGroupBPS: 5000, MaxGrossBPS: 8000, MaxFeeBPS: 30, MaxMarkAgeSeconds: 120,
 		Instruments: []paper_risk.InstrumentRule{{Instrument: buyOrder().Instrument, Symbol: "NVDA", Group: "tech"}}}
-	write("current.json", object{
+	input := object{
 		"schema_version": "0.1", "policy": policy, "max_market_age_hours": 1,
 		"marks":         []paper_risk.Mark{{Instrument: buyOrder().Instrument, PriceUSD: "100", At: at, AvailableAt: at}},
 		"data_manifest": object{"ref": "market.json", "sha256": marketSHA},
-	})
+	}
+	if profile != "" {
+		input["strategy_profile"] = profile
+	}
+	write("current.json", input)
 	token := strings.Repeat("a", 64)
 	env := []string{
 		"TRADINGBOT_DATABASE_URL=" + database(t), "TRADINGBOT_ACCOUNTS_URL=" + owner.url,

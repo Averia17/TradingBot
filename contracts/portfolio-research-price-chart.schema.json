@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Archived portfolio research price chart",
+  "description": "Optional price_chart on a security's market section in a saved portfolio report or a completed refresh report. Send X-TradingBot-Research-Charts: 1 to request it. Points are consecutive entries from the archived Yahoo Finance adjusted-close series in session order, through the source snapshot. Missing chart data is omitted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["completed_at", "closes"],
+  "properties": {
+    "completed_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Durable completion timestamp of the specific analysis that contains these prices."
+    },
+    "closes": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 60,
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "prefixItems": [
+          {"type": "string", "format": "date"},
+          {
+            "type": "string",
+            "pattern": "^[0-9]{1,20}\\.[0-9]{8}$",
+            "not": {"pattern": "^0{1,20}\\.0{8}$"}
+          }
+        ]
+      }
+    }
+  }
+}

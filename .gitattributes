@@ -1,0 +1,12 @@
+deploy/**/*.sh text eol=lf
+tests/integration/**/*.sh text eol=lf
+services/evaluation/examples/**/paper-cash-nav.json text eol=lf
+services/evaluation/examples/**/paper-total-return-benchmark.json text eol=lf
+services/evaluation/examples/**/research-rate-schedule.json text eol=lf
+services/evaluation/examples/**/identity-walk-plan.json text eol=lf
+services/evaluation/examples/**/identity-walk-tape.json text eol=lf
+services/research/examples/**/pit-archive.json text eol=lf
+services/research/examples/selection/*.json text eol=lf
+services/research/examples/paper-reflection/*.json text eol=lf
+services/research/examples/entry-cycles/*.json text eol=lf
+services/trading-api/tests/testdata/**/valid-equity-route-study.json text eol=lf

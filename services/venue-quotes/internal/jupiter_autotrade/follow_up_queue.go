@@ -81,7 +81,7 @@ func (store *Postgres) ScheduleResearchFollowUps(ctx context.Context, job Resear
 	defer rollbackFollowUp(tx, ctx)
 	var queued []string
 	for _, decision := range result.Decisions {
-		if decision.FollowUp == nil || !decision.FollowUp.valid() || decision.Action == "SELL" {
+		if decision.FollowUp == nil || !decision.FollowUp.valid() || decision.Action == "SELL" || decision.RouteUnavailable {
 			continue
 		}
 		runAt := result.CompletedAt.Add(time.Duration(decision.FollowUp.DelaySeconds) * time.Second)
@@ -161,7 +161,10 @@ func formatResearchNotice(result ResearchPoll, queued []string) string {
 		summary := safeResearchSummary(decision.Summary)
 		// Cap the entire message below both outbox and Telegram limits.
 		line := fmt.Sprintf("\n%s%s · %s", noticeActionPresentation[decision.Action].marker, decision.Symbol, decision.Action)
-		if summary != "" {
+		if decision.RouteUnavailable && decision.Action != "HOLD" {
+			line += " · заявка не создана: нет разрешённого маршрута Jupiter"
+		}
+		if summary != "" && (len(decisions) <= 12 || decision.Action != "HOLD") {
 			line += " — " + summary
 		}
 		if len(line) > 160 {

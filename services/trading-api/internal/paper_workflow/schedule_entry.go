@@ -64,15 +64,8 @@ type EntryLedger interface {
 	Events(context.Context, string, int64, int) ([]accounts.Event, error)
 }
 
-// ScheduleEntry queues the screened candidates and their owner-side application
-// binding in one durable transaction. The occurrence, not the suggested job ID,
-// determines the key. Retrying committed input does not re-admit the snapshot.
-func ScheduleEntry(ctx context.Context, research EntryJobStore, paper EntryLedger, config EntrySchedule, rawSelection []byte, archiveRoot string, now time.Time, maxAge time.Duration) (EntryReceipt, error) {
-	return ScheduleEntryWithRegistry(ctx, research, paper, config, rawSelection, archiveRoot, now, maxAge, "")
-}
-
-// ScheduleEntryWithRegistry requires an independent owner pin for stable entry
-// and keeps the schedule API usable for unchanged legacy configurations.
+// ScheduleEntryWithRegistry queues screened candidates and their application
+// binding in one transaction. Stable entry requires an independent owner pin.
 func ScheduleEntryWithRegistry(ctx context.Context, research EntryJobStore, paper EntryLedger, config EntrySchedule,
 	rawSelection []byte, archiveRoot string, now time.Time, maxAge time.Duration, ownerRegistrySHA256 string) (EntryReceipt, error) {
 	status := EntryReceipt{Version: config.Version}

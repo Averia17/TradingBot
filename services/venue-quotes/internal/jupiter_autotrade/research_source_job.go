@@ -271,6 +271,12 @@ func (job ResearchJob) validTradeScope() bool {
 		return false
 	}
 	for i, mint := range job.TradableMints {
+		if mint == "" {
+			if job.Request.Bindings[i].Symbol == job.ExecutionSymbol {
+				return false
+			}
+			continue
+		}
 		if !solana_balance.IsXStockMint(mint) || slices.Contains(job.TradableMints[:i], mint) ||
 			strings.TrimSuffix(solana_balance.XStockSymbol(mint), "x") != job.Request.Bindings[i].Symbol {
 			return false
@@ -281,7 +287,7 @@ func (job ResearchJob) validTradeScope() bool {
 
 func (job ResearchJob) mintForSymbol(symbol string) string {
 	for i, binding := range job.Request.Bindings {
-		if binding.Symbol == symbol {
+		if binding.Symbol == symbol && i < len(job.TradableMints) {
 			return job.TradableMints[i]
 		}
 	}

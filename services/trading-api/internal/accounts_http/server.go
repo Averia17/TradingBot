@@ -23,11 +23,7 @@ import (
 
 // NewHandler exposes the public paper contract, the private worker calls and
 // the optional isolated delivery endpoints of the account store.
-func NewHandler(store *accounts.Store, token string, outbox http.Handler) http.Handler {
-	return NewHandlerWithAlerts(store, token, outbox, nil)
-}
-
-func NewHandlerWithAlerts(store *accounts.Store, token string, outbox http.Handler,
+func NewHandler(store *accounts.Store, token string, outbox http.Handler,
 	report func(context.Context, string, string),
 ) http.Handler {
 	mux := http.NewServeMux()

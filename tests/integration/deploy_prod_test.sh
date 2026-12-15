@@ -30,6 +30,13 @@ cat > "$test_dir/bin/docker" <<'DOCKER'
 #!/bin/sh
 set -eu
 
+if [ "$1" = update ]; then
+    [ "$*" = 'update --restart no stopped-executor' ] || exit 109
+    printf '%s\n' disable-restart >> "$PIPELINE_TEST_COMMANDS"
+    [ "${PIPELINE_TEST_FAIL_AT-}" != disable-restart ] || exit 110
+    exit 0
+fi
+
 [ -z "${COMPOSE_PROJECT_NAME+x}" ] || exit 71
 [ -z "${COMPOSE_FILE+x}" ] || exit 72
 [ "${COMPOSE_PROFILES-unset}" = "" ] || exit 97
@@ -55,6 +62,14 @@ if [ "$1" = --profile ]; then
 fi
 subcommand=$1
 shift
+if [ "$subcommand" = ps ] && [ "$*" = '--all --quiet jupiter-autotrade' ]; then
+    [ "$profile" = live ] || exit 111
+    printf '%s\n' find-executor >> "$PIPELINE_TEST_COMMANDS"
+    if [ "${PIPELINE_TEST_EXECUTOR_PRESENT:-true}" = true ]; then
+        printf '%s\n' stopped-executor
+    fi
+    exit 0
+fi
 case "$subcommand" in
     up|ps|config|pull)
         [ "$profile" = "${PIPELINE_TEST_EXPECTED_PROFILE:-none}" ] || exit 93 ;;
@@ -130,11 +145,12 @@ expect_sequence() {
 cd "$test_dir"
 expect_sequence config --validate-only
 expect_sequence lock --validate-only --config-lock "$PIPELINE_TEST_CONFIG_LOCK" --expected-config-lock-sha256 "$PIPELINE_TEST_EXPECTED_LOCK"
-expect_sequence lock,pull,build,lock,stop,up,ps
-expect_sequence lock,pull,build,lock,stop,up,ps --env-file "$PIPELINE_TEST_EXPLICIT_ENV" \
+expect_sequence lock,pull,build,lock,find-executor,disable-restart,stop,up,ps
+expect_sequence lock,pull,build,lock,find-executor,disable-restart,stop,up,ps --env-file "$PIPELINE_TEST_EXPLICIT_ENV" \
     --config-lock "$PIPELINE_TEST_CONFIG_LOCK" --expected-config-lock-sha256 "$PIPELINE_TEST_EXPECTED_LOCK"
 PIPELINE_TEST_EXPECTED_PROFILE=live expect_sequence lock,pull,build,lock,up,ps --enable-live
 [ "$(sort -u "$PIPELINE_TEST_IDS" | wc -l)" -eq 3 ] || fail 'Full deployments must get distinct IDs.'
+PIPELINE_TEST_EXECUTOR_PRESENT=false expect_sequence lock,pull,build,lock,find-executor,stop,up,ps
 PIPELINE_TEST_EXPECTED_BUILD_PROFILE=live expect_sequence config,pull,build --build-only --env-file "$PIPELINE_TEST_EXPLICIT_ENV"
 PIPELINE_TEST_ENV_MODE=generated
 PIPELINE_TEST_EXPECTED_BUILD_IMAGE=$TRADINGBOT_PROD_GO_BUILD_IMAGE \
@@ -158,7 +174,7 @@ if TRADINGBOT_PROD_EXPECTED_CONFIG_LOCK_SHA256= sh "$pipeline" 2>"$test_dir/lock
 fi
 assert_commands ''
 
-for step in lock pull build lock-after-build stop up; do
+for step in lock pull build lock-after-build disable-restart stop up; do
     : > "$PIPELINE_TEST_COMMANDS"
     if PIPELINE_TEST_FAIL_AT=$step sh "$pipeline"; then
         fail "Deployment unexpectedly continued after $step failed."
@@ -168,8 +184,9 @@ for step in lock pull build lock-after-build stop up; do
         pull) assert_commands lock,pull ;;
         build) assert_commands lock,pull,build ;;
         lock-after-build) assert_commands lock,pull,build,lock ;;
-        stop) assert_commands lock,pull,build,lock,stop ;;
-        up) assert_commands lock,pull,build,lock,stop,up ;;
+        disable-restart) assert_commands lock,pull,build,lock,find-executor,disable-restart ;;
+        stop) assert_commands lock,pull,build,lock,find-executor,disable-restart,stop ;;
+        up) assert_commands lock,pull,build,lock,find-executor,disable-restart,stop,up ;;
     esac
 done
 

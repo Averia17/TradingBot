@@ -78,13 +78,6 @@ type scheduledJob struct {
 	AnalysisMode     string                                   `json:"analysis_mode,omitempty"`
 }
 
-// ScheduleReview queues one due opening thesis review. The trigger is the
-// job identity. A schedule with a frozen portfolio replays only the exact
-// payload, while an automatic schedule reuses its first accepted snapshot.
-func ScheduleReview(ctx context.Context, research ScheduleStore, source LedgerSource, req ScheduleRequest, archiveRoot string, now time.Time, maxAge time.Duration) (ScheduleReceipt, error) {
-	return ScheduleReviewWithRegistry(ctx, research, source, req, archiveRoot, now, maxAge, "")
-}
-
 // ScheduleReviewWithRegistry enrolls a stable review only when the owner
 // separately authorizes its frozen registry, snapshot and quote tape.
 func ScheduleReviewWithRegistry(ctx context.Context, research ScheduleStore, source LedgerSource, req ScheduleRequest,

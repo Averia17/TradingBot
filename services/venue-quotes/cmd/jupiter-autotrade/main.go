@@ -58,7 +58,7 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 		return writeShadowObservations(ctx, getenv, os.Stdout, before, args[0] == "--shadow-summary")
 	}
 	if len(args) > 0 && args[0] == "--inspect-build-route" {
-		if len(args) < 5 || len(args) > 7 {
+		if len(args) < 5 || len(args) > 8 {
 			return usageError()
 		}
 		return jupiter_route_inspection.Run(ctx, args[1:], getenv, os.Stdout)
@@ -69,7 +69,7 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 	command := args[0]
 	switch command {
 	case "--health":
-		return scheduleHealth()
+		return scheduleHealth(ctx, getenv)
 	case "--serve-signer-health":
 		if getenv(jupiter.EnvironmentEnv) != "prod" {
 			return errors.New("Coinbase signer readiness requires TRADINGBOT_ENV=prod")
@@ -151,7 +151,7 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --shadow-observations [BEFORE_UTC] | --shadow-summary [BEFORE_UTC] | --execution-audit [BEFORE_UTC] | --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool]")
+	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --shadow-observations [BEFORE_UTC] | --shadow-summary [BEFORE_UTC] | --execution-audit [BEFORE_UTC] | --inspect-build-route [--exact-price] BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool|fluxbeam]")
 }
 
 func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, report alertReporter) error {

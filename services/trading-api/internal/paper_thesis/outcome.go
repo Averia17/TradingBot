@@ -12,8 +12,6 @@ import (
 	"tradingbot/trading-api/internal/paper_workflow"
 )
 
-const OutcomeVersion = "0.1"
-
 type OutcomeReport struct {
 	Version          string                          `json:"schema_version"`
 	Status           string                          `json:"status"`
@@ -56,13 +54,9 @@ type BenchmarkOutcome struct {
 	ReturnBPS *string         `json:"return_bps"`
 }
 
-// BuildOutcome uses the first known opening execution as the horizon anchor.
+// BuildOutcomeFromArchive uses the first known opening execution as the horizon anchor.
 // It never includes a fill or external observation first known after the fixed
 // horizon in its horizon result. The independent as-of view includes later fills.
-func BuildOutcome(ctx context.Context, research ResearchSource, source openingSource, input OutcomeInput, knownThrough time.Time) (OutcomeReport, error) {
-	return BuildOutcomeFromArchive(ctx, research, source, input, knownThrough, "")
-}
-
 func BuildOutcomeFromArchive(ctx context.Context, research ResearchSource, source openingSource, input OutcomeInput, knownThrough time.Time, archiveRoot string) (OutcomeReport, error) {
 	req := input.request
 	if input.digest == "" || req.AsOf.After(knownThrough) || knownThrough.IsZero() || req.ExitTape != nil && archiveRoot == "" {

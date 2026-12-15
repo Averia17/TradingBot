@@ -149,6 +149,33 @@ func TestPortfolioAutotradeUsesModelDecision(t *testing.T) {
 	}
 }
 
+func TestPortfolioResearchIncludesPaperWithoutApprovedRoute(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	_, _, profiles := shadowResearchJob(t, now, 0)
+	config := profiles[0]
+	config.TradableMints = []string{nvdaMint, ""}
+	job, err := jupiter_autotrade.BuildResearchJob(config, jupiter_autotrade.ResearchSnapshot{
+		Owner: fixtureOwner, SnapshotSHA256: strings.Repeat("d", 64), Slot: now.Truncate(time.Hour).Add(-time.Hour),
+		AsOf: now, MarkObservedAt: now, USDC: 100000000, USDCUSD: "1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := portfolioChoiceAPI(t, job, now, []string{"HOLD", "BUY"})
+	source, err := jupiter_autotrade.NewResearchSource(api.URL, strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Start(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	poll, err := source.Result(t.Context(), job, now.Add(time.Second), time.Minute)
+	if err != nil || poll.Signal != nil || len(poll.Decisions) != 2 || poll.Decisions[1].Symbol != "AAPL" ||
+		poll.Decisions[1].Action != "BUY" || !poll.Decisions[1].RouteUnavailable {
+		t.Fatalf("expected the full research result with no execution signal: %+v, %v", poll, err)
+	}
+}
+
 func portfolioChoiceAPI(t *testing.T, job jupiter_autotrade.ResearchJob, now time.Time, actions []string,
 	followUps ...map[string]*jupiter_autotrade.FollowUpPlan) *httptest.Server {
 	t.Helper()

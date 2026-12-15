@@ -34,6 +34,32 @@ type NVDAxCLMMProfile struct {
 // NVDAxRouteV2Format explicitly opts a signed CLMM profile into RouteV2.
 const NVDAxRouteV2Format = "route_v2"
 
+const (
+	nvdaCLMMBaseFeeLamports = 5_000 // One signature: https://solana.com/developers/docs/core/fees
+	nvdaCLMMRouteDataLength = 35
+)
+
+var (
+	nvdaCLMMProgram = solana.MustPublicKeyFromBase58("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK")
+	nvdaCLMMUSDC    = solana.MustPublicKeyFromBase58(nativeUSDC)
+
+	// Legacy signed profiles omit the pool and use this fixed observation.
+	nvdaCLMMTable = solana.MustPublicKeyFromBase58("GQqGAHmgcyP6UE5LPJZi1C3vfPKr8izRsH5YUPMSfWi7")
+	nvdaCLMMPool  = solana_balance.RaydiumCLMMPool{
+		Pool:        solana.MustPublicKeyFromBase58("49iMatQtoyabsYAQc8GafVq6aeBFVDxSRH44oiatyyw6"),
+		Config:      solana.MustPublicKeyFromBase58("DrdecJVzkaRsf1TQu1g7iFncaokikVTHqpzPjenjRySY"),
+		USDVault:    solana.MustPublicKeyFromBase58("4JEtq7NraU9U5URcCKSv6sWRRgDSuSnUjYDqpSJSWohY"),
+		XStockVault: solana.MustPublicKeyFromBase58("DyKsypuzQvhi37K8UvjCMBC43h4HtW4r6jhWoqHyrSSe"),
+		Observation: solana.MustPublicKeyFromBase58("BhVGr6ZSa3kDc2d1XHXHTfoGQos8RbeDTjJfBaXMoLQH"),
+		Bitmap:      solana.MustPublicKeyFromBase58("4iGbEJNTpdZAUAF8N23w4zXBe1wsq3V3sjRXzMv5EkF6"),
+	}
+	nvdaCLMMRoutePrefix = [...]byte{
+		229, 23, 203, 151, 122, 227, 173, 42, // Anchor global:route
+		1, 0, 0, 0, // A single Borsh RoutePlanStep
+		40, 100, 0, 1, // RaydiumClmmV2, 100%, input index 0, output index 1
+	}
+)
+
 type xStockSigningChain interface {
 	SigningPreflight
 	ResolveLookupTables(context.Context, solana.Message) (solana_balance.LookupTableResolution, error)
@@ -120,9 +146,12 @@ func verifyXStockForSigning(ctx context.Context, chain xStockSigningChain, prepa
 		return VerifiedSwap{}, errors.New("xStock lookup-table addresses changed")
 	}
 	var input, output solana.PublicKey
-	if profile.Venue == jupiter.OrcaWhirlpoolVenue {
+	switch profile.Venue {
+	case jupiter.OrcaWhirlpoolVenue:
 		input, output, err = checkOrcaWhirlpoolAccounts(ctx, chain, message, resolved, policy, prepared.AssetMint, direction)
-	} else {
+	case jupiter.FluxBeamVenue:
+		input, output, err = checkFluxBeamAccounts(ctx, chain, message, resolved, policy, prepared.AssetMint, prepared.Side)
+	default:
 		pool, poolErr := xStockCLMMPool(ctx, chain, prepared.AssetMint, policy)
 		if poolErr != nil {
 			return VerifiedSwap{}, poolErr
@@ -174,11 +203,7 @@ func samePublicKeys(actual solana.PublicKeySlice, expected []string) bool {
 
 func xStockCLMMPool(ctx context.Context, chain xStockSigningChain, mint string, policy RoutePolicy) (solana_balance.RaydiumCLMMPool, error) {
 	if policy.NVDAxCLMM.Pool == "" && mint == solana_balance.XStockNVDAMint {
-		return solana_balance.RaydiumCLMMPool{
-			Pool: nvdaCLMMWritable[0], Config: nvdaCLMMReadonly[5],
-			USDVault: nvdaCLMMWritable[1], XStockVault: nvdaCLMMWritable[4],
-			Observation: nvdaCLMMWritable[3], Bitmap: nvdaCLMMWritable[2],
-		}, nil
+		return nvdaCLMMPool, nil
 	}
 	reader, ok := chain.(interface {
 		RaydiumCLMMPool(context.Context, string, string) (solana_balance.RaydiumCLMMPool, error)

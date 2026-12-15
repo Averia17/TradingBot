@@ -2,7 +2,7 @@
 set -efu
 
 usage() {
-    printf '%s\n' 'Usage: sh deploy/deploy_prod.sh [--build-only | --validate-only] [--env-file PATH] [--enable-live]' \
+    printf '%s\n' 'Usage: sh deploy/deploy_prod.sh [--build-only | --validate-only] [--env-file PATH] [--enable-live] [--operations]' \
         '       [--config-lock PATH --expected-config-lock-sha256 HEX]'
 }
 
@@ -16,6 +16,7 @@ env_file=
 config_lock=
 expected_config_lock=
 enable_live=false
+operations=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --build-only|--validate-only)
@@ -25,6 +26,10 @@ while [ "$#" -gt 0 ]; do
         --enable-live)
             [ "$enable_live" = false ] || fail 'Pass --enable-live only once.'
             enable_live=true
+            ;;
+        --operations)
+            [ "$operations" = false ] || fail 'Pass --operations only once.'
+            operations=true
             ;;
         --env-file)
             [ "$#" -gt 1 ] && [ -n "$2" ] && [ -z "$env_file" ] || fail 'Pass one path to --env-file.'
@@ -51,6 +56,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ "$enable_live" = false ] || [ "$mode" != --build-only ] || fail '--enable-live requires deployment or validation.'
+[ "$operations" = false ] || [ "$mode" != --build-only ] || fail '--operations requires deployment or validation.'
 
 script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
 build_env_dir=
@@ -124,6 +130,9 @@ if [ -n "$build_image" ]; then
 fi
 
 compose() {
+    if [ "$operations" = true ]; then
+        set -- --file "$script_dir/operations.prod.compose.yaml" "$@"
+    fi
     COMPOSE_PROFILES= docker compose --project-name tradingbot-prod --env-file "$env_file" \
         --file "$script_dir/compose.prod.yaml" "$@"
 }
@@ -137,8 +146,11 @@ active_compose() {
 }
 
 check_config_lock() {
+    if [ "$operations" = true ]; then
+        set -- --operations
+    fi
     "$lock_python" "$script_dir/prod_config_lock.py" verify --env-file "$env_file" \
-        --lock "$config_lock" --expected-sha256 "$expected_config_lock"
+        --lock "$config_lock" --expected-sha256 "$expected_config_lock" "$@"
 }
 
 if [ "$verify_lock" = true ]; then
@@ -159,6 +171,10 @@ fi
 active_compose build
 check_config_lock
 if [ "$enable_live" = false ]; then
+    executor=$(compose --profile live ps --all --quiet jupiter-autotrade)
+    if [ -n "$executor" ]; then
+        docker update --restart no "$executor" >/dev/null
+    fi
     compose --profile live stop jupiter-autotrade
 fi
 

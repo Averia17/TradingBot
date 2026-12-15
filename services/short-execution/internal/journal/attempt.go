@@ -16,13 +16,12 @@ import (
 type Status string
 
 const (
-	Prepared   Status = "prepared"
-	Expired    Status = "expired"
-	Submitting Status = "submitting"
-	Submitted  Status = "submitted"
-	Unknown    Status = "unknown"
-	Finalized  Status = "finalized"
-	Failed     Status = "failed"
+	Prepared  Status = "prepared"
+	Expired   Status = "expired"
+	Submitted Status = "submitted"
+	Unknown   Status = "unknown"
+	Finalized Status = "finalized"
+	Failed    Status = "failed"
 )
 
 var (

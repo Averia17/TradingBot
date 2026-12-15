@@ -19,7 +19,6 @@ import (
 
 const (
 	Version               = "0.1"
-	PartialVersion        = "0.2"
 	IdentityIntentVersion = "0.2"
 	IdentityQuoteVersion  = "0.3"
 	Source                = "synthetic_fixture"
@@ -131,14 +130,6 @@ func (q FixtureQuote) Fields() Quote {
 
 func (q FixtureQuote) SHA256() string { return hex.EncodeToString(q.digest[:]) }
 
-func ParseIntent(data []byte) (Intent, error) {
-	var in Intent
-	if !validDocument(data) || contract.Decode(data, contract.PaperFixtureIntent, &in) != nil {
-		return Intent{}, errors.New("invalid paper fixture intent JSON")
-	}
-	return in, nil
-}
-
 func ParseQuote(data []byte) (Quote, error) {
 	var quote Quote
 	if !validDocument(data) || contract.Decode(data, contract.PaperFixtureQuote, &quote) != nil {
@@ -149,15 +140,6 @@ func ParseQuote(data []byte) (Quote, error) {
 
 func validDocument(data []byte) bool {
 	return len(data) <= MaxInputBytes && utf8.Valid(data)
-}
-
-// Preview checks the pinned quote and derives the stable reservation identity.
-func Preview(in Intent, rawQuote []byte, now time.Time) (FixturePreview, error) {
-	fixture, err := Prepare(in, rawQuote, now)
-	if err != nil {
-		return FixturePreview{}, err
-	}
-	return fixture.preview, nil
 }
 
 // Prepare validates the pinned quote once so it can be checked against policy
@@ -220,18 +202,8 @@ func (fixture *PreparedFixture) Preview() FixturePreview {
 	return preview
 }
 
-// Run applies the fixture to the current paper account. Retrying the same inputs
-// after an uncertain commit reuses both request identities. The database checks
-// quote expiry for a new reservation, so committed reservations remain replayable.
-func Run(ctx context.Context, store Store, in Intent, rawQuote []byte, now time.Time) (Result, error) {
-	fixture, err := Prepare(in, rawQuote, now)
-	if err != nil {
-		return Result{}, err
-	}
-	return fixture.Run(ctx, store)
-}
-
 // Run reserves and resolves the order using the validated fixture.
+// Retrying after an uncertain commit reuses both request identities.
 func (fixture *PreparedFixture) Run(ctx context.Context, store Store) (Result, error) {
 	if fixture == nil || fixture.preview.OrderID == "" {
 		return Result{}, errors.New("paper fixture must be prepared before execution")

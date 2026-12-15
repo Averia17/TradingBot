@@ -125,8 +125,7 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 			intent = candidate
 		}
 		if portfolio && candidate.Action != "HOLD" {
-			if actionable.ID != "" || (job.NVDAx != 0 && candidate.Symbol != selected.Symbol) ||
-				job.mintForSymbol(candidate.Symbol) == "" {
+			if actionable.ID != "" || (job.NVDAx != 0 && candidate.Symbol != selected.Symbol && job.mintForSymbol(candidate.Symbol) != "") {
 				return ResearchPoll{}, ErrResearchResultInvalid
 			}
 			actionable = candidate
@@ -147,9 +146,14 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 	if !valid {
 		return ResearchPoll{}, ErrResearchResultInvalid
 	}
-	raw, err := researchInputAmount(job, intent.Action, notional)
-	if err != nil {
-		return ResearchPoll{}, err
+	blocked := portfolio && intent.Action != "HOLD" && job.mintForSymbol(intent.Symbol) == ""
+	var raw uint64
+	if !blocked {
+		var err error
+		raw, err = researchInputAmount(job, intent.Action, notional)
+		if err != nil {
+			return ResearchPoll{}, err
+		}
 	}
 	result := ResearchPoll{Status: "completed", Action: intent.Action, DecisionID: intent.ID, CompletedAt: receipt.CompletedAt.UTC(),
 		RunID: batch.RunID, ExpiresAt: expires, BatchExpiresAt: batch.ExpiresAt.UTC(),
@@ -159,14 +163,15 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 	for _, candidate := range batch.Intents {
 		decision := ResearchDecision{Symbol: candidate.Symbol, ID: candidate.ID, Action: candidate.Action,
 			MinHours: candidate.Horizon.Min, MaxHours: candidate.Horizon.Max,
-			Summary: candidate.Thesis[0], Invalidation: candidate.Invalidation, FollowUp: candidate.FollowUp}
+			Summary: candidate.Thesis[0], Invalidation: candidate.Invalidation, FollowUp: candidate.FollowUp,
+			RouteUnavailable: portfolio && job.mintForSymbol(candidate.Symbol) == ""}
 		if expected := strings.TrimSpace(string(candidate.Expected)); expected != "null" {
 			decision.ExpectedReturnPct = expected
 		}
 		if confidence := strings.TrimSpace(string(candidate.Confidence)); confidence != "null" {
 			decision.Confidence = confidence
 		}
-		if candidate.Action == "BUY" {
+		if candidate.Action == "BUY" && !decision.RouteUnavailable {
 			if amount, ok := parseResearchAmount(candidate.NotionalUSD); ok {
 				decision.BuyUSDC, _ = researchInputAmount(job, candidate.Action, amount)
 			}

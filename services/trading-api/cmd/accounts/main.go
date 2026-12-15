@@ -61,7 +61,7 @@ func run(ctx context.Context, address string) error {
 	defer listener.Close()
 	mux := http.NewServeMux()
 	mux.Handle(paper_check.AccountsPath, paper_check.NewAccountsHandler(dsn, token))
-	mux.Handle("/", accounts_http.NewHandlerWithAlerts(store, token, accounts.NewOutboxHandler(store, outboxToken),
+	mux.Handle("/", accounts_http.NewHandler(store, token, accounts.NewOutboxHandler(store, outboxToken),
 		operation_alert.Reporter("accounts")))
 	server := &http.Server{
 		Handler:           mux,

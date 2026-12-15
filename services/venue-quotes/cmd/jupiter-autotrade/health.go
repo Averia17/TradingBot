@@ -22,6 +22,48 @@ import (
 )
 
 const signerHealthTTL = time.Minute
+const healthAddressEnv = "TRADINGBOT_JUPITER_HEALTH_LISTEN"
+
+func scheduleHealthAddresses(getenv func(string) string) (string, string, error) {
+	address := getenv(healthAddressEnv)
+	if address == "" {
+		address = "127.0.0.1:8087"
+	}
+	host, port, err := net.SplitHostPort(address)
+	ip := net.ParseIP(host)
+	if err != nil || port == "" || (host != "" && !ip.IsLoopback() && !ip.IsUnspecified()) {
+		return "", "", errors.New("Jupiter health listener requires a loopback or wildcard address")
+	}
+	if host == "::" {
+		host = "::1"
+	} else if host == "" || host == "0.0.0.0" {
+		host = "127.0.0.1"
+	}
+	return address, "http://" + net.JoinHostPort(host, port) + "/healthz", nil
+}
+
+func scheduleHealth(ctx context.Context, getenv func(string) string) error {
+	_, target, err := scheduleHealthAddresses(getenv)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return errors.New("invalid Jupiter health probe address")
+	}
+	client := http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	res, err := client.Do(req)
+	if err != nil {
+		return errors.New("scheduled Jupiter trading health probe unavailable")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		return errors.New("scheduled Jupiter trading is not ready")
+	}
+	return nil
+}
 
 // Each readiness listener serializes probes, so one cache can serve all its requests.
 type signerHealthCache struct {
@@ -39,23 +81,32 @@ func (cache *signerHealthCache) check(ctx context.Context, signer func() *jupite
 	return cache.checks
 }
 
-func startHealth(getenv func(string) string, accountDSN, executionDSN string) (func(), error) {
-	address := getenv("TRADINGBOT_JUPITER_HEALTH_LISTEN")
-	if address == "" {
-		return func() {}, nil
+func startHealth(getenv func(string) string, accountDSN, executionDSN string, ready func() bool) (func(), error) {
+	address, _, err := scheduleHealthAddresses(getenv)
+	if err != nil {
+		return nil, err
 	}
 	var signerCache signerHealthCache
-	return startReadiness(address, func(ctx context.Context) map[string]string {
-		return autotradeHealth(ctx, getenv, accountDSN, executionDSN, &signerCache)
+	return startReadiness(address, ready, func(ctx context.Context) map[string]string {
+		return autotradeHealth(ctx, getenv, accountDSN, executionDSN, &signerCache, ready())
 	})
 }
 
-func startReadiness(address string, probe func(context.Context) map[string]string) (func(), error) {
+func startReadiness(address string, ready func() bool, probe func(context.Context) map[string]string) (func(), error) {
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return nil, errors.New("cannot listen for Jupiter autotrade health queries")
 	}
 	mux := http.NewServeMux()
+	if ready != nil {
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+			if !ready() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
 	inFlight := make(chan struct{}, 1)
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -92,7 +143,7 @@ func startReadiness(address string, probe func(context.Context) map[string]strin
 
 // serveSignerHealth probes the isolated signer without running the trading schedule.
 func serveSignerHealth(ctx context.Context, getenv func(string) string) error {
-	address := getenv("TRADINGBOT_JUPITER_HEALTH_LISTEN")
+	address := getenv(healthAddressEnv)
 	if address == "" {
 		return errors.New("configure TRADINGBOT_JUPITER_HEALTH_LISTEN for signer readiness")
 	}
@@ -105,7 +156,7 @@ func serveSignerHealth(ctx context.Context, getenv func(string) string) error {
 		return err
 	}
 	var signerCache signerHealthCache
-	stop, err := startReadiness(address, func(ctx context.Context) map[string]string {
+	stop, err := startReadiness(address, nil, func(ctx context.Context) map[string]string {
 		return signerCache.check(ctx, func() *jupiter_autotrade.SSHSigner { return signer })
 	})
 	if err != nil {
@@ -116,14 +167,14 @@ func serveSignerHealth(ctx context.Context, getenv func(string) string) error {
 	return nil
 }
 
-func autotradeHealth(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, signerCache *signerHealthCache) map[string]string {
+func autotradeHealth(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, signerCache *signerHealthCache, ready bool) map[string]string {
 	policy, policyErr := jupiter_signer_runtime.ReadOwnerPolicy(getenv)
 	config, configErr := readConfig(getenv(configEnv), policy.Owner())
 	checks := []struct {
 		component string
 		check     func() string
 	}{
-		{"scheduler", func() string { return checkCode(scheduleHealth(), "preflight_not_ready") }},
+		{"scheduler", func() string { return dependencyStatus(ready, "preflight_not_ready") }},
 		{"owner_policy", func() string {
 			if policyErr != nil || !policy.AllowsAutomation() {
 				return "inactive_or_invalid"

@@ -17,9 +17,9 @@ const (
 //go:embed study.schema.json
 var studySchema []byte
 
-var studyPlanSchema, studyArchiveSchema, studyReportSchema = compileStudySchemas()
+var studyPlanSchema, studyArchiveSchema = compileStudySchemas()
 
-func compileStudySchemas() (*jsonschema.Schema, *jsonschema.Schema, *jsonschema.Schema) {
+func compileStudySchemas() (*jsonschema.Schema, *jsonschema.Schema) {
 	compiler := jsonschema.NewCompiler()
 	compiler.AssertFormat()
 	const origin = "https://tradingbot.local/"
@@ -42,7 +42,7 @@ func compileStudySchemas() (*jsonschema.Schema, *jsonschema.Schema, *jsonschema.
 		}
 		return schema
 	}
-	return compile("Plan"), compile("Archive"), compile("Report")
+	return compile("Plan"), compile("Archive")
 }
 
 type StudyPlan struct {

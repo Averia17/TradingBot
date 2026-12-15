@@ -57,7 +57,7 @@ func run(ctx context.Context, address string) error {
 		}
 		defer store.Close()
 	}
-	handler, err := execution.HandlerWithAlerts(enabled, token, adapter, store, alertReporter())
+	handler, err := execution.Handler(enabled, token, adapter, store, alertReporter())
 	if err != nil {
 		return err
 	}

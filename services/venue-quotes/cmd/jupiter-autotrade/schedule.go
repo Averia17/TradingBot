@@ -2,35 +2,23 @@ package main
 
 import (
 	"context"
-	"errors"
 	"log/slog"
-	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tradingbot/venue-quotes/internal/jupiter_autotrade"
 	"tradingbot/venue-quotes/internal/jupiter_signer_runtime"
 )
 
-const scheduleReadyFile = "/tmp/jupiter-autotrade-ready"
-
-func scheduleHealth() error {
-	if _, err := os.Stat(scheduleReadyFile); err != nil {
-		return errors.New("scheduled Jupiter trading is not ready")
-	}
-	return nil
-}
-
 func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, report alertReporter) error {
-	if err := os.Remove(scheduleReadyFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return errors.New("cannot clear scheduled Jupiter readiness")
-	}
-	closeHealth, err := startHealth(getenv, accountDSN, executionDSN)
+	var ready atomic.Bool
+	closeHealth, err := startHealth(getenv, accountDSN, executionDSN, ready.Load)
 	if err != nil {
-		slog.Error("scheduled Jupiter health endpoint unavailable", "error", err)
-	} else {
-		defer closeHealth()
+		return err
 	}
+	defer closeHealth()
+	defer ready.Store(false)
 	reconcileCtx, stopReconcile := context.WithCancel(ctx)
 	var reconciliation sync.WaitGroup
 	defer func() {
@@ -62,9 +50,6 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 		}
 		slog.Error("scheduled Jupiter preflight failed", "error", err)
 		report(ctx, "startup_preflight_failed", alertSlot(time.Now()))
-		if !waitForResearchWindow(ctx) {
-			return nil
-		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -74,10 +59,7 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 	if ctx.Err() != nil {
 		return nil
 	}
-	if err := os.WriteFile(scheduleReadyFile, []byte("ready\n"), 0600); err != nil {
-		return errors.New("cannot publish scheduled Jupiter readiness")
-	}
-	defer func() { _ = os.Remove(scheduleReadyFile) }()
+	ready.Store(true)
 	reconciliation.Go(func() {
 		for reconcileCtx.Err() == nil {
 			err := serveResearchFollowUps(reconcileCtx, getenv, accountDSN)
@@ -109,25 +91,6 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 		return tickOnce(ctx, getenv, accountDSN, executionDSN, false, report)
 	})
 	return nil
-}
-
-func waitForResearchWindow(ctx context.Context) bool {
-	for ctx.Err() == nil {
-		now := time.Now()
-		if jupiter_autotrade.XStocksResearchOpen(now) {
-			return true
-		}
-		next := jupiter_autotrade.NextXStocksResearchRun(now)
-		if next.IsZero() {
-			slog.Error("scheduled Jupiter research calendar coverage ended")
-			<-ctx.Done()
-			return false
-		}
-		if !waitUntil(ctx, next.Add(-jupiter_autotrade.XStocksResearchOffset)) {
-			return false
-		}
-	}
-	return false
 }
 
 func pollApprovedTrades(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, report alertReporter) error {

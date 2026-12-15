@@ -64,27 +64,6 @@ func Follow(ctx context.Context, research ResearchStore, paper FollowStore, req 
 	return follower.run(ctx, research, quotes, nil, now)
 }
 
-// FollowBound applies only an immutable owner-enrolled dispatch. For a new
-// order it verifies local tape membership; a reserved order reuses its bytes.
-func FollowBound(ctx context.Context, research boundResearchStore, paper FollowStore, req Request,
-	quotes QuoteSource, verify BoundQuoteVerifier, now time.Time) (FollowResult, error) {
-	if req.Version != IdentityVersion || !req.validFollow() {
-		return FollowResult{}, ErrInvalid
-	}
-	task, err := research.GetPaperDispatch(ctx, req.JobID)
-	if err != nil {
-		return FollowResult{}, err
-	}
-	follower, body, err := newApplicationFollower(paper, req, now)
-	if err != nil {
-		return FollowResult{}, err
-	}
-	if !follower.matchesDispatch(task, body) {
-		return FollowResult{}, accounts.ErrConflict
-	}
-	return follower.run(ctx, research, quotes, verify, now)
-}
-
 type applicationFollower struct {
 	request      Request
 	paper        FollowStore

@@ -5,7 +5,7 @@ x-go-args: &go-args
 
 x-postgres: &postgres
   image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
-  restart: unless-stopped
+  restart: always
   healthcheck:
     test: [CMD-SHELL, 'PGPASSWORD="$$(cat "$$POSTGRES_PASSWORD_FILE")" psql --no-password -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc "SELECT 1"']
     interval: 2s
@@ -20,7 +20,7 @@ x-jupiter-databases: &jupiter-databases
   TRADINGBOT_JUPITER_SUBMISSION_DATABASE_URL: postgresql://submission@jupiter-submission-db:5432/live_submission?sslmode=disable
 
 x-autotrade-image: &autotrade-image
-  image: tradingbot-prod/jupiter-autotrade:local
+  image: ${TRADINGBOT_PROD_JUPITER_AUTOTRADE_IMAGE:-tradingbot-prod/jupiter-autotrade:local}
   build:
     context: ../services/venue-quotes
     target: jupiter-autotrade
@@ -74,7 +74,7 @@ services:
       retries: 20
     networks: [jobs-store, workers, reservation-store, submission-store, jupiter-egress]
     read_only: true
-    restart: unless-stopped
+    restart: always
 
   research-worker:
     image: tradingbot-prod/research:local
@@ -108,7 +108,7 @@ services:
     read_only: true
     tmpfs: [/tmp]
     init: true
-    restart: unless-stopped
+    restart: always
 
   jupiter-reservation-db:
     <<: *postgres
@@ -193,7 +193,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    restart: unless-stopped
+    restart: always
 
   jupiter-autotrade:
     <<: *autotrade-image
@@ -255,7 +255,7 @@ services:
           create_host_path: false
     tmpfs: [/tmp]
     stop_grace_period: 13m
-    restart: unless-stopped
+    restart: always
 
 secrets:
   research_db_password:

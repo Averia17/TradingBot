@@ -15,15 +15,16 @@ import (
 )
 
 type settings struct {
-	SchemaVersion         string        `json:"schema_version"`
-	Owner                 string        `json:"owner"`
-	ResearchURL           string        `json:"research_url"`
-	ArchiveRoot           string        `json:"archive_root"`
-	MarketInputRef        string        `json:"market_input_ref"`
-	Identity              assetIdentity `json:"identity"`
-	ResearchPolicyVersion string        `json:"research_policy_version"`
-	LegacyMaxPositionPct  string        `json:"research_max_position_pct,omitempty"` // Accepted for existing settings files.
-	MaxArchiveAge         string        `json:"max_archive_age"`
+	SchemaVersion         string                               `json:"schema_version"`
+	Owner                 string                               `json:"owner"`
+	ResearchURL           string                               `json:"research_url"`
+	ArchiveRoot           string                               `json:"archive_root"`
+	MarketInputRef        string                               `json:"market_input_ref"`
+	ResearchRegistry      *jupiter_autotrade.ResearchReference `json:"research_identity_registry,omitempty"`
+	Identity              assetIdentity                        `json:"identity"`
+	ResearchPolicyVersion string                               `json:"research_policy_version"`
+	LegacyMaxPositionPct  string                               `json:"research_max_position_pct,omitempty"` // Accepted for existing settings files.
+	MaxArchiveAge         string                               `json:"max_archive_age"`
 	Signer                struct {
 		Backend      string `json:"backend,omitempty"`
 		Address      string `json:"address"`
@@ -99,8 +100,12 @@ func readConfig(path, owner string) (settings, error) {
 	}
 	seen := make(map[string]bool, len(config.Assets))
 	for _, asset := range config.Assets {
+		registry := jupiter_autotrade.ResearchReference{Ref: asset.Identity.Ref, SHA256: asset.Identity.SHA256}
+		if config.ResearchRegistry != nil {
+			registry = *config.ResearchRegistry
+		}
 		research := jupiter_autotrade.ResearchConfig{
-			IdentityRegistry: jupiter_autotrade.ResearchReference{Ref: asset.Identity.Ref, SHA256: asset.Identity.SHA256},
+			IdentityRegistry: registry,
 			ArchiveRoot:      config.ArchiveRoot, SecurityID: asset.Identity.Security, InstrumentID: asset.Identity.Holding,
 			PolicyVersion: config.ResearchPolicyVersion, MaxPositionPct: "1",
 			MaxMarkAge: 15 * time.Second, MaxArchiveAge: archiveAge,

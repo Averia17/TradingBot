@@ -30,8 +30,8 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string, m
 			return c.handleResearchCommand(ctx, args, messageID)
 		}
 	case "/research_report":
-		if c.research != nil && len(args) == 0 {
-			return c.sendResearch(ctx, 0)
+		if c.research != nil {
+			return c.handleResearchReportCommand(ctx, args)
 		}
 	case "/papers":
 		if c.refreshEnabled() {
@@ -61,12 +61,12 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string, m
 
 func (c *PortfolioCommands) handleResearchCommand(ctx context.Context, args []string, messageID int64) error {
 	switch {
-	case len(args) == 1 && args[0] == "report":
-		return c.sendResearch(ctx, 0)
+	case len(args) > 0 && args[0] == "report":
+		return c.handleResearchReportCommand(ctx, args[1:])
 	case len(args) != 0:
 		return c.telegram.Send(ctx, c.researchHelp())
 	case !c.refreshEnabled():
-		return c.sendResearch(ctx, 0)
+		return c.sendResearch(ctx, 0, "")
 	case messageID <= 0:
 		return errors.New("Telegram research request has no message identifier")
 	default:
@@ -74,12 +74,26 @@ func (c *PortfolioCommands) handleResearchCommand(ctx context.Context, args []st
 	}
 }
 
+func (c *PortfolioCommands) handleResearchReportCommand(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return c.sendResearch(ctx, 0, "")
+	}
+	if len(args) == 1 {
+		symbol := strings.ToUpper(args[0])
+		if watchlistTicker.MatchString(symbol) {
+			return c.sendResearch(ctx, 0, symbol)
+		}
+	}
+	return c.telegram.Send(ctx, "Укажите один тикер, например /research_report NVDA. Для сводки отправьте /research_report.")
+}
+
 func (c *PortfolioCommands) researchHelp() string {
-	const report = "/research report — сохранённый отчёт TradingAgents (также /research_report)"
+	const report = "/research_report — сохранённый отчёт TradingAgents (также /research report)\n" +
+		"/research_report ТИКЕР — результат по одной бумаге из сохранённого отчёта"
 	if c.refreshEnabled() {
 		return "/research — запустить анализ TradingAgents\n" + report
 	}
-	return "/research — сохранённый отчёт TradingAgents (также /research report и /research_report)"
+	return report + "\n/research — открыть сохранённый отчёт"
 }
 
 func (c *PortfolioCommands) sendCommandReference(ctx context.Context, messageID int64) error {

@@ -198,14 +198,6 @@ func (s *Store) valuation(ctx context.Context, row Valuation) error {
 	return nil
 }
 
-func (s *Store) Report(ctx context.Context, accountID string, policy Policy, period string) (Report, error) {
-	input, err := s.loadReport(ctx, accountID, policy.BenchmarkID)
-	if err != nil {
-		return Report{}, err
-	}
-	return buildReport(input, policy, period)
-}
-
 func (s *Store) loadReport(ctx context.Context, accountID, benchmarkID string) (reportInput, error) {
 	input := reportInput{accountID: accountID}
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {

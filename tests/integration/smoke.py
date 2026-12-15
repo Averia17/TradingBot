@@ -277,14 +277,12 @@ def main():
         canonical_paper = {
             "research-worker", "research-paper-entry", "trading-api-paper-orders-identity",
         }
-        paper_processes = canonical_paper | {"research-paper-review", "trading-api-paper-quote-pin"}
+        paper_processes = canonical_paper | {"research-paper-review"}
         profiles = {
             "research": {"research-worker"},
             "paper": canonical_paper,
             "paper-entry": {"research-paper-entry"},
             "paper-review-cycles": {"research-paper-review"},
-            "paper-identity": {"trading-api-paper-orders-identity"},
-            "paper-quote": {"trading-api-paper-quote-pin"},
         }
         all_services = compose("--profile", "*", "config", "--services", capture=True).splitlines()
         checked(
@@ -292,7 +290,11 @@ def main():
             "Compose must expose exactly one research worker",
         )
         declared_profiles = set(compose("config", "--profiles", capture=True).splitlines())
-        checked("paper-legacy" not in declared_profiles, "legacy paper profile is still active")
+        checked(
+            declared_profiles.isdisjoint({"paper-legacy", "paper-identity", "paper-quote"})
+            and "trading-api-paper-quote-pin" not in all_services,
+            "legacy paper Compose entry points are still active",
+        )
         checked(
             "paper-notifications" not in declared_profiles and "trade-events-postgres" not in all_services,
             "queued paper fill relay is still in the Compose model",

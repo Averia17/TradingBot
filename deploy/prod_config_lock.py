@@ -13,6 +13,7 @@ from pathlib import Path
 
 
 COMPOSE_FILE = Path(__file__).resolve().with_name("compose.prod.yaml")
+OPERATIONS_FILE = COMPOSE_FILE.with_name("operations.prod.compose.yaml")
 PROD_PROJECT = "tradingbot-prod"
 SCHEMA_VERSION = "1"
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -56,11 +57,14 @@ def docker_endpoint(environment):
     return endpoint
 
 
-def render_compose(env_file, environment):
+def render_compose(env_file, environment, operations=False):
     command = [
         "compose", "--project-name", PROD_PROJECT, "--env-file", str(env_file),
-        "--file", str(COMPOSE_FILE), "--profile", "live", "config", "--format", "json",
+        "--file", str(COMPOSE_FILE),
     ]
+    if operations:
+        command.extend(("--file", str(OPERATIONS_FILE)))
+    command.extend(("--profile", "live", "config", "--format", "json"))
     model = json.loads(capture_docker(command, environment))
     # Compose removes service env_file paths from the fully expanded model.
     sources = json.loads(capture_docker([*command, "--no-env-resolution"], environment))
@@ -140,27 +144,32 @@ def model_inputs(model):
     return inputs
 
 
-def input_digest(env_file):
+def input_digest(env_file, operations=False):
     environment = compose_environment()
     env_file = env_file.absolute()
     dotenv = path_input(env_file)
     compose = path_input(COMPOSE_FILE)
+    overlay = path_input(OPERATIONS_FILE) if operations else None
     endpoint = docker_endpoint(environment)
-    model = render_compose(env_file, environment)
+    model = render_compose(env_file, environment, operations)
     inputs = model_inputs(model)
-    if path_input(env_file) != dotenv or path_input(COMPOSE_FILE) != compose:
+    if (path_input(env_file) != dotenv or path_input(COMPOSE_FILE) != compose
+            or (operations and path_input(OPERATIONS_FILE) != overlay)):
         raise LockError("production Compose sources changed while they were being checked")
-    return hashlib.sha256(canonical({
+    locked_inputs = {
         "docker_endpoint": endpoint,
         "dotenv": dotenv,
         "compose_file": compose,
         "compose_model": model,
         "mounted_inputs": inputs,
-    })).hexdigest()
+    }
+    if operations:
+        locked_inputs["operations_compose_file"] = overlay
+    return hashlib.sha256(canonical(locked_inputs)).hexdigest()
 
 
-def make_lock(env_file, destination):
-    manifest = canonical({"schema_version": SCHEMA_VERSION, "inputs_sha256": input_digest(env_file)})
+def make_lock(env_file, destination, operations=False):
+    manifest = canonical({"schema_version": SCHEMA_VERSION, "inputs_sha256": input_digest(env_file, operations)})
     if destination.exists():
         raise LockError("production configuration lock output must be a new file")
     descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -172,7 +181,7 @@ def make_lock(env_file, destination):
     print(hashlib.sha256(manifest).hexdigest())
 
 
-def verify_lock(env_file, manifest_path, expected):
+def verify_lock(env_file, manifest_path, expected, operations=False):
     expected = expected.lower()
     if not SHA256.fullmatch(expected):
         raise LockError("production configuration lock requires an external SHA-256 pin")
@@ -187,7 +196,7 @@ def verify_lock(env_file, manifest_path, expected):
         raise LockError("invalid production configuration lock schema")
     if not isinstance(manifest["inputs_sha256"], str) or not SHA256.fullmatch(manifest["inputs_sha256"]) or canonical(manifest) != raw:
         raise LockError("invalid production configuration lock encoding")
-    if not hmac.compare_digest(manifest["inputs_sha256"], input_digest(env_file)):
+    if not hmac.compare_digest(manifest["inputs_sha256"], input_digest(env_file, operations)):
         raise LockError("production configuration inputs changed after approval")
 
 
@@ -201,12 +210,14 @@ def main():
     verify.add_argument("--env-file", required=True, type=Path)
     verify.add_argument("--lock", required=True, type=Path)
     verify.add_argument("--expected-sha256", required=True)
+    for action in (make, verify):
+        action.add_argument("--operations", action="store_true", help="include the production operations Compose overlay")
     args = parser.parse_args()
     try:
         if args.action == "make":
-            make_lock(args.env_file, args.out)
+            make_lock(args.env_file, args.out, args.operations)
         else:
-            verify_lock(args.env_file, args.lock, args.expected_sha256)
+            verify_lock(args.env_file, args.lock, args.expected_sha256, args.operations)
     except LockError as error:
         print(error, file=sys.stderr)
         return 1

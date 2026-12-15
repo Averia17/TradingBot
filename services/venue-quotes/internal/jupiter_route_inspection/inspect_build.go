@@ -18,16 +18,23 @@ import (
 )
 
 func Run(ctx context.Context, args []string, getenv func(string) string, output io.Writer) error {
+	slippage := uint16(jupiter.LiveSlippageLimitBPS)
+	if len(args) > 0 && args[0] == "--exact-price" {
+		slippage, args = 0, args[1:]
+	}
 	if len(args) == 2 {
-		return inspectBuildRoute(ctx, getenv, args[0], args[1], solana_balance.XStockNVDAMint, jupiter.BuildRoute{}, output)
+		return inspectBuildRoute(ctx, getenv, args[0], args[1], solana_balance.XStockNVDAMint, jupiter.BuildRoute{}, slippage, output)
 	}
 	if len(args) < 4 || len(args) > 6 {
-		return errors.New("usage: jupiter-autotrade --inspect-build-route BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool]")
+		return errors.New("usage: jupiter-autotrade --inspect-build-route [--exact-price] BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool|fluxbeam]")
 	}
 	route := jupiter.BuildRoute{Pool: args[3]}
-	if args[len(args)-1] == string(jupiter.OrcaWhirlpoolVenue) && len(args) > 4 {
-		route.Venue = jupiter.OrcaWhirlpoolVenue
+	if venue := jupiter.BuildVenue(args[len(args)-1]); len(args) > 4 && venue.Supported() && venue != "" {
+		route.Venue = venue
 		args = args[:len(args)-1]
+	}
+	if route.Venue == jupiter.FluxBeamVenue && slippage != 0 {
+		return errors.New("FluxBeam inspection requires --exact-price")
 	}
 	if len(args) > 5 {
 		return errors.New("unsupported Jupiter Build venue")
@@ -39,10 +46,10 @@ func Run(ctx context.Context, args []string, getenv func(string) string, output 
 		}
 		route.MaxAccounts = uint8(maxAccounts)
 	}
-	return inspectBuildRoute(ctx, getenv, args[0], args[1], args[2], route, output)
+	return inspectBuildRoute(ctx, getenv, args[0], args[1], args[2], route, slippage, output)
 }
 
-func inspectBuildRoute(ctx context.Context, getenv func(string) string, side, amount, mint string, route jupiter.BuildRoute, output io.Writer) error {
+func inspectBuildRoute(ctx context.Context, getenv func(string) string, side, amount, mint string, route jupiter.BuildRoute, slippage uint16, output io.Writer) error {
 	if _, ok := quotes.PositiveAmount(amount); !ok || (side != "BUY" && side != "SELL") {
 		return errors.New("inspection requires BUY or SELL and a positive raw amount")
 	}
@@ -77,7 +84,7 @@ func inspectBuildRoute(ctx context.Context, getenv func(string) string, side, am
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	prepared, err := market.PrepareSwap(ctx, owner, jupiter.SwapRequest{
-		Side: side, AssetMint: mint, InAmount: amount, MinOutAmount: "1", SlippageBPS: jupiter.LiveSlippageLimitBPS,
+		Side: side, AssetMint: mint, InAmount: amount, MinOutAmount: "1", SlippageBPS: slippage,
 	})
 	if err != nil {
 		return fmt.Errorf("prepare unsigned direct swap: %w", err)

@@ -6,13 +6,11 @@ import json
 import os
 import subprocess
 import sys
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from tradingbot.adapters.tradingagents import UpstreamCompatibilityError
-from tradingbot.adapters.tradingagents_cli import TradingAgentsCLIError
 from tradingbot.contracts import DecisionBatch, PortfolioSnapshot
 from tradingbot.upstream import UpstreamError
 
@@ -34,24 +32,6 @@ def save_run(output: Path, batch, reports, book, metadata) -> None:
     write_json(output / "reports.json", reports)
     write_json(output / "intents.json", batch.model_dump(mode="json"))
     write_json(output / "metadata.json", metadata)
-
-
-def _upstream_report(args) -> None:
-    from tradingbot.adapters.tradingagents_cli import run_report
-
-    args.output.mkdir(parents=True, exist_ok=False)
-    pending = args.output / ".report.json.tmp"
-    destination = args.output / "report.json"
-    try:
-        report = run_report(args.binary, model=args.model, prompt=args.prompt)
-        write_json(pending, report)
-        pending.replace(destination)
-    except BaseException:
-        with suppress(OSError):
-            pending.unlink(missing_ok=True)
-            args.output.rmdir()
-        raise
-    print(json.dumps({"report": str(destination.resolve())}))
 
 
 def analyze(args):
@@ -212,7 +192,7 @@ def main(argv=None) -> int:
     schema = commands.add_parser("schema", help="Export the exact research JSON contract")
     schema.add_argument("--output", type=Path, required=True)
     schema.add_argument(
-        "--document", choices=("decision-batch", "llm-usage", "perp-screen", "short-signal"),
+        "--document", choices=("decision-batch", "llm-usage", "short-signal"),
         default="decision-batch",
     )
     commands.add_parser("doctor", help="Verify the pinned worker without credentials")
@@ -283,19 +263,6 @@ def main(argv=None) -> int:
     prepared.add_argument("--symbols", nargs="+", required=True)
     prepared.add_argument("--source", action="append", nargs=2, required=True, metavar=("PATH", "SHA256"))
     prepared.add_argument("--output", type=Path, required=True)
-    capture = commands.add_parser(
-        "capture-market", help="Capture a normalized HTTPS equity feed for scheduled research"
-    )
-    capture.add_argument("--archive-root", type=Path, required=True)
-    capture.add_argument("--output", required=True, help="New directory relative to the archive root")
-    capture.add_argument("--url", required=True, help="Owner-approved HTTPS normalized market source")
-    capture.add_argument("--provider", required=True, help="Source name in the pinned registry")
-    capture.add_argument("--security-id", action="append", required=True)
-    capture.add_argument("--identity-registry-ref", required=True)
-    capture.add_argument("--identity-registry-sha256", required=True)
-    capture.add_argument("--max-bar-age-seconds", type=int, required=True)
-    capture.add_argument("--manifest-ref", help="Optional existing local PIT capture manifest")
-    capture.add_argument("--manifest-sha256")
     real = commands.add_parser(
         "analyze", help="Run actual TradingAgents; requires provider API credentials"
     )
@@ -308,21 +275,6 @@ def main(argv=None) -> int:
     real.add_argument("--max-calls", type=int, help="Optional ceiling for an experiment")
     real.add_argument("--output", type=Path, required=True)
     real.add_argument("--usage-output", type=Path, help="Write local model-callback evidence")
-    upstream_report = commands.add_parser(
-        "upstream-report", help="Run the pinned TradingAgents CLI for a standalone research report"
-    )
-    upstream_report.add_argument("--binary", type=Path, required=True)
-    upstream_report.add_argument("--model", required=True, metavar="PROVIDER/MODEL")
-    upstream_report.add_argument("--prompt", required=True)
-    upstream_report.add_argument("--output", type=Path, required=True)
-    perp = commands.add_parser("perp-research", help="Select a perpetual entry for research")
-    perp.add_argument("--study", type=Path, required=True)
-    perp.add_argument("--screen-binary", type=Path, required=True)
-    perp.add_argument("--config", type=Path)
-    perp.add_argument(
-        "--max-calls", type=int, choices=range(1, 65), metavar="1-64", help="Optional ceiling for an experiment"
-    )
-    perp.add_argument("--usage-output", type=Path)
     equity = commands.add_parser("equity-theses", help="Forecast underlying equities for route research")
     equity.add_argument("--route-binary", type=Path, required=True)
     equity.add_argument("--study", type=Path, required=True)
@@ -342,11 +294,7 @@ def main(argv=None) -> int:
         if args.command == "schema":
             from tradingbot.llm_usage import LLMUsageReport
 
-            if args.document == "perp-screen":
-                from tradingbot.perp_research import PerpScreen
-
-                document = PerpScreen
-            elif args.document == "short-signal":
+            if args.document == "short-signal":
                 from tradingbot.equity_thesis import ShortSignal
 
                 document = ShortSignal
@@ -377,16 +325,10 @@ def main(argv=None) -> int:
             components["tradingagents"] = adapter["version"]
             components["tradingagents_adapter"] = adapter
             print(json.dumps(components, indent=2))
-        elif args.command == "perp-research":
-            from tradingbot.perp_research import run_perp_research
-
-            print(json.dumps(run_perp_research(args), indent=2, ensure_ascii=True))
         elif args.command == "equity-theses":
             from tradingbot.equity_thesis import run_equity_theses
 
             print(json.dumps(run_equity_theses(args), indent=2))
-        elif args.command == "upstream-report":
-            _upstream_report(args)
         elif args.command == "provider-login":
             return _provider_login()
         elif args.command == "worker":
@@ -412,10 +354,6 @@ def main(argv=None) -> int:
             from tradingbot.prepare_identity_review import prepare_from_args
 
             print(json.dumps(prepare_from_args(args), separators=(",", ":")))
-        elif args.command == "capture-market":
-            from tradingbot.capture_market_archive import capture_from_args
-
-            print(json.dumps(capture_from_args(args), separators=(",", ":")))
         elif args.command == "prepare-research":
             from tradingbot.prepare_research import prepare
 
@@ -437,9 +375,6 @@ def main(argv=None) -> int:
             print(f"Artifacts: {args.output.resolve()}", file=sys.stderr)
     except (UpstreamCompatibilityError, UpstreamError) as exc:
         print(f"Upstream compatibility check failed: {exc}", file=sys.stderr)
-        return 2
-    except TradingAgentsCLIError as exc:
-        print(f"TradingAgents report failed: {exc}", file=sys.stderr)
         return 2
     except WalletPortfolioError as exc:
         print(f"Research run failed: {exc}.", file=sys.stderr)

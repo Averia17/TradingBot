@@ -227,7 +227,7 @@ services:
       - *paper-scheduler-archive
 
   trading-api-paper-orders-identity:
-    profiles: [paper, paper-identity]
+    profiles: [paper]
     image: ${TRADINGBOT_CONTROL_IMAGE:-tradingbot-trading-api:local}
     entrypoint: [/usr/local/bin/paper]
     command: [orders, --account, '${TRADINGBOT_PAPER_ACCOUNT_ID:-}', --policy, /paper-config/policy.json, --archive-root, /archive, --select-quote-from-tape, --poll-interval, 5s]
@@ -254,43 +254,6 @@ services:
         source: ${TRADINGBOT_PAPER_ARCHIVE_DIR:-./paper-archive}
         target: /archive
         read_only: true
-        bind:
-          create_host_path: false
-
-  trading-api-paper-quote-pin:
-    profiles: [paper-quote]
-    image: ${TRADINGBOT_CONTROL_IMAGE:-tradingbot-trading-api:local}
-    entrypoint: [/usr/local/bin/paper-quote-pin]
-    command:
-      - --account
-      - '${TRADINGBOT_PAPER_ACCOUNT_ID:-}'
-      - --tape
-      - /paper-config/quote-tape.json
-      - --sha256
-      - '${TRADINGBOT_PAPER_QUOTE_TAPE_SHA256:-}'
-      - --quote-root
-      - /quotes
-      - --poll-interval
-      - 2s
-    environment:
-      TRADINGBOT_TRADING_API_URL: http://trading-api:8080
-      TRADINGBOT_PAPER_INTERNAL_TOKEN_FILE: /run/tradingbot/internal/token
-    depends_on:
-      trading-api:
-        condition: service_healthy
-    networks: [paper-api]
-    read_only: true
-    volumes:
-      - *paper-token-mount
-      - type: bind
-        source: ${TRADINGBOT_PAPER_CONFIG_DIR:-./paper-config}
-        target: /paper-config
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${TRADINGBOT_PAPER_QUOTES_DIR:-./paper-quotes}
-        target: /quotes
         bind:
           create_host_path: false
 

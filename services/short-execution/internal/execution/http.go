@@ -29,11 +29,7 @@ var (
 	ErrVenueDelegation = errors.New("Hyperliquid requires an active API wallet grant from the configured owner")
 )
 
-func Handler(enabled bool, token string, adapter Adapter, store *journal.Store) (http.Handler, error) {
-	return HandlerWithAlerts(enabled, token, adapter, store, nil)
-}
-
-func HandlerWithAlerts(enabled bool, token string, adapter Adapter, store *journal.Store,
+func Handler(enabled bool, token string, adapter Adapter, store *journal.Store,
 	report func(context.Context, string, string),
 ) (http.Handler, error) {
 	if enabled && (len(token) < 32 || adapter == nil || store == nil) {

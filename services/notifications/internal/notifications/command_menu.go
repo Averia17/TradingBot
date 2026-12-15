@@ -22,7 +22,7 @@ type menuItem struct {
 func (c *PortfolioCommands) menuItems() []menuItem {
 	items := make([]menuItem, 0, 5)
 	if c.research != nil {
-		items = append(items, menuItem{telegramCommand{"research_report", "Последний отчёт TradingAgents"}, researchOpenButton()})
+		items = append(items, menuItem{telegramCommand{"research_report", "Последний отчёт TradingAgents, можно указать тикер"}, researchOpenButton()})
 	}
 	if c.health != nil {
 		items = append(items, menuItem{telegramCommand{"health", "Проверить состояние системы"},

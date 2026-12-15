@@ -25,6 +25,7 @@ const (
 )
 
 type portfolioResearchStore interface {
+	portfolioResearchHistory
 	ReadPortfolioResearch(context.Context, string, string, []jobs.ReportTarget) (jobs.PortfolioResearch, error)
 	PortfolioWatchlist(context.Context, string) (jobs.Watchlist, error)
 }
@@ -42,8 +43,9 @@ type portfolioResearchReport struct {
 }
 
 type researchSection struct {
-	Title string `json:"title"`
-	Text  string `json:"text"`
+	Title      string              `json:"title"`
+	Text       string              `json:"text"`
+	PriceChart *researchPriceChart `json:"price_chart,omitempty"`
 }
 
 // NewPortfolioResearchHandler exposes only the configured PAPER account and
@@ -73,7 +75,7 @@ func NewPortfolioResearchHandler(accountID, registrySHA, archiveRoot string, sto
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		if err := servePortfolioResearch(ctx, w, accountID, registrySHA, archiveRoot, store, ledger); err != nil {
+		if err := servePortfolioResearch(ctx, w, accountID, registrySHA, archiveRoot, store, ledger, requestedReportViews(r.Header)); err != nil {
 			slog.Warn("portfolio research report unavailable", "error", err)
 			writeError(w, http.StatusServiceUnavailable, "report_unavailable")
 		}
@@ -107,7 +109,7 @@ func ParsePortfolioResearchWatchlist(watchlist string) ([]jobs.WatchSecurity, er
 }
 
 func servePortfolioResearch(ctx context.Context, w http.ResponseWriter, accountID, registrySHA, archiveRoot string,
-	store portfolioResearchStore, ledger reportAccountReader) error {
+	store portfolioResearchStore, ledger reportAccountReader, views portfolioReportViews) error {
 	watch, err := store.PortfolioWatchlist(ctx, accountID)
 	if err != nil {
 		return err
@@ -146,7 +148,8 @@ func servePortfolioResearch(ctx context.Context, w http.ResponseWriter, accountI
 		if !CheckArchivedIdentityRequest(refresh.Job, registrySHA) {
 			return errors.New("archived refresh identity mismatch")
 		}
-		report, err = renderPortfolioRefresh(refresh.Job, refresh.Result, refresh.MarketAsOf, archiveRoot)
+		views.loadPrevious(ctx, store, accountID, registrySHA, refresh.Job.ID)
+		report, err = renderPortfolioRefresh(refresh.Job, refresh.Result, refresh.MarketAsOf, archiveRoot, views)
 		if err != nil {
 			return err
 		}
@@ -154,7 +157,8 @@ func servePortfolioResearch(ctx context.Context, w http.ResponseWriter, accountI
 			return errors.New("archived refresh report snapshot mismatch")
 		}
 	} else {
-		report, err = buildPortfolioResearchReport(account, registrySHA, archiveRoot, targets, saved, latest)
+		views.loadPrevious(ctx, store, accountID, registrySHA, saved.Latest.Job.ID)
+		report, err = buildPortfolioResearchReport(account, registrySHA, archiveRoot, targets, saved, latest, views)
 		if err != nil {
 			return err
 		}
@@ -231,7 +235,7 @@ func parseArchivedPortfolioResearch(accountID, registrySHA string, receipt *jobs
 }
 
 func buildPortfolioResearchReport(account accounts.Account, registrySHA, archiveRoot string, targets []jobs.ReportTarget,
-	saved jobs.PortfolioResearch, latest archivedPortfolioResearch) (portfolioResearchReport, error) {
+	saved jobs.PortfolioResearch, latest archivedPortfolioResearch, views portfolioReportViews) (portfolioResearchReport, error) {
 	sections := make([]researchSection, 3, 3+4*len(targets))
 	var overview strings.Builder
 	fmt.Fprintf(&overview, "Версия счёта %d\nКэш %s USD, в резерве %s USD\n", account.Version, account.CashUSD, account.ReservedCashUSD)
@@ -268,7 +272,7 @@ func buildPortfolioResearchReport(account accounts.Account, registrySHA, archive
 		fmt.Fprintf(&overview, "%s — %s, данные на %s\n", label, symbol, archive.checkedBatch.AsOf.UTC().Format(time.RFC3339))
 		key := [2]string{receipt.Job.ID, symbol}
 		if !added[key] {
-			sections = append(sections, archive.securitySections(symbol)...)
+			sections = append(sections, archive.securitySections(symbol, views)...)
 			added[key] = true
 		}
 	}
@@ -276,6 +280,9 @@ func buildPortfolioResearchReport(account accounts.Account, registrySHA, archive
 		readArchivedBrief(archiveRoot, saved.Latest.Job.ID, saved.Latest.Result.Payload))
 	sections[1] = researchSection{Title: "Портфель PAPER", Text: strings.TrimSpace(overview.String())}
 	sections[2] = latest.portfolioSection()
+	if views.details {
+		sections = append(sections, views.changesSection(latest.resultDocument))
+	}
 	asOf := latest.checkedBatch.AsOf.UTC()
 	return portfolioResearchReport{SchemaVersion: portfolioReportVersion, Status: "ready", AsOf: &asOf, Sections: sections}, nil
 }
@@ -326,8 +333,8 @@ func (a archivedPortfolioResearch) portfolioSection() researchSection {
 	return researchSection{Title: "Последний портфельный анализ", Text: strings.TrimSpace(summary.String())}
 }
 
-func (a archivedPortfolioResearch) securitySections(symbol string) []researchSection {
-	sections := make([]researchSection, 0, 4)
+func (a archivedPortfolioResearch) securitySections(symbol string, views portfolioReportViews) []researchSection {
+	sections := make([]researchSection, 0, 6)
 	for _, intent := range a.checkedBatch.Intents {
 		if intent.Symbol != symbol {
 			continue
@@ -342,18 +349,27 @@ func (a archivedPortfolioResearch) securitySections(symbol string) []researchSec
 			fmt.Fprintf(&details, "Прогноз модели %g%%\n", *intent.Expected)
 		}
 		details.WriteString(earningsReportLine(a.Reports[symbol]["market_report"], a.checkedBatch.AsOf))
-		fmt.Fprintf(&details, "\nТезис\n• %s\n\nУсловия отмены тезиса\n• %s",
-			strings.Join(intent.Thesis, "\n• "), strings.Join(intent.Invalidation, "\n• "))
+		fmt.Fprintf(&details, "\nТезис\n• %s", strings.Join(intent.Thesis, "\n• "))
+		if !views.details {
+			fmt.Fprintf(&details, "\n\nУсловия отмены тезиса\n• %s", strings.Join(intent.Invalidation, "\n• "))
+		}
 		sections = append(sections, researchSection{Title: symbol + " • Решение TradingAgents", Text: details.String()})
+		if views.details {
+			sections = append(sections, researchReviewSection(intent))
+		}
+		if views.sources {
+			sections = append(sections, a.decisionSources(intent))
+		}
 		break
 	}
-	for _, section := range []struct{ field, title string }{
-		{"market_report", "Рынок"},
-		{"fundamentals_report", "Фундаментальные данные"},
-		{"news_report", "Новости"},
-	} {
-		text := "Архивные данные на " + a.checkedBatch.AsOf.UTC().Format(time.RFC3339) + "\n\n" + a.Reports[symbol][section.field]
-		sections = append(sections, researchSection{Title: symbol + " • " + section.title, Text: text})
+	for _, section := range researchEvidenceSections {
+		raw := a.Reports[symbol][section.field]
+		item := researchSection{Title: symbol + " • " + section.title,
+			Text: "Архивные данные на " + a.checkedBatch.AsOf.UTC().Format(time.RFC3339) + "\n\n" + raw}
+		if views.charts && section.field == "market_report" {
+			item.PriceChart = archivedPriceChart(raw, symbol, a.checkedBatch.AsOf, a.completedAt)
+		}
+		sections = append(sections, item)
 	}
 	return sections
 }

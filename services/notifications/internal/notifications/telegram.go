@@ -108,6 +108,10 @@ func (t *Telegram) trySendMessage(ctx context.Context, payload []byte) (time.Dur
 		return 0, err
 	}
 	defer resp.Body.Close()
+	return t.confirmMessageDelivery(resp)
+}
+
+func (t *Telegram) confirmMessageDelivery(resp *http.Response) (time.Duration, error) {
 	body, err := readBoundedBody(resp.Body, maxTelegramResponse)
 	if err != nil {
 		return 0, fmt.Errorf("Telegram response could not be read (HTTP %d)", resp.StatusCode)
@@ -188,11 +192,15 @@ func (t *Telegram) commandRequest(ctx context.Context, method string, value any,
 }
 
 func (t *Telegram) post(ctx context.Context, method string, payload []byte) (*http.Response, error) {
+	return t.postWithContentType(ctx, method, "application/json", payload)
+}
+
+func (t *Telegram) postWithContentType(ctx context.Context, method, contentType string, payload []byte) (*http.Response, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, t.botURL+"/"+method, bytes.NewReader(payload))
 	if err != nil {
 		return nil, errors.New("cannot build Telegram request")
 	}
-	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Content-Type", contentType)
 	response, err := t.client.Do(request)
 	if err != nil {
 		if ctx.Err() != nil {

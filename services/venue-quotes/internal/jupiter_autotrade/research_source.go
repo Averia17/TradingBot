@@ -63,6 +63,7 @@ type ResearchDecision struct {
 	MaxHours          int           `json:"max_hours"`
 	BuyUSDC           uint64        `json:"buy_usdc_raw,omitempty,string"`
 	Confidence        string        `json:"confidence,omitempty"`
+	RouteUnavailable  bool          `json:"route_unavailable,omitempty"`
 	Summary           string        `json:"-"`
 	Invalidation      []string      `json:"-"`
 	FollowUp          *FollowUpPlan `json:"-"`

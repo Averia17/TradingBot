@@ -13,7 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -22,15 +22,23 @@ import (
 )
 
 const (
-	researchOpenCallback = "research:open"
-	researchBriefTitle   = "Краткий анализ"
-	maxResearchResponse  = 8 << 20
-	maxResearchSections  = 123
-	maxResearchTitle     = 100
-	researchPageSize     = 3500 // UTF-16 units with room for the Telegram page heading.
+	researchOpenCallback  = "research:open"
+	researchChartsHeader  = "X-TradingBot-Research-Charts"
+	researchViewsHeader   = "X-TradingBot-Research-Views"
+	researchSourcesHeader = "X-TradingBot-Research-Sources"
+	researchBriefTitle    = "Краткий анализ"
+	researchChangesTitle  = "Что изменилось"
+	researchSourcesTitle  = "Источники решения"
+	maxResearchResponse   = 8 << 20
+	maxResearchSections   = 184 // Four portfolio sections and up to six sections for each of 30 papers.
+	maxResearchTitle      = 100
+	researchPageSize      = 3500 // UTF-16 units with room for the Telegram page heading.
 )
 
-var lowerHexDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
+var (
+	lowerHexDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	researchKey    = regexp.MustCompile(`^[A-Za-z0-9_-]{16}$`)
+)
 
 type researchClient struct {
 	client       *http.Client
@@ -48,15 +56,18 @@ type researchReport struct {
 }
 
 type researchSection struct {
-	Title string `json:"title"`
-	Text  string `json:"text"`
+	Title      string              `json:"title"`
+	Text       string              `json:"text"`
+	PriceChart *researchPriceChart `json:"price_chart"`
 }
 
 type cachedResearch struct {
-	key   string
-	jobID string
-	asOf  *time.Time
-	pages []researchSection
+	key        string
+	asOf       *time.Time
+	pages      []researchSection
+	symbols    []string
+	paperPages map[string][]researchSection
+	charts     map[string]paperPriceHistory
 }
 
 // ConfigureResearch enables archived TradingAgents reports before Run starts.
@@ -86,6 +97,9 @@ func (c *researchClient) fetch(ctx context.Context) (researchReport, string, err
 		return researchReport{}, "", errors.New("cannot build TradingAgents report request")
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set(researchChartsHeader, "1")
+	req.Header.Set(researchViewsHeader, "1")
+	req.Header.Set(researchSourcesHeader, "1")
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return researchReport{}, "", errors.New("TradingAgents report transport failed")
@@ -146,7 +160,7 @@ func researchOpenButton() telegramButton {
 	return telegramButton{Text: "Последний отчёт", CallbackData: researchOpenCallback}
 }
 
-func (c *PortfolioCommands) sendResearch(ctx context.Context, messageID int64) error {
+func (c *PortfolioCommands) sendResearch(ctx context.Context, messageID int64, symbol string) error {
 	report, key, err := c.research.fetch(ctx)
 	if err != nil {
 		slog.Warn("TradingAgents report unavailable", "error", err)
@@ -160,13 +174,26 @@ func (c *PortfolioCommands) sendResearch(ctx context.Context, messageID int64) e
 		}
 		return c.showScreen(ctx, messageID, "Сохранённых отчётов TradingAgents пока нет.", rows)
 	}
-	return c.sendResearchPage(ctx, messageID, 0, c.cacheResearch(report, key, ""))
+	cached := c.cacheResearch(report, key)
+	if symbol == "" {
+		return c.sendResearchPage(ctx, messageID, 0, cached)
+	}
+	index, found := slices.BinarySearch(cached.symbols, symbol)
+	if !found {
+		var rows [][]telegramButton
+		if len(cached.symbols) != 0 {
+			rows = append(rows, []telegramButton{researchPickerButton(cached.key)})
+		}
+		rows = append(rows, []telegramButton{researchOpenButton()})
+		return c.showScreen(ctx, messageID, "В последнем отчёте TradingAgents нет деталей по "+symbol+".", rows)
+	}
+	return c.sendResearchPaper(ctx, messageID, cached, index, 0)
 }
 
 func (c *PortfolioCommands) handleResearchCallback(ctx context.Context, id, data string, messageID int64) error {
 	if data == researchOpenCallback {
 		c.acknowledgeCallback(ctx, id, "Загружаю отчёт…")
-		return c.sendResearch(ctx, messageID)
+		return c.sendResearch(ctx, messageID, "")
 	}
 	if data == researchRefreshCallback && c.refreshEnabled() {
 		c.acknowledgeCallback(ctx, id, "Запрашиваю запуск…")
@@ -179,32 +206,39 @@ func (c *PortfolioCommands) handleResearchCallback(ctx context.Context, id, data
 		c.acknowledgeCallback(ctx, id, "Проверяю статус…")
 		return c.sendResearchJobStatus(ctx, messageID, jobID)
 	}
-	parts := strings.Split(data, ":")
-	if len(parts) != 3 {
-		return c.answerCallback(ctx, id, "Кнопка устарела. Откройте /start.")
-	}
-	page, err := strconv.Atoi(parts[2])
-	if err != nil || page < 0 {
-		return c.answerCallback(ctx, id, "Страница недоступна.")
-	}
-	report := c.findResearch(parts[1])
-	if page >= len(report.pages) {
-		c.acknowledgeCallback(ctx, id, "")
-		return c.showScreen(ctx, messageID, "Эта страница отчёта устарела.", [][]telegramButton{{researchOpenButton()}})
-	}
-	c.acknowledgeCallback(ctx, id, "")
-	return c.sendResearchPage(ctx, messageID, page, report)
+	return c.handleResearchNavigation(ctx, id, data, messageID)
 }
 
-func (c *PortfolioCommands) cacheResearch(report researchReport, key, jobID string) cachedResearch {
+func (c *PortfolioCommands) cacheResearch(report researchReport, key string) cachedResearch {
 	index := 0
-	if jobID != "" {
+	if researchUUID.MatchString(key) {
 		index = 1
 	}
 	c.researchMu.Lock()
 	defer c.researchMu.Unlock()
 	if c.researchReports[index].key != key {
-		c.researchReports[index] = cachedResearch{key: key, jobID: jobID, asOf: report.AsOf, pages: researchPages(report.Sections)}
+		entry := cachedResearch{key: key, asOf: report.AsOf, pages: researchPages(report.Sections),
+			paperPages: make(map[string][]researchSection), charts: make(map[string]paperPriceHistory)}
+		for _, page := range entry.pages {
+			// Both portfolio report renderers use "TICKER • Section" for individual papers.
+			symbol, _, found := strings.Cut(page.Title, " • ")
+			if found && watchlistTicker.MatchString(symbol) {
+				if len(entry.paperPages[symbol]) == 0 {
+					entry.symbols = append(entry.symbols, symbol)
+				}
+				entry.paperPages[symbol] = append(entry.paperPages[symbol], page)
+			}
+		}
+		for _, section := range report.Sections {
+			symbol, label, _ := strings.Cut(section.Title, " • ")
+			if label == "Рынок" && len(entry.paperPages[symbol]) != 0 {
+				if _, seen := entry.charts[symbol]; !seen {
+					entry.charts[symbol] = section.PriceChart.history()
+				}
+			}
+		}
+		slices.Sort(entry.symbols)
+		c.researchReports[index] = entry
 	}
 	return c.researchReports[index]
 }
@@ -224,15 +258,17 @@ func (c *PortfolioCommands) sendResearchPage(ctx context.Context, messageID int6
 	navigation := func(label string, index int) telegramButton {
 		return telegramButton{Text: label, CallbackData: fmt.Sprintf("research:%s:%d", report.key, index)}
 	}
+	content := report.pages[page]
+	showingChanges := content.Title == researchChangesTitle
 	var nav []telegramButton
-	if page > 0 {
+	if page > 0 && (!showingChanges || report.pages[page-1].Title == researchChangesTitle) {
 		label := "← Предыдущая"
 		if report.pages[page-1].Title == researchBriefTitle && report.pages[page].Title != researchBriefTitle {
 			label = "К краткому анализу"
 		}
 		nav = append(nav, navigation(label, page-1))
 	}
-	if page+1 < len(report.pages) {
+	if page+1 < len(report.pages) && (report.pages[page+1].Title == researchChangesTitle) == showingChanges {
 		label := "Следующая →"
 		if report.pages[page].Title == researchBriefTitle && report.pages[page+1].Title != researchBriefTitle {
 			label = "Полный отчёт"
@@ -240,16 +276,36 @@ func (c *PortfolioCommands) sendResearchPage(ctx context.Context, messageID int6
 		nav = append(nav, navigation(label, page+1))
 	}
 	var rows [][]telegramButton
+	if showingChanges {
+		actions := []telegramButton{navigation("К краткому анализу", 0)}
+		if len(report.symbols) != 0 {
+			actions = append(actions, researchPickerButton(report.key))
+		}
+		rows = append(rows, actions)
+	} else {
+		var actions []telegramButton
+		if len(report.symbols) != 0 {
+			actions = append(actions, researchPickerButton(report.key))
+		}
+		if content.Title == researchBriefTitle {
+			index := slices.IndexFunc(report.pages, func(section researchSection) bool { return section.Title == researchChangesTitle })
+			if index >= 0 {
+				actions = append(actions, navigation(researchChangesTitle, index))
+			}
+		}
+		if len(actions) != 0 {
+			rows = append(rows, actions)
+		}
+	}
 	if len(nav) != 0 {
 		rows = append(rows, nav)
 	}
 	heading := "Сохранённый отчёт TradingAgents"
-	if report.jobID == "" {
+	if !researchUUID.MatchString(report.key) {
 		rows = append(rows, []telegramButton{{Text: "Обновить отчёт", CallbackData: researchOpenCallback}})
 	} else {
-		heading = "Анализ TradingAgents завершён"
+		heading = "Анализ TradingAgents завершён\nРекомендации PAPER. По этому отчёту заявки не создаются."
 	}
-	content := report.pages[page]
 	text := fmt.Sprintf("%s\nПоследний портфельный снимок: %s\nСтраница %d из %d\n\n%s\n\n%s",
 		heading, timestamp(report.asOf), page+1, len(report.pages), content.Title, content.Text)
 	return c.showScreen(ctx, messageID, text, rows)
@@ -260,21 +316,27 @@ func researchPages(sections []researchSection) []researchSection {
 	for _, section := range sections {
 		title := cleanResearchText(section.Title)
 		text := cleanResearchText(section.Text)
+		_, label, _ := strings.Cut(title, " • ")
 		start := len(pages)
 		for len(text) > 0 {
 			cut := len(text)
-			units, lineBreak := 0, 0
+			units, lineBreak, blockBreak := 0, 0, 0
 			for index, r := range text {
 				units += utf16.RuneLen(r)
 				if units > researchPageSize {
 					cut = index
-					if lineBreak > 0 {
+					if blockBreak > 0 {
+						cut = blockBreak
+					} else if lineBreak > 0 {
 						cut = lineBreak
 					}
 					break
 				}
 				if r == '\n' && units >= researchPageSize/2 {
 					lineBreak = index + 1
+					if label == researchSourcesTitle && index > 0 && text[index-1] == '\n' {
+						blockBreak = lineBreak
+					}
 				}
 			}
 			if content := strings.TrimSpace(text[:cut]); content != "" {

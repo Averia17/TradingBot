@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "status": "ready",
+  "report_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "as_of": "2026-10-19T20:00:00Z",
+  "sections": [
+    {"title": "Краткий анализ", "text": "NVDA · HOLD\nAAPL · BUY"},
+    {"title": "Снимок PAPER-портфеля", "text": "Общий снимок портфеля"},
+    {"title": "NVDA • Решение TradingAgents", "text": "Тезис по NVDA"},
+    {"title": "NVDA • План пересмотра", "text": "Горизонт пересмотра по модели — 48 ч\n\nУсловия отмены тезиса\n• Закрытие ниже поддержки"},
+    {"title": "NVDA • Источники решения", "text": "NVDA · Новости\n\n• Пресс-релиз эмитента\nОпубликовано 19.10.2026 · nvidia-newsroom\nhttps://news.example.test/releases/nvda"},
+    {"title": "NVDA • Рынок", "text": "Рыночные данные NVDA"},
+    {"title": "NVDA • Фундаментальные данные", "text": "Отчётность NVDA"},
+    {"title": "NVDA • Новости", "text": "Новости по NVDA"},
+    {"title": "AAPL • Решение TradingAgents", "text": "Тезис по AAPL"},
+    {"title": "Что изменилось", "text": "Изменились решения\n• NVDA · BUY → HOLD · 20 → 0 USD"}
+  ]
+}

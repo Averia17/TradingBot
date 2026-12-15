@@ -126,20 +126,9 @@ func (p Policy) RequiresActivity(side string) bool {
 	return side == "BUY" && (p.MaxDailyTurnoverUSD != "" || p.BlockNewBuysOnUnknown)
 }
 
-// Check validates intents whose policy does not require ledger activity.
-func Check(account accounts.Account, intent paper_sim.Intent, policy Policy, marks []Mark, now time.Time) error {
-	return CheckWithActivity(account, intent, policy, marks, now, nil)
-}
-
-// CheckWithActivity validates against the exact account version. The subsequent ledger
-// reservation checks that same version under lock, rejecting races with fills
-// and reservations. An unclassified cash reserve counts toward every affected
-// BUY cap so missing pending-order details cannot amplify exposure.
-func CheckWithActivity(account accounts.Account, intent paper_sim.Intent, policy Policy, marks []Mark, now time.Time, activity *accounts.RiskActivity) error {
-	return CheckOrder(account, intent, policy, marks, now, activity, nil)
-}
-
-// CheckOrder also checks the deterministic fill preview at its actual size.
+// CheckOrder validates the account version and the deterministic fill preview.
+// The ledger checks the same version under lock when reserving. Unclassified
+// cash reserves count toward every affected BUY cap.
 func CheckOrder(account accounts.Account, intent paper_sim.Intent, policy Policy, marks []Mark, now time.Time, activity *accounts.RiskActivity, fill *paper_sim.FixtureFill) error {
 	groups, err := policy.rules()
 	if err != nil {

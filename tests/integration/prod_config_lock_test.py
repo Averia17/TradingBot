@@ -85,6 +85,21 @@ class ProductionConfigLockTest(unittest.TestCase):
         with self.assertRaisesRegex(prod_config_lock.LockError, "approved SHA-256"):
             prod_config_lock.verify_lock(self.env, self.release, digest)
 
+    def test_operations_overlay_must_match_approved_lock(self):
+        overlay = self.root / "operations.yaml"
+        overlay.write_text("services: {}\n", encoding="utf-8")
+        with patch.object(prod_config_lock, "OPERATIONS_FILE", overlay):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                prod_config_lock.make_lock(self.env, self.release, operations=True)
+            digest = output.getvalue().strip()
+            prod_config_lock.verify_lock(self.env, self.release, digest, operations=True)
+            with self.assertRaises(prod_config_lock.LockError):
+                prod_config_lock.verify_lock(self.env, self.release, digest)
+            overlay.write_text("services: {}\n# changed\n", encoding="utf-8")
+            with self.assertRaises(prod_config_lock.LockError):
+                prod_config_lock.verify_lock(self.env, self.release, digest, operations=True)
+
     def test_mutable_archive_contents_are_excluded(self):
         digest = self.make_lock()
         (self.archive / "new market data").write_bytes(b"archive refreshed")

@@ -22,29 +22,28 @@ func portfolioResearchConfig(config settings, wallet jupiter_autotrade.Wallet) (
 }
 
 func bindPortfolioScope(research jupiter_autotrade.ResearchConfig, profiles []assetProfile, held bool) (jupiter_autotrade.ResearchConfig, error) {
-	scope := &jupiter_autotrade.ResearchScope{WatchlistRevision: research.Scope.WatchlistRevision}
-	var mints []string
+	mints := make([]string, len(research.Scope.Securities))
 	var first jupiter_autotrade.ResearchConfig
 	anchor := false
-	for _, binding := range research.Scope.Securities {
+	for i, binding := range research.Scope.Securities {
 		for _, profile := range profiles {
 			mint := profile.Research.AssetMint()
-			if strings.TrimSuffix(solana_balance.XStockSymbol(mint), "x") != binding.Symbol {
+			symbol := strings.TrimSuffix(solana_balance.XStockSymbol(mint), "x")
+			if symbol != binding.Symbol && profile.Research.SecurityID != binding.SecurityID {
 				continue
 			}
-			if profile.Research.SecurityID != binding.SecurityID {
+			if symbol != binding.Symbol || profile.Research.SecurityID != binding.SecurityID {
 				return research, errors.New("signed asset does not match the published watchlist identity")
 			}
-			if len(mints) == 0 {
+			if first.InstrumentID == "" {
 				first = profile.Research
 			}
-			scope.Securities = append(scope.Securities, binding)
-			mints = append(mints, mint)
+			mints[i] = mint
 			anchor = anchor || mint == research.AssetMint()
 			break
 		}
 	}
-	if !scope.Valid() || (held && !anchor) {
+	if first.InstrumentID == "" || (held && !anchor) {
 		return research, errors.New("the portfolio lacks an eligible watchlist or the held asset is missing")
 	}
 	if !anchor {
@@ -52,7 +51,7 @@ func bindPortfolioScope(research jupiter_autotrade.ResearchConfig, profiles []as
 		research.SecurityID = first.SecurityID
 		research.IdentityRegistry = first.IdentityRegistry
 	}
-	research.Scope, research.TradableMints = scope, mints
+	research.TradableMints = mints
 	return research, nil
 }
 

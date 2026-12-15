@@ -176,7 +176,8 @@ func TestPortfolioRefreshNotifications(t *testing.T) {
 	const feed = path + "/notifications"
 	env, createTopic := portfolioDispatchBroker(t)
 	createTopic()
-	start := portfolioRefreshFixture(t, false, append(env, "TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST=NVDA=nvidia,TSLA=tesla")...)
+	start := portfolioRefreshFixtureWithProfile(t, false, "jupiter_portfolio_v1",
+		append(env, "TRADINGBOT_TELEGRAM_RESEARCH_WATCHLIST=NVDA=nvidia,TSLA=tesla")...)
 	api := start(nil)
 	unauthenticated := api
 	unauthenticated.token = ""
@@ -262,7 +263,7 @@ func TestPortfolioRefreshNotifications(t *testing.T) {
 		}
 	}
 	assertStage("preparing_inputs")
-	completePortfolioRefresh(t, worker, claimed.jobLease, claimed.Request, assertStage)
+	completedAt := completePortfolioRefresh(t, worker, claimed.jobLease, claimed.Request, assertStage)
 	restarted := start(nil)
 	if replay := withDetails(restarted, feed); !reflect.DeepEqual(replay, event) {
 		t.Fatalf("pending start after restart = %+v, want %+v", replay, event)
@@ -298,8 +299,172 @@ func TestPortfolioRefreshNotifications(t *testing.T) {
 	assertBrief(completedReport.Report)
 	saved := restarted.request(t, http.MethodGet, trading_api.PortfolioResearchPath, nil, 200)
 	assertBrief(saved.body)
+	assertPortfolioPriceChart(t, restarted, completed.JobID, completedAt, completedReport.Report, saved.body)
 	restarted.request(t, http.MethodPost, fmt.Sprintf("%s/%d/ack", feed, completed.ID), nil, 204)
 	api.request(t, http.MethodGet, feed, nil, 204)
+
+	if strings.Contains(string(saved.body), "Что изменилось") || strings.Contains(string(completedReport.Report), "План пересмотра") {
+		t.Fatal("old clients received opt-in research views")
+	}
+	firstViews := readPortfolioViews(t, restarted, path+"/"+completed.JobID, false)
+	if _, exists := firstViews["NVDA • Источники решения"]; exists {
+		t.Fatal("an opted-in views client received sources without requesting them")
+	}
+	sourceViews := readPortfolioViews(t, restarted, path+"/"+completed.JobID, true)
+	sources := sourceViews["NVDA • Источники решения"]
+	sourceDate := snapshotAt.AddDate(0, 0, -2).In(time.FixedZone("МСК", 3*60*60)).Format("02.01.2006")
+	for _, value := range []string{
+		"NVDA · Рынок", "NVDA · Новости", "TSLA · Фундаментальные данные", "Опубликовано " + sourceDate,
+		"Issuer release", "https://ir.example.test/news/release?item=98", "https://market.example.test/history/NVDA",
+		"Форма 10-Q", "Подано " + snapshotAt.AddDate(0, 0, -4).Format("02.01.2006"), "https://filings.example.test/tsla/10q.htm",
+		"Archive item without a public link",
+	} {
+		if !strings.Contains(sources, value) {
+			t.Fatalf("decision sources omitted %q: %q", value, sources)
+		}
+	}
+	for _, leaked := range []string{"NVDA · Фундаментальные данные", "Uncited issuer filing", "Future release", "Other security release", "fixture-credential", "ftp://"} {
+		if strings.Contains(sources, leaked) {
+			t.Fatalf("decision sources included %q: %q", leaked, sources)
+		}
+	}
+	if strings.Count(sources, "NVDA · Новости") != 1 {
+		t.Fatalf("cited news section was duplicated: %q", sources)
+	}
+	archiveViews := readPortfolioViews(t, restarted, trading_api.PortfolioResearchPath, true)
+	if archiveViews["NVDA • Источники решения"] != sources {
+		t.Fatal("latest saved report and completed analysis returned different citations")
+	}
+	for _, value := range []string{"Дополнительная проверка предложена моделью", "Цена закрытия регулярной сессии ≥ 155.1234 USD", "1 мин 30 с", "интервал 5 мин", "Условия отмены тезиса"} {
+		if !strings.Contains(firstViews["NVDA • План пересмотра"], value) {
+			t.Fatalf("review plan omitted %q: %q", value, firstViews["NVDA • План пересмотра"])
+		}
+	}
+	if !strings.Contains(firstViews["TSLA • План пересмотра"], "Горизонт пересмотра по модели — 48 ч") ||
+		!strings.Contains(firstViews["Что изменилось"], "нет предыдущего") {
+		t.Fatalf("unexpected first report views: %+v", firstViews)
+	}
+	second := decode[notification](t, restarted.request(t, http.MethodPost, path, object{"request_id": testID(93)}, 202).body)
+	claim["claim_id"] = testID(94)
+	secondClaim := claimPortfolioRefresh(t, worker, claim)
+	if secondClaim.JobID != second.JobID || second.JobID == completed.JobID {
+		t.Fatalf("second analysis was not admitted as a new job: %+v", secondClaim)
+	}
+	completePortfolioRefresh(t, worker, secondClaim.jobLease, secondClaim.Request, func(string) {}, func(result object) {
+		intents := result["batch"].(object)["intents"].([]any)
+		hold, buy := intents[0].(object), intents[1].(object)
+		hold["notional_usd"], hold["thesis"] = "0.00", []string{"Поддержка подтверждена новой сессией."}
+		buy["action"], buy["notional_usd"], buy["confidence"], buy["expected_return_pct"] = "HOLD", "0", nil, nil
+		buy["thesis"] = []string{"Вход отложен до подтверждения уровня."}
+		buy["evidence_ids"] = []string{}
+		result["metadata"].(object)["portfolio_trade_risk"] = object{"status": "no_proposed_trade"}
+	})
+	currentViews := readPortfolioViews(t, restarted, trading_api.PortfolioResearchPath, true)
+	if !strings.Contains(currentViews["TSLA • Источники решения"], "не указал источники") {
+		t.Fatalf("unexpected view for an uncited HOLD: %+v", currentViews["TSLA • Источники решения"])
+	}
+	changes := currentViews["Что изменилось"]
+	for _, expected := range []string{"TSLA · BUY → HOLD · 20 → 0 USD", "Вход отложен до подтверждения уровня.", "Обновились тезисы\n• NVDA · HOLD"} {
+		if !strings.Contains(changes, expected) {
+			t.Fatalf("comparison omitted %q: %q", expected, changes)
+		}
+	}
+	if older := readPortfolioViews(t, restarted, path+"/"+completed.JobID, true); older["Что изменилось"] != firstViews["Что изменилось"] ||
+		older["NVDA • Источники решения"] != sources {
+		t.Fatal("views for an older job used a newer analysis")
+	}
+}
+
+func readPortfolioViews(t *testing.T, api endpoint, path string, sources bool) map[string]string {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, api.url+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+api.token)
+	req.Header.Set("X-TradingBot-Research-Views", "1")
+	if sources {
+		req.Header.Set("X-TradingBot-Research-Sources", "1")
+	}
+	resp, err := api.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	type viewsReport struct {
+		Sections []struct{ Title, Text string }
+	}
+	var payload struct {
+		viewsReport
+		Report viewsReport `json:"report"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s returned HTTP %d: %v", path, resp.StatusCode, err)
+	}
+	sections := make(map[string]string)
+	for _, section := range append(payload.Sections, payload.Report.Sections...) {
+		sections[section.Title] = section.Text
+	}
+	return sections
+}
+
+func assertPortfolioPriceChart(t *testing.T, api endpoint, jobID string, completedAt time.Time, legacy ...[]byte) {
+	t.Helper()
+	for _, report := range legacy {
+		if strings.Contains(string(report), `"price_chart"`) {
+			t.Fatal("report sent chart data to a client without chart support")
+		}
+	}
+	var previous [][]string
+	for _, path := range []string{trading_api.PortfolioResearchPath, trading_api.PortfolioRefreshPath + "/" + jobID} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, api.url+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+api.token)
+		req.Header.Set("X-TradingBot-Research-Charts", "1")
+		resp, err := api.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		type priceChart struct {
+			CompletedAt time.Time  `json:"completed_at"`
+			Closes      [][]string `json:"closes"`
+		}
+		type chartReport struct {
+			Sections []struct {
+				Title      string      `json:"title"`
+				PriceChart *priceChart `json:"price_chart"`
+			} `json:"sections"`
+		}
+		var payload struct {
+			chartReport
+			Report chartReport `json:"report"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&payload)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s returned HTTP %d: %v", path, resp.StatusCode, err)
+		}
+		sections := append(payload.Sections, payload.Report.Sections...)
+		var chart *priceChart
+		for _, section := range sections {
+			if section.Title == "NVDA • Рынок" {
+				chart = section.PriceChart
+			} else if section.PriceChart != nil {
+				t.Fatalf("unexpected chart in %s", section.Title)
+			}
+		}
+		if chart == nil || !chart.CompletedAt.Equal(completedAt) || len(chart.Closes) != 60 ||
+			len(chart.Closes[0]) != 2 || chart.Closes[0][1] != "105.12345678" ||
+			len(chart.Closes[59]) != 2 || chart.Closes[59][1] != "164.12345678" {
+			t.Fatalf("GET %s did not return the last 60 archived closes and durable completion time: %+v", path, chart)
+		}
+		if previous != nil && !reflect.DeepEqual(previous, chart.Closes) {
+			t.Fatal("saved report and completed job returned different price history")
+		}
+		previous = chart.Closes
+	}
 }
 
 func TestPortfolioRefreshNotifications_ExpiredSnapshot(t *testing.T) {
@@ -416,7 +581,7 @@ func portfolioDispatchBroker(t *testing.T) ([]string, func()) {
 	}
 }
 
-func completePortfolioRefresh(t *testing.T, worker endpoint, lease jobLease, request object, assertStage func(string)) {
+func completePortfolioRefresh(t *testing.T, worker endpoint, lease jobLease, request object, assertStage func(string), edit ...func(object)) time.Time {
 	t.Helper()
 	const provider, model = "openai", "fixture-provider"
 	path := jobsPath + "/" + lease.JobID
@@ -446,10 +611,44 @@ func completePortfolioRefresh(t *testing.T, worker endpoint, lease jobLease, req
 			now.AddDate(0, 0, 7).Format(time.DateOnly)),
 		"fundamentals_report": "Fixture fundamentals", "news_report": "Fixture news",
 	}
-	result["reports"] = object{"NVDA": reports, "TSLA": reports}
+	snapshot, err := time.Parse(time.RFC3339, portfolio["as_of"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	closing := snapshot.AddDate(0, 0, -1)
+	var prices [][]string
+	for i := range 65 {
+		prices = append(prices, []string{closing.AddDate(0, 0, i-64).Format(time.DateOnly), fmt.Sprintf("%d.12345678", 100+i)})
+	}
+	marketRecord := object{
+		"kind": "bar", "symbol": "NVDA", "provider": "yahoo-finance", "record_id": "completed-daily-technical",
+		"event_time": closing, "available_at": closing.Add(time.Hour), "ingested_at": snapshot.Add(-time.Hour),
+		"payload": object{
+			"currency": "USD", "event_time_basis": "daily_bar_label", "session_date": closing.Format(time.DateOnly),
+			"yahoo_adjusted_closes": prices,
+			"source_url":            "https://market.example.test/history/NVDA",
+		},
+	}
+	futureRecord := object{}
+	for k, v := range marketRecord {
+		futureRecord[k] = v
+	}
+	futureRecord["ingested_at"] = snapshot.Add(time.Second)
+	futureRecord["payload"] = object{
+		"currency": "USD", "event_time_basis": "daily_bar_label", "session_date": closing.Format(time.DateOnly),
+		"yahoo_adjusted_closes": [][]string{{prices[0][0], "1.00000000"}, {prices[64][0], "2.00000000"}},
+	}
+	market, err := json.Marshal(object{"records": []object{marketRecord, futureRecord}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nvda := map[string]string{"market_report": string(market), "fundamentals_report": reports["fundamentals_report"], "news_report": reports["news_report"]}
+	addFixtureDecisionSources(t, snapshot, nvda, reports)
+	resultReports := map[string]map[string]string{"NVDA": nvda, "TSLA": reports}
+	result["reports"] = resultReports
 	hashes := make(map[string]string, 2*len(reports))
 	for _, symbol := range []string{"NVDA", "TSLA"} {
-		for field, text := range reports {
+		for field, text := range resultReports[symbol] {
 			hashes[symbol+":"+field] = fmt.Sprintf("%x", sha256.Sum256([]byte(text)))
 		}
 	}
@@ -460,6 +659,11 @@ func completePortfolioRefresh(t *testing.T, worker endpoint, lease jobLease, req
 	buy["confidence"], buy["expected_return_pct"] = 0.6, 2
 	buy["horizon"] = object{"min_hours": 24, "max_hours": 72, "review_after_hours": 48}
 	buy["thesis"] = []string{"Условие входа подтверждено."}
+	intents[1].(object)["evidence_ids"] = []string{"NVDA:market_report", "NVDA:news_report", "TSLA:fundamentals_report", "NVDA:news_report"}
+	if request["strategy_profile"] == "jupiter_portfolio_v1" {
+		intents[1].(object)["follow_up"] = object{"source": "session_close", "price_operator": "at_or_above", "price_usd": "155.1234",
+			"delay_seconds": 90, "interval_seconds": 300, "max_checks": 3}
+	}
 	batch["intents"] = []any{intents[1], buy}
 	result["metadata"] = object{
 		"source_mode": "prepared_archive_research", "alpha_measured": false, "intraday_pit_verified": false,
@@ -474,6 +678,36 @@ func completePortfolioRefresh(t *testing.T, worker endpoint, lease jobLease, req
 			"archive_source_mode": "local_archive",
 		},
 	}
-	worker.request(t, http.MethodPost, path+"/complete", result, 201)
+	for _, editResult := range edit {
+		editResult(result)
+	}
+	completed := worker.request(t, http.MethodPost, path+"/complete", result, 201)
 	worker.request(t, http.MethodPost, path+"/complete", result, 200)
+	return decode[struct {
+		CompletedAt time.Time `json:"completed_at"`
+	}](t, completed.body).CompletedAt
+}
+
+func addFixtureDecisionSources(t *testing.T, snapshot time.Time, nvda, tsla map[string]string) {
+	t.Helper()
+	newsDay := snapshot.AddDate(0, 0, -2)
+	filingDay := snapshot.AddDate(0, 0, -4)
+	record := func(symbol, kind, id string, at time.Time, payload object) object {
+		return object{"symbol": symbol, "kind": kind, "record_id": id, "provider": "fixture-issuer", "event_time": at,
+			"available_at": at, "ingested_at": at.Add(time.Minute), "payload": payload}
+	}
+	pack := func(records ...object) string {
+		return string(encode(t, object{"records": records}))
+	}
+	nvda["news_report"] = pack(
+		record("NVDA", "news", "issuer-release", newsDay, object{"headline": "Issuer release", "timestamp_kind": "rss_pub_date", "url": "https://ir.example.test/news/release?item=98"}),
+		record("NVDA", "news", "link-missing", newsDay.Add(-time.Hour), object{"headline": "Archive item without a public link", "url": "ftp://ir.example.test/publication"}),
+		record("NVDA", "news", "unsafe-link", newsDay, object{"headline": "Archive item with private URL", "url": "https://ir.example.test/article?api_key=fixture-credential"}),
+		record("NVDA", "news", "future-release", snapshot.Add(time.Minute), object{"headline": "Future release"}),
+		record("TSLA", "news", "other-release", newsDay, object{"headline": "Other security release"}),
+	)
+	nvda["fundamentals_report"] = pack(record("NVDA", "filing", "uncited", filingDay, object{"title": "Uncited issuer filing"}))
+	tsla["fundamentals_report"] = pack(record("TSLA", "filing", "tsla-quarter", filingDay, object{
+		"form": "10-Q", "filing_date": filingDay.Format(time.DateOnly), "source_url": "https://filings.example.test/tsla/10q.htm",
+	}))
 }

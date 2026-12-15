@@ -74,6 +74,27 @@ func TestHealthCommand(t *testing.T) {
 	}
 }
 
+func TestHealthAlertWithoutTelegramCommand(t *testing.T) {
+	api := testServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"checks":{"scheduler":"preflight_not_ready","submission_db":"ok"}}`)
+	})
+	bot, stub := telegramCommands(t)
+	cmd, err := notifications.NewPortfolioCommands(bot, "", fmt.Sprint(ownerID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(`[{"name":"Jupiter","url":%q,"mode":"checks","alert":true}]`, api.URL)
+	if err := cmd.ConfigureHealth(config, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	message := reply(t, runCommands(t, cmd), stub).Text
+	if !strings.Contains(message, "Jupiter") || !strings.Contains(message, "scheduler") ||
+		!strings.Contains(message, "preflight_not_ready") || strings.Contains(message, "submission_db") || strings.Contains(message, api.URL) {
+		t.Fatalf("unexpected automatic alert %q", message)
+	}
+}
+
 func TestHealthDetailsKeepOneCard(t *testing.T) {
 	checks := make(map[string]string)
 	for i := range 16 {

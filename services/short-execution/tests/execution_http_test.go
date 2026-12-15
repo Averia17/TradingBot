@@ -29,7 +29,7 @@ const (
 )
 
 func TestShortExecutionDisabled(t *testing.T) {
-	if handler, err := execution.Handler(true, shortHTTPToken, nil, &journal.Store{}); err == nil || handler != nil {
+	if handler, err := execution.Handler(true, shortHTTPToken, nil, &journal.Store{}, nil); err == nil || handler != nil {
 		t.Fatal("enabled service accepted a missing venue adapter")
 	}
 	venue := &testShortVenue{}
@@ -275,7 +275,7 @@ func (v *testShortVenue) Reconcile(_ context.Context, _ execution.Prepared, sign
 
 func startShortHTTP(t *testing.T, enabled bool, venue execution.Adapter, store *journal.Store) *httptest.Server {
 	t.Helper()
-	handler, err := execution.Handler(enabled, shortHTTPToken, venue, store)
+	handler, err := execution.Handler(enabled, shortHTTPToken, venue, store, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,19 +12,8 @@ import (
 	"tradingbot/venue-quotes/internal/quotes"
 )
 
-// InspectBuildProfile verifies a current unsigned Build observation and returns
-// a draft route with an unset expiration. Approval is separate and the draft
-// cannot be used as a live route as returned.
-func InspectBuildProfile(ctx context.Context, chain xStockSigningChain, prepared jupiter.PreparedSwap) (RoutePolicy, error) {
-	return InspectXStockBuildProfile(ctx, chain, prepared, "")
-}
-
-// InspectXStockBuildProfile binds the draft to the explicitly selected CLMM
-// pool, which must match the finalized Raydium accounts and transaction.
-func InspectXStockBuildProfile(ctx context.Context, chain xStockSigningChain, prepared jupiter.PreparedSwap, pool string) (RoutePolicy, error) {
-	return InspectXStockBuildRoute(ctx, chain, prepared, jupiter.BuildRoute{Pool: pool})
-}
-
+// InspectXStockBuildRoute verifies a current unsigned Build for the selected
+// pool and venue. The draft's expiration is set during separate owner approval.
 func InspectXStockBuildRoute(ctx context.Context, chain xStockSigningChain, prepared jupiter.PreparedSwap, route jupiter.BuildRoute) (RoutePolicy, error) {
 	tx, _, err := decodeUnsignedV0(prepared.TransactionBase64, true)
 	if err != nil {
