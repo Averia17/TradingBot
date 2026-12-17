@@ -57,7 +57,7 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string, m
 			return c.sendTradingScreen(ctx, 0)
 		}
 		if c.trading != nil {
-			return c.handleTradingCommand(ctx, args)
+			return c.handleTradingCommand(ctx, args, messageID)
 		}
 	}
 	return nil

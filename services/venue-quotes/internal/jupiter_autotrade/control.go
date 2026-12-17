@@ -150,6 +150,10 @@ func (c *Control) automatic(ctx context.Context, expected TradeMode, action func
 }
 
 func (c *Control) Stage(ctx context.Context, expected TradeMode, trade Trade, prepared jupiter.PreparedSwap) error {
+	return c.stage(ctx, expected, trade, prepared, nil)
+}
+
+func (c *Control) stage(ctx context.Context, expected TradeMode, trade Trade, prepared jupiter.PreparedSwap, reviewExpiry *time.Time) error {
 	trade, err := normalizeStoreTrade(trade)
 	if err != nil || trade.Owner != c.owner || !fixedPrice(trade, prepared) {
 		return ErrStoreInvalid
@@ -170,16 +174,17 @@ func (c *Control) Stage(ctx context.Context, expected TradeMode, trade Trade, pr
 		}
 		if _, err := c.store.pool.Exec(ctx, `UPDATE jupiter_trade_reviews SET status='expired', updated_at=clock_timestamp()
 			WHERE owner=$1 AND status IN ('waiting','approved')
-				AND (price_limit IS NULL OR revision<>$2 OR approved_until<=clock_timestamp())`,
+				AND (price_limit IS NULL OR revision<>$2 OR approved_until<=clock_timestamp()
+					OR (status='waiting' AND expires_at<=clock_timestamp()))`,
 			c.owner, mode.Revision); err != nil {
 			return storeDatabaseError(err)
 		}
-		tag, err := c.store.pool.Exec(ctx, `INSERT INTO jupiter_trade_reviews (id,owner,revision,trade,price_limit)
-			SELECT $1::uuid,$2,$3,$4::jsonb,$5::jsonb
+		tag, err := c.store.pool.Exec(ctx, `INSERT INTO jupiter_trade_reviews (id,owner,revision,trade,price_limit,expires_at)
+			SELECT $1::uuid,$2,$3,$4::jsonb,$5::jsonb,$9::timestamptz
 			WHERE $6::timestamptz>clock_timestamp() AND NOT EXISTS
 				(SELECT 1 FROM jupiter_autotrade_attempts WHERE owner=$2
 					AND (outcome IS NULL OR slot_utc=$7 OR decision_id=$8))
-			ON CONFLICT DO NOTHING`, trade.IntentID, c.owner, mode.Revision, trade, limit, trade.ExpiresAt, trade.Slot, trade.DecisionID)
+			ON CONFLICT DO NOTHING`, trade.IntentID, c.owner, mode.Revision, trade, limit, trade.ExpiresAt, trade.Slot, trade.DecisionID, reviewExpiry)
 		if err != nil {
 			return storeDatabaseError(err)
 		}
@@ -206,6 +211,7 @@ func (c *Control) review(ctx context.Context, status string) (*Review, error) {
 	err := c.store.pool.QueryRow(ctx, `SELECT r.id::text, r.trade, r.price_limit
 		FROM jupiter_trade_reviews r JOIN jupiter_trade_modes m ON r.owner=m.owner AND r.revision=m.revision
 		WHERE r.owner=$1 AND r.status=$2 AND m.manual AND r.price_limit IS NOT NULL
+			AND (r.status<>'waiting' OR r.expires_at IS NULL OR r.expires_at>clock_timestamp())
 			AND (r.approved_until IS NULL OR r.approved_until>clock_timestamp())`, c.owner, status).
 		Scan(&review.ID, &review.Trade, &review.Limit)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -253,6 +259,7 @@ func (c *Control) Decide(ctx context.Context, id string, approve bool) error {
 			approved_until=CASE WHEN $3='approved' THEN COALESCE(r.approved_until,clock_timestamp()+interval '90 seconds') END
 			FROM jupiter_trade_modes m WHERE r.id=$1 AND r.owner=$2 AND r.owner=m.owner AND r.revision=m.revision
 			AND m.manual AND r.price_limit IS NOT NULL AND r.status IN ('waiting',$3)
+			AND (r.status<>'waiting' OR r.expires_at IS NULL OR r.expires_at>clock_timestamp())
 			AND (r.approved_until IS NULL OR r.approved_until>clock_timestamp())`, id, c.owner, status)
 		if err != nil {
 			return storeDatabaseError(err)
@@ -304,13 +311,16 @@ func (c *Control) Dispatch(ctx context.Context, id string, execute func(context.
 
 func (c *Control) LatestResult(ctx context.Context) (*ReviewResult, error) {
 	var result ReviewResult
-	err := c.store.pool.QueryRow(ctx, `SELECT id::text,
-		COALESCE(result,'unavailable') FROM jupiter_trade_reviews
-		WHERE owner=$1 AND (
-			(result IS NOT NULL AND updated_at>clock_timestamp()-interval '5 minutes')
-			OR (result IS NULL AND status IN ('approved','consumed','expired')
-				AND approved_until BETWEEN clock_timestamp()-interval '5 minutes' AND clock_timestamp()))
-		ORDER BY updated_at DESC,id DESC LIMIT 1`, c.owner).Scan(&result.ID, &result.Status)
+	err := c.store.pool.QueryRow(ctx, `SELECT id::text, result FROM (
+		SELECT id,coalesce(result,'unavailable') AS result,updated_at FROM jupiter_trade_reviews
+			WHERE owner=$1 AND (
+				(result IS NOT NULL AND updated_at>clock_timestamp()-interval '5 minutes')
+				OR (result IS NULL AND status IN ('approved','consumed','expired')
+					AND approved_until BETWEEN clock_timestamp()-interval '5 minutes' AND clock_timestamp()))
+		UNION ALL
+		SELECT id,result,finished_at FROM jupiter_manual_buy_requests
+			WHERE owner=$1 AND result<>'staged' AND finished_at>clock_timestamp()-interval '5 minutes'
+		) recent ORDER BY updated_at DESC,id DESC LIMIT 1`, c.owner).Scan(&result.ID, &result.Status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

@@ -42,7 +42,8 @@ func TestJupiterResearchBriefOpensPaperAndChart(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := runCommands(t, commands)
-	startConsumerWithDatabase(t, ctx, brokers, topic, group, bot, notificationTestDatabase(t, ctx), true)
+	startConsumerWithDatabase(t, ctx, brokers, topic, group, bot, notificationTestDatabase(t, ctx),
+		notifications.ConsumerOptions{JupiterReports: true})
 
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte("jupiter-autotrade\nresearch_follow_ups\n"+jobID)))
 	payload := fmt.Appendf(nil, `{"schema_version":"1","source":"jupiter-autotrade","code":"research_follow_ups","reference":%q,"detail":"Краткий анализ TradingAgents\nNVDA · HOLD"}`, jobID)
@@ -100,11 +101,40 @@ func TestOperationalAlertDelivery(t *testing.T) {
 		{"short_fee_limit", "short-execution", "execution_fee_limit", "short-1", "Комиссия Hyperliquid превышает предел для шорта."},
 		{"unknown_source_code_pair", "trading-api", "execution_fee_limit", "job-10", "В уведомлении нет расшифровки причины."},
 		{"research_follow_ups", "jupiter-autotrade", "research_follow_ups", "job-11", "Краткий анализ TradingAgents\nNVDA · HOLD\nПоставлены задачи дополнительной проверки — NVDA"},
+		{"trade_settled", "jupiter-autotrade", "trade_settled", "9a7e35e4-7fae-40be-9d96-c586cb95bad2", "Jupiter · Покупка исполнена · NVDAx\nФактическая цена ≈ 150.000000 USDC за NVDAx"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkOperationalAlertDelivery(t, tc.source, tc.code, tc.reference, tc.reason)
 		})
 	}
+}
+
+func TestCombinedChatSkipsOnlyJupiterHourlyBrief(t *testing.T) {
+	ctx := t.Context()
+	brokers, client := connectKafka(t, ctx, false)
+	group := "combined-research-" + strings.ToLower(rand.Text())
+	startOffset(t, ctx, client, notifications.AlertTopic, group)
+	bot, stub := telegramCommands(t)
+	startConsumerWithDatabase(t, ctx, brokers, notifications.AlertTopic, group, bot, notificationTestDatabase(t, ctx),
+		notifications.ConsumerOptions{HideJupiterBriefs: true})
+	var last *kgo.Record
+	for index, detail := range []string{
+		"Краткий анализ TradingAgents\nКандидаты TradingAgents при HOLD",
+		"Краткий анализ\nNVDA · HOLD",
+		"Повторный анализ TradingAgents · NVDA\nБыло HOLD → стало BUY",
+	} {
+		id := fmt.Sprintf("job-%d", index)
+		key := fmt.Sprintf("%x", sha256.Sum256([]byte("jupiter-autotrade\nresearch_follow_ups\n"+id)))
+		payload := fmt.Appendf(nil, `{"schema_version":"1","source":"jupiter-autotrade","code":"research_follow_ups","reference":%q,"detail":%q}`, id, detail)
+		last = &kgo.Record{Topic: notifications.AlertTopic, Key: []byte(key), Value: payload}
+		if err := client.ProduceSync(ctx, last).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := reply(t, ctx, stub).Text; !strings.HasPrefix(got, "Повторный анализ TradingAgents") {
+		t.Fatalf("unexpected Telegram notification: %q", got)
+	}
+	waitForCommit(t, ctx, client, notifications.AlertTopic, group, last.Offset+1)
 }
 
 func checkOperationalAlertDelivery(t *testing.T, source, code, reference, reason string) {
@@ -117,7 +147,7 @@ func checkOperationalAlertDelivery(t *testing.T, source, code, reference, reason
 	id := fmt.Sprintf("%x", sha256.Sum256([]byte(source+"\n"+code+"\n"+reference)))
 	event := fmt.Appendf(nil, `{"schema_version":"1","source":%q,"code":%q,"reference":%q}`, source, code, reference)
 	fields := []string{source, code, reason}
-	if code == "research_follow_ups" {
+	if code == "research_follow_ups" || code == "trade_settled" {
 		event = fmt.Appendf(event[:len(event)-1], `,"detail":%q}`, reason)
 		fields = []string{reason}
 	}

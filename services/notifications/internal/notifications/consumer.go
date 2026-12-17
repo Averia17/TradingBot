@@ -13,8 +13,14 @@ import (
 	"tradingbot/notifications/internal/fill_event"
 )
 
-// Consume sends one Kafka record at a time and acknowledges only confirmed deliveries.
-func (t *Telegram) Consume(ctx context.Context, brokers []string, topic, group string, receipts *DeliveryReceipts, jupiterReports bool) error {
+type ConsumerOptions struct {
+	JupiterReports    bool
+	HideJupiterBriefs bool
+}
+
+// Consume sends one Kafka record at a time and acknowledges confirmed deliveries
+// and messages explicitly suppressed for this chat.
+func (t *Telegram) Consume(ctx context.Context, brokers []string, topic, group string, receipts *DeliveryReceipts, options ConsumerOptions) error {
 	if receipts == nil {
 		return errors.New("notification delivery receipts are required")
 	}
@@ -39,8 +45,8 @@ func (t *Telegram) Consume(ctx context.Context, brokers []string, topic, group s
 
 	slog.Info("polling Kafka for notifications", "topic", topic, "group", group)
 	for ctx.Err() == nil {
-		if err := pollAndDeliver(ctx, kafka, receipts, func(ctx context.Context, message notificationMessage) error {
-			if jupiterReports && message.jupiterJobID != "" {
+		if err := pollAndDeliver(ctx, kafka, receipts, options.HideJupiterBriefs, func(ctx context.Context, message notificationMessage) error {
+			if options.JupiterReports && message.jupiterJobID != "" {
 				button := researchReportButton(researchPickerLabel, jupiterResearchKeyPrefix+message.jupiterJobID, "list", "open")
 				button.Style = "primary"
 				return t.showScreen(ctx, 0, message.text, [][]telegramButton{{button}})
@@ -53,7 +59,7 @@ func (t *Telegram) Consume(ctx context.Context, brokers []string, topic, group s
 	return nil
 }
 
-func pollAndDeliver(ctx context.Context, kafka *kgo.Client, receipts *DeliveryReceipts, send func(context.Context, notificationMessage) error) error {
+func pollAndDeliver(ctx context.Context, kafka *kgo.Client, receipts *DeliveryReceipts, hideJupiterBriefs bool, send func(context.Context, notificationMessage) error) error {
 	fetches := kafka.PollRecords(ctx, 1)
 	defer kafka.AllowRebalance()
 	if ctx.Err() != nil {
@@ -67,7 +73,7 @@ func pollAndDeliver(ctx context.Context, kafka *kgo.Client, receipts *DeliveryRe
 		return nil
 	}
 	record := records.Next()
-	if err := deliverRecord(ctx, receipts, record, send); err != nil {
+	if err := deliverRecord(ctx, receipts, record, hideJupiterBriefs, send); err != nil {
 		return fmt.Errorf("Kafka record %s[%d]@%d: %w", record.Topic, record.Partition, record.Offset, err)
 	}
 
@@ -81,13 +87,16 @@ func pollAndDeliver(ctx context.Context, kafka *kgo.Client, receipts *DeliveryRe
 	return nil
 }
 
-func deliverRecord(ctx context.Context, receipts *DeliveryReceipts, record *kgo.Record, send func(context.Context, notificationMessage) error) error {
+func deliverRecord(ctx context.Context, receipts *DeliveryReceipts, record *kgo.Record, hideJupiterBriefs bool, send func(context.Context, notificationMessage) error) error {
 	id, message, err := decodeMessage(record)
 	if err != nil {
 		return rejectRecord(ctx, receipts, record, "invalid_payload")
 	}
 	if string(record.Key) != id {
 		return rejectRecord(ctx, receipts, record, "event_key_mismatch")
+	}
+	if hideJupiterBriefs && message.jupiterBrief {
+		return nil
 	}
 	delivered, err := receipts.deliver(ctx, record.Topic, id, record.Value, func(ctx context.Context) error {
 		return send(ctx, message)
@@ -114,6 +123,7 @@ func rejectRecord(ctx context.Context, receipts *DeliveryReceipts, record *kgo.R
 type notificationMessage struct {
 	text         string
 	jupiterJobID string
+	jupiterBrief bool
 }
 
 func decodeMessage(record *kgo.Record) (string, notificationMessage, error) {

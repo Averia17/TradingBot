@@ -81,6 +81,7 @@ func TestTradingControlCommandsAndOwnerApproval(t *testing.T) {
 	go func() { defer close(stopped); commands.Run(ctx) }()
 	notice := reply(t, ctx, stub)
 	if !strings.Contains(notice.Text, "10 USDC → минимум 0.23456789 NVDAx") ||
+		!strings.Contains(notice.Text, "Цена по котировке ≈ 42.631581 USDC за NVDAx") ||
 		!strings.Contains(notice.Text, "по этой цене или дешевле") || !strings.Contains(notice.Text, "проверит текущую цену") ||
 		!strings.Contains(notice.Text, "0.00000502 SOL") || strings.Contains(notice.Text, "Котировка до") {
 		t.Fatalf("incorrect price or fee in notice: %q", notice.Text)
@@ -230,4 +231,55 @@ func TestTradingModeButtons(t *testing.T) {
 		t.Fatalf("unavailable control should not report a mode change: %+v", card)
 	}
 	findButton(t, card, "Проверить статус")
+}
+
+func TestTradingManualBuyCommand(t *testing.T) {
+	token := strings.Repeat("c", 64)
+	var requests atomic.Int32
+	control := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v2/trading-control/reviews":
+			fmt.Fprint(w, `{"review":null,"result":null}`)
+		case "POST /v2/trading-control/buy-requests":
+			var body struct {
+				ID        string `json:"request_id"`
+				Symbol    string `json:"symbol"`
+				RawAmount string `json:"raw_amount"`
+			}
+			if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.ID) != 36 ||
+				body.Symbol != "PLTR" || body.RawAmount != "25000001" {
+				t.Errorf("incorrect manual purchase terms: %+v", body)
+			}
+			requests.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("manual quote attempted to call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	bot, stub := telegramCommands(t)
+	commands, err := notifications.NewPortfolioCommands(bot, "", strconv.FormatInt(chatID, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commands.ConfigureTradingControl(control.URL+"/v2/trading-control/", token); err != nil {
+		t.Fatal(err)
+	}
+	ctx := runCommands(t, commands)
+	stub.command(1, ownerID, "/trade buy PLTR 25")
+	stub.command(2, chatID, "/trade buy PLTR 1.0000001")
+	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "шести знаков") {
+		t.Fatalf("invalid USDC precision accepted: %q", got)
+	}
+	stub.command(3, chatID, "/trade buy pltr 25,000001")
+	if got := reply(t, ctx, stub).Text; !strings.Contains(got, "Запрос котировки PLTR принят") {
+		t.Fatalf("missing quote request acknowledgement: %q", got)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("sent %d purchase requests", requests.Load())
+	}
 }

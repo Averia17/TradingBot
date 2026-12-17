@@ -365,8 +365,11 @@ func ReconcileAttempt(ctx context.Context, store Store, reconcile func(context.C
 }
 
 func (r *Runner) validWallet(wallet Wallet) bool {
-	now := r.clock().UTC()
-	return wallet.Owner == r.owner && wallet.SnapshotSHA256 == walletFingerprint(wallet) &&
+	return validWallet(wallet, r.owner, r.clock().UTC())
+}
+
+func validWallet(wallet Wallet, owner string, now time.Time) bool {
+	return wallet.Owner == owner && wallet.SnapshotSHA256 == walletFingerprint(wallet) &&
 		wallet.SOLSlot > 0 && wallet.USDCTokenSlot > 0 && wallet.NVDAxTokenSlot > 0 &&
 		!wallet.ObservedAt.After(now) && now.Sub(wallet.ObservedAt) <= 15*time.Second
 }

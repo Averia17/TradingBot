@@ -72,6 +72,9 @@ var followUpOutcomesMigration string
 //go:embed 012_follow_up_shadow_quotes.sql
 var followUpShadowQuotesMigration string
 
+//go:embed 013_manual_buy_requests.sql
+var manualBuyRequestsMigration string
+
 const (
 	storeAttemptColumns = `owner, slot_utc, decision_id, intent_id::text, reservation_id::text,
 		side, raw_amount, expires_at, wallet_sha256, max_execution_cost_bps, asset_mint, review_after_hours, position_before_raw, signature`
@@ -135,6 +138,9 @@ func MigratePostgres(ctx context.Context, databaseURL string) error {
 		return storeDatabaseError(err)
 	}
 	if _, err := tx.Exec(ctx, positionReviewsMigration); err != nil {
+		return storeDatabaseError(err)
+	}
+	if _, err := tx.Exec(ctx, manualBuyRequestsMigration); err != nil {
 		return storeDatabaseError(err)
 	}
 	queueDDL, err := pgqueue.Migrations.ReadFile("migrations/001_create_tasks.sql")
@@ -309,17 +315,32 @@ func (store *Postgres) Finish(ctx context.Context, trade Trade, outcome string) 
 	if err != nil || (outcome != OutcomeSettled && outcome != OutcomeFailed && outcome != OutcomeCancelled) {
 		return ErrStoreInvalid
 	}
-	tag, err := store.pool.Exec(ctx, `UPDATE jupiter_autotrade_attempts
-		SET outcome = $14, finished_at = COALESCE(finished_at, clock_timestamp()) WHERE `+
-		storeExactTrade+` AND (outcome IS NULL OR outcome = $14) AND (signature IS NULL) = ($14 = 'cancelled')`,
-		append(storeTradeArgs(trade), outcome)...)
+	tx, err := store.pool.Begin(ctx)
 	if err != nil {
 		return storeDatabaseError(err)
 	}
-	if tag.RowsAffected() != 1 {
+	defer rollbackFollowUp(tx, ctx)
+	var signature *string
+	var manuallyApproved bool
+	err = tx.QueryRow(ctx, `UPDATE jupiter_autotrade_attempts
+		SET outcome = $14, finished_at = COALESCE(finished_at, clock_timestamp()) WHERE `+
+		storeExactTrade+` AND (outcome IS NULL OR outcome = $14) AND (signature IS NULL) = ($14 = 'cancelled')
+		RETURNING signature, EXISTS (
+			SELECT 1 FROM jupiter_trade_reviews r WHERE r.id=$4::uuid AND r.owner=$1 AND r.status='consumed')`,
+		append(storeTradeArgs(trade), outcome)...).Scan(&signature, &manuallyApproved)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrStoreConflict
 	}
-	return nil
+	if err != nil {
+		return storeDatabaseError(err)
+	}
+	if outcome == OutcomeSettled && !manuallyApproved {
+		if _, err := pgqueue.EnqueueTx(ctx, store.queue, tx, settlementNoticeJob,
+			Attempt{Trade: trade, Signature: *signature}, pgqueue.WithIgnoreDuplicates()); err != nil {
+			return storeDatabaseError(err)
+		}
+	}
+	return storeDatabaseError(tx.Commit(ctx))
 }
 
 func scanStoreAttempt(row pgx.Row) (Attempt, error) {

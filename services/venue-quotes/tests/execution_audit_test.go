@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -121,9 +122,45 @@ func TestExecutionAuditFinalizedFill(t *testing.T) {
 				t.Fatalf("unexpected execution audit: %+v", row)
 			}
 			if test.boundToMint {
+				if err := accounts.Finish(ctx, trade, jupiter_autotrade.OutcomeSettled); err != nil {
+					t.Fatal(err)
+				}
+				assertAutomaticFillNotice(t, ctx, trade, accounts, execution)
 				assertReviewAfterFinalizedBuy(t, ctx, trade, accounts, execution)
 			}
 		})
+	}
+}
+
+func assertAutomaticFillNotice(t *testing.T, ctx context.Context, trade jupiter_autotrade.Trade,
+	accounts *jupiter_autotrade.Postgres, execution *jupiter_execution.Postgres) {
+	t.Helper()
+	notices := make(chan [2]string, 2)
+	worker, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- accounts.RunSettlementNotices(worker, execution, func(_ context.Context, intent, text string) error {
+			notices <- [2]string{intent, text}
+			return nil
+		})
+	}()
+	defer func() {
+		stop()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+	select {
+	case notice := <-notices:
+		if notice[0] != trade.IntentID || !strings.Contains(notice[1], "Покупка исполнена · NVDAx") ||
+			!strings.Contains(notice[1], "0.00002 USDC → 0.00000025 NVDAx") ||
+			!strings.Contains(notice[1], "80.000000 USDC за NVDAx") ||
+			!strings.Contains(notice[1], "0.000005 SOL") ||
+			!strings.Contains(notice[1], "пересмотр через 48 ч.") {
+			t.Fatalf("unexpected finalized trade notice: %q", notice)
+		}
+	case <-ctx.Done():
+		t.Fatal("automatic settlement notice did not reach the outbox")
 	}
 }
 

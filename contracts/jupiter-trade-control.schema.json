@@ -24,6 +24,16 @@
       "required": ["approve"],
       "properties": {"approve": {"type": "boolean"}}
     },
+    "manualBuyRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["request_id", "symbol", "raw_amount"],
+      "properties": {
+        "request_id": {"type": "string", "format": "uuid"},
+        "symbol": {"type": "string", "pattern": "^[A-Z][A-Z.]{0,9}$"},
+        "raw_amount": {"$ref": "#/$defs/positiveIntegerString"}
+      }
+    },
     "reviews": {
       "type": "object",
       "additionalProperties": false,
@@ -39,7 +49,7 @@
       "required": ["id", "status"],
       "properties": {
         "id": {"type": "string", "format": "uuid"},
-        "status": {"enum": ["price_limit_not_met", "candidate_rejected", "pending", "settled", "failed", "unavailable"]}
+        "status": {"enum": ["price_limit_not_met", "candidate_rejected", "pending", "settled", "failed", "unavailable", "manual_buy_expired", "manual_buy_blocked", "manual_buy_position_limit", "manual_buy_route_unavailable", "manual_buy_insufficient_cash", "manual_buy_quote_unavailable"]}
       }
     },
     "review": {
@@ -62,6 +72,7 @@
     {"$ref": "#/$defs/mode"},
     {"$ref": "#/$defs/setMode"},
     {"$ref": "#/$defs/decideReview"},
+    {"$ref": "#/$defs/manualBuyRequest"},
     {"$ref": "#/$defs/reviews"}
   ]
 }

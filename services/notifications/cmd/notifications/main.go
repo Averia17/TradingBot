@@ -59,6 +59,7 @@ func run(ctx context.Context) error {
 		return errors.New("Telegram research refresh requires TRADINGBOT_TELEGRAM_RESEARCH_URL")
 	}
 	jupiterReportURL := strings.TrimSpace(os.Getenv("TRADINGBOT_TELEGRAM_JUPITER_REPORT_URL"))
+	hideJupiterBriefs := os.Getenv("TRADINGBOT_TELEGRAM_HIDE_JUPITER_BRIEFS") == "true"
 	jupiterReportToken, err := loadCommandToken("TRADINGBOT_TELEGRAM_JUPITER_REPORT_TOKEN", 66)
 	if err != nil {
 		return err
@@ -125,7 +126,9 @@ func run(ctx context.Context) error {
 		}
 		workers.Go(func() {
 			for ctx.Err() == nil {
-				err := telegram.Consume(ctx, kafkaConfig.Brokers, topic, consumerGroup, receipts, jupiterReportURL != "")
+				err := telegram.Consume(ctx, kafkaConfig.Brokers, topic, consumerGroup, receipts, notifications.ConsumerOptions{
+					JupiterReports: jupiterReportURL != "", HideJupiterBriefs: hideJupiterBriefs,
+				})
 				if ctx.Err() != nil {
 					return
 				}

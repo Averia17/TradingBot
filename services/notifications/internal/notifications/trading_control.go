@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -16,13 +17,14 @@ import (
 	"time"
 )
 
-const tradingHelp = "/trade status — статус торговли\n/trade manual on|off — ручное подтверждение\n/trade live on|off — автоматическая торговля"
+const tradingHelp = "/trade status — статус торговли\n/trade buy ТИКЕР СУММА — запросить покупку за USDC\n/trade manual on|off — ручное подтверждение\n/trade live on|off — автоматическая торговля"
 
 var (
 	tradeTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._~+/-]{32,256}=*$`)
 	tradeReviewID     = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 	tradeAssetMint    = regexp.MustCompile(`^[1-9A-HJ-NP-Za-km-z]{32,44}$`)
 	tradeAssetSymbol  = regexp.MustCompile(`^[A-Z][A-Z.]{0,9}x$`)
+	tradeUSDCAmount   = regexp.MustCompile(`^[0-9]{1,14}([.,][0-9]{1,6})?$`)
 	errTradeConflict  = errors.New("trading control conflict")
 	errTradeControl   = errors.New("Jupiter trading control unavailable")
 )
@@ -113,15 +115,41 @@ func (c *tradeControlClient) request(ctx context.Context, method, path string, i
 	return nil
 }
 
-func (c *PortfolioCommands) handleTradingCommand(ctx context.Context, args []string) error {
+func (c *PortfolioCommands) handleTradingCommand(ctx context.Context, args []string, messageID int64) error {
 	switch {
 	case len(args) == 0 || (len(args) == 1 && args[0] == "status"):
 		return c.sendTradingScreen(ctx, 0)
 	case len(args) == 2 && validTradingSetting(args[0], args[1]):
 		return c.setTradingMode(ctx, 0, args[0], args[1])
+	case len(args) == 3 && args[0] == "buy" && messageID > 0:
+		return c.requestManualBuy(ctx, messageID, strings.ToUpper(args[1]), args[2])
 	default:
 		return c.telegram.Send(ctx, tradingHelp)
 	}
+}
+
+func (c *PortfolioCommands) requestManualBuy(ctx context.Context, messageID int64, symbol, amount string) error {
+	if !tradeAssetSymbol.MatchString(symbol+"x") || !tradeUSDCAmount.MatchString(amount) {
+		return c.telegram.Send(ctx, "Укажите тикер и сумму USDC с точностью до шести знаков. Пример команды — /trade buy PLTR 25.")
+	}
+	whole, fraction, _ := strings.Cut(strings.ReplaceAll(amount, ",", "."), ".")
+	raw, err := strconv.ParseUint(whole+fraction+strings.Repeat("0", 6-len(fraction)), 10, 64)
+	if err != nil || raw == 0 {
+		return c.telegram.Send(ctx, "Укажите положительную сумму USDC.")
+	}
+	input := struct {
+		ID        string `json:"request_id"`
+		Symbol    string `json:"symbol"`
+		RawAmount string `json:"raw_amount"`
+	}{c.researchRequestID(fmt.Sprintf("trade-buy:%d", messageID)), symbol, strconv.FormatUint(raw, 10)}
+	err = c.trading.request(ctx, http.MethodPost, "buy-requests", input, nil)
+	if errors.Is(err, errTradeConflict) {
+		return c.telegram.Send(ctx, "Запрос недоступен. Проверьте ручной режим и завершите открытую заявку, если она есть.")
+	}
+	if err != nil {
+		return c.telegram.Send(ctx, "Сервер не подтвердил приём запроса котировки.")
+	}
+	return c.telegram.Send(ctx, "Запрос котировки "+symbol+" принят. Если проверки пройдут, появится карточка с ценой и кнопками подтверждения.")
 }
 
 func validTradingSetting(field, value string) bool {
@@ -159,6 +187,9 @@ func (c *PortfolioCommands) renderTradingScreen(ctx context.Context, messageID i
 	text := "Торговля Jupiter"
 	if mode.Revision > 0 {
 		text = tradingModeText(mode) + "\nПри Manual ON сделки требуют подтверждения, даже если Live включён."
+		if mode.Manual {
+			text += "\nЗапросить покупку — /trade buy ТИКЕР СУММА"
+		}
 		rows = append(rows,
 			[]telegramButton{tradingSettingButton("ручное подтверждение", "manual", mode.Manual)},
 			[]telegramButton{tradingSettingButton("Live", "live", mode.Live)},
@@ -289,15 +320,17 @@ func (c *PortfolioCommands) sendTradeReview(ctx context.Context, review tradeRev
 	side, from, to := "Покупка", "USDC", review.Symbol
 	priceLimit := "Покупка по этой цене или дешевле."
 	input, output := tradeDecimal(in, 6), tradeDecimal(out, 8)
+	price := quotePriceUSDC(in, out)
 	if review.Side == "SELL" {
 		side, from, to = "Продажа", review.Symbol, "USDC"
 		priceLimit = "Продажа по этой цене или дороже."
 		input, output = tradeDecimal(in, 8), tradeDecimal(out, 6)
+		price = quotePriceUSDC(out, in)
 	} else if review.Side != "BUY" {
 		return errTradeControl
 	}
-	message := fmt.Sprintf("Jupiter · %s %s\n%s %s → минимум %s %s\n%s\nПри подтверждении бот проверит текущую цену.\nСетевая комиссия на момент предложения %s SOL\nMint %s",
-		side, review.Symbol, input, from, output, to, priceLimit, tradeDecimal(fee, 9), review.Asset)
+	message := fmt.Sprintf("Jupiter · %s %s\n%s %s → минимум %s %s\nЦена по котировке ≈ %s USDC за %s\n%s\nПри подтверждении бот проверит текущую цену.\nСетевая комиссия на момент предложения %s SOL\nMint %s",
+		side, review.Symbol, input, from, output, to, price, review.Symbol, priceLimit, tradeDecimal(fee, 9), review.Asset)
 	approve := "Подтвердить покупку"
 	if review.Side == "SELL" {
 		approve = "Подтвердить продажу"
@@ -307,6 +340,11 @@ func (c *PortfolioCommands) sendTradeReview(ctx context.Context, review tradeRev
 		{{Text: "Отклонить заявку", CallbackData: "trade:decline:" + review.ID}},
 	}}
 	return c.telegram.sendMessage(ctx, message, keyboard)
+}
+
+func quotePriceUSDC(rawUSDC, rawXStock uint64) string {
+	cash := new(big.Int).Mul(new(big.Int).SetUint64(rawUSDC), big.NewInt(100))
+	return new(big.Rat).SetFrac(cash, new(big.Int).SetUint64(rawXStock)).FloatString(6)
 }
 
 func (c *PortfolioCommands) sendTradeResult(ctx context.Context, result tradeResult) error {
@@ -324,6 +362,18 @@ func (c *PortfolioCommands) sendTradeResult(ctx context.Context, result tradeRes
 		message = "Результат отправки уточняется по Solana."
 	case "unavailable":
 		message = "Отправка по заявке не подтверждена."
+	case "manual_buy_expired":
+		message = "Истёк срок запроса котировки. Заявка не создана."
+	case "manual_buy_blocked":
+		message = "Запрос котировки закрыт. Проверьте торговую сессию, ручной режим и открытые заявки."
+	case "manual_buy_position_limit":
+		message = "Заявка не создана. В кошельке уже открыта позиция по другой бумаге."
+	case "manual_buy_route_unavailable":
+		message = "Заявка не создана. Для бумаги нет разрешённого маршрута из текущего списка."
+	case "manual_buy_insufficient_cash":
+		message = "Заявка не создана. В кошельке недостаточно USDC."
+	case "manual_buy_quote_unavailable":
+		message = "Заявка не создана. Не удалось получить котировку, которая проходит проверки Jupiter."
 	default:
 		return errTradeControl
 	}

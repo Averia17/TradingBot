@@ -23,6 +23,11 @@ func TestJupiterResearchBriefOutbox(t *testing.T) {
 	checkOperationalAlertOutbox(t, payload, "jupiter-autotrade\nresearch_follow_ups\njob-1")
 }
 
+func TestJupiterSettlementNoticeOutbox(t *testing.T) {
+	const payload = `{"schema_version":"1","source":"jupiter-autotrade","code":"trade_settled","reference":"job-1","detail":"Jupiter · Покупка исполнена · NVDAx"}`
+	checkOperationalAlertOutbox(t, payload, "jupiter-autotrade\ntrade_settled\njob-1")
+}
+
 func checkOperationalAlertOutbox(t *testing.T, payload, hashInput string) {
 	t.Helper()
 	run := setup(t)

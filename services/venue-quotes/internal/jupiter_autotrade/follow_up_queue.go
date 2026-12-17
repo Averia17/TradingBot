@@ -177,10 +177,13 @@ func formatResearchNotice(result ResearchPoll, queued, outsideWindow, watched []
 	if len(watched) != 0 {
 		footer += "\nМинутное наблюдение HOLD — " + strings.Join(watched, ", ")
 	}
+	if result.Action == "HOLD" {
+		footer = "\n\nПо этому анализу заявок нет." + footer
+	}
 	// The operations outbox accepts at most 3500 bytes of detail.
-	decisionLimit := min(2850, 3500-len(footer))
+	bodyLimit := 3500 - len(footer)
 	var brief strings.Builder
-	brief.WriteString("Краткий анализ TradingAgents")
+	brief.WriteString("Краткий анализ\n")
 	var candidates []ResearchDecision
 	for _, decision := range result.Decisions {
 		if decision.HoldWatch != nil {
@@ -188,28 +191,25 @@ func formatResearchNotice(result ResearchPoll, queued, outsideWindow, watched []
 		}
 	}
 	slices.SortFunc(candidates, func(a, b ResearchDecision) int { return a.HoldWatch.Rank - b.HoldWatch.Rank })
+	var ranking strings.Builder
 	if len(candidates) != 0 {
-		brief.WriteString("\n\nКандидаты TradingAgents при HOLD")
+		ranking.WriteString("\n\nКандидаты TradingAgents при HOLD")
 		for _, candidate := range candidates {
 			watch := candidate.HoldWatch
 			deadline := earlierResearchTime(expires, result.CompletedAt.Add(time.Duration(watch.ExpiresAfterSeconds)*time.Second))
-			fmt.Fprintf(&brief, "\n%d. %s · до %s UTC", watch.Rank, candidate.Symbol, deadline.UTC().Format("15:04"))
+			fmt.Fprintf(&ranking, "\n%d. %s · до %s UTC", watch.Rank, candidate.Symbol, deadline.UTC().Format("15:04"))
 			switch {
 			case candidate.RouteUnavailable:
-				brief.WriteString(" · нет маршрута Jupiter")
+				ranking.WriteString(" · нет маршрута Jupiter")
 			case slices.Contains(watched, candidate.Symbol):
-				brief.WriteString(" · проверка по минуткам")
+				ranking.WriteString(" · проверка по минуткам")
 			}
-			if summary := safeResearchSummary(candidate.Summary); summary != "" {
-				brief.WriteString("\n   " + followUpText(summary, 115))
-			}
-			brief.WriteString("\n   Подтверждение — " + followUpText(safeResearchSummary(watch.Confirmation), 144))
+			ranking.WriteString("\n   Подтверждение — " + followUpText(safeResearchSummary(watch.Confirmation), 144))
 			if len(candidate.Invalidation) != 0 {
 				condition := safeResearchSummary(candidate.Invalidation[0])
-				brief.WriteString("\n   Отмена идеи — " + followUpText(condition, 105))
+				ranking.WriteString("\n   Отмена идеи — " + followUpText(condition, 105))
 			}
 		}
-		brief.WriteByte('\n')
 	}
 	decisions := slices.Clone(result.Decisions)
 	slices.SortStableFunc(decisions, func(a, b ResearchDecision) int {
@@ -221,22 +221,21 @@ func formatResearchNotice(result ResearchPoll, queued, outsideWindow, watched []
 		if decision.RouteUnavailable && decision.Action != "HOLD" {
 			line += " · заявка не создана: нет разрешённого маршрута Jupiter"
 		}
-		if summary != "" && (len(decisions) <= 12 || decision.Action != "HOLD") {
-			line += " — " + summary
-		}
-		if len(line) > 160 {
-			for end := range line {
-				if end >= 150 {
-					line = line[:end] + "…"
-					break
+		if summary != "" {
+			if decision.Action == "HOLD" {
+				if len(decisions) <= 12 {
+					line += " — " + followUpText(summary, 145)
 				}
+			} else {
+				line += "\n" + followUpText(summary, 280) + "\n"
 			}
 		}
-		if brief.Len()+len(line) > decisionLimit {
+		if brief.Len()+len(line)+ranking.Len() > bodyLimit {
 			break
 		}
 		brief.WriteString(line)
 	}
+	brief.WriteString(ranking.String())
 	brief.WriteString(footer)
 	return brief.String()
 }

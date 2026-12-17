@@ -46,10 +46,10 @@ func decodeAlert(reader io.Reader) (alert, error) {
 		!alertCode.MatchString(event.Code) || !alertReference.MatchString(event.Reference) {
 		return alert{}, errors.New("invalid operational alert")
 	}
-	brief := event.Source == "jupiter-autotrade" && event.Code == "research_follow_ups"
-	if ((event.Detail != "") != brief) || len(event.Detail) > 3500 ||
-		(brief && strings.TrimSpace(event.Detail) != event.Detail) {
-		return alert{}, errors.New("invalid research brief")
+	hasDetail := event.Source == "jupiter-autotrade" && (event.Code == "research_follow_ups" || event.Code == "trade_settled")
+	if ((event.Detail != "") != hasDetail) || len(event.Detail) > 3500 ||
+		(hasDetail && strings.TrimSpace(event.Detail) != event.Detail) {
+		return alert{}, errors.New("invalid operational alert detail")
 	}
 	return event, nil
 }

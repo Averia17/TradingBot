@@ -165,7 +165,7 @@ func TestResearchFollowUpQueue(t *testing.T) {
 	}()
 	select {
 	case brief := <-notices:
-		buy := strings.Index(brief, "🟢 AAPL · BUY — fixture thesis")
+		buy := strings.Index(brief, "🟢 AAPL · BUY\nfixture thesis")
 		hold := strings.Index(brief, "NVDA · HOLD — fixture thesis")
 		if buy < 0 || hold <= buy || !strings.Contains(brief, "NVDA, AAPL") {
 			t.Fatalf("unexpected brief %q", brief)
@@ -373,7 +373,9 @@ func TestResearchFollowUpRunsAfterModelRankingExpires(t *testing.T) {
 	}()
 	select {
 	case brief := <-notices:
-		if !strings.Contains(brief, "1. NVDA") || !strings.Contains(brief, "Поставлены задачи дополнительной проверки — NVDA") {
+		if !strings.HasPrefix(brief, "Краткий анализ\n\nNVDA · HOLD") ||
+			!strings.Contains(brief, "По этому анализу заявок нет.") ||
+			!strings.Contains(brief, "1. NVDA") || !strings.Contains(brief, "Поставлены задачи дополнительной проверки — NVDA") {
 			t.Fatalf("the expiration of the ranking affected the planned check: %q", brief)
 		}
 	case <-ctx.Done():

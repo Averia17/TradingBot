@@ -37,11 +37,23 @@ func decodeAlert(raw []byte) (string, notificationMessage, error) {
 		return "", notificationMessage{}, errors.New("invalid operational alert")
 	}
 	digest := sha256.Sum256([]byte(event.Source + "\n" + event.Code + "\n" + event.Reference))
+	if event.Source == "jupiter-autotrade" && event.Code == "trade_settled" {
+		if !tradeReviewID.MatchString(event.Reference) || event.Detail == "" || len(event.Detail) > 3500 ||
+			strings.TrimSpace(event.Detail) != event.Detail {
+			return "", notificationMessage{}, errors.New("invalid finalized Jupiter trade notice")
+		}
+		return hex.EncodeToString(digest[:]), notificationMessage{text: event.Detail + "\n\nЗаявка — " + event.Reference}, nil
+	}
 	if event.Source == "jupiter-autotrade" && event.Code == "research_follow_ups" {
 		if event.Detail == "" || len(event.Detail) > 3500 || strings.TrimSpace(event.Detail) != event.Detail {
 			return "", notificationMessage{}, errors.New("invalid research brief")
 		}
-		message := notificationMessage{text: event.Detail + "\n\nЗадание — " + event.Reference}
+		// The hourly recap and single-paper follow-ups share the legacy alert code.
+		title, _, _ := strings.Cut(event.Detail, "\n")
+		message := notificationMessage{
+			text:         event.Detail + "\n\nЗадание — " + event.Reference,
+			jupiterBrief: title == "Краткий анализ" || title == "Краткий анализ TradingAgents",
+		}
 		if researchUUID.MatchString(event.Reference) {
 			message.jupiterJobID = event.Reference
 		}

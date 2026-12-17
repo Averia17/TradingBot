@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"tradingbot/venue-quotes/internal/jupiter_autotrade"
+	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_signer_runtime"
 )
 
@@ -43,7 +44,7 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 	retryDelay := 2 * time.Second
 	for ctx.Err() == nil {
 		startup, cancel := context.WithTimeout(ctx, time.Minute)
-		err := scheduled(startup, getenv, accountDSN, executionDSN, true, nil, report)
+		err := scheduled(startup, getenv, accountDSN, executionDSN, true, nil, nil, report)
 		cancel()
 		if err == nil {
 			break
@@ -67,6 +68,18 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 		return nil
 	}
 	ready.Store(true)
+	reconciliation.Go(func() {
+		for reconcileCtx.Err() == nil {
+			err := deliverSettlementNotices(reconcileCtx, getenv, accountDSN, executionDSN)
+			if reconcileCtx.Err() != nil {
+				return
+			}
+			slog.Error("Jupiter settlement notification worker stopped", "error", err)
+			if !waitUntil(reconcileCtx, time.Now().Add(5*time.Second)) {
+				return
+			}
+		}
+	})
 	reconciliation.Go(func() {
 		for reconcileCtx.Err() == nil {
 			err := serveResearchFollowUps(reconcileCtx, getenv, accountDSN)
@@ -100,6 +113,28 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 	return nil
 }
 
+func deliverSettlementNotices(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string) error {
+	publish, err := loadOperationReporter(getenv)
+	if err != nil {
+		return err
+	}
+	connect, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	journal, err := jupiter_autotrade.OpenPostgres(connect, accountDSN)
+	if err != nil {
+		return err
+	}
+	defer journal.Close()
+	execution, err := jupiter_execution.OpenPostgres(connect, executionDSN)
+	if err != nil {
+		return err
+	}
+	defer execution.Close()
+	return journal.RunSettlementNotices(ctx, execution, func(ctx context.Context, intent, message string) error {
+		return publish(ctx, "trade_settled", intent, message)
+	})
+}
+
 func pollApprovedTrades(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, report alertReporter) error {
 	policy, err := jupiter_signer_runtime.ReadOwnerPolicy(getenv)
 	if err != nil {
@@ -126,6 +161,9 @@ func pollApprovedTrades(ctx context.Context, getenv func(string) string, account
 			return nil
 		case <-ticker.C:
 		}
+		if err := pollManualBuy(ctx, control, getenv, accountDSN, executionDSN, report); err != nil && ctx.Err() == nil {
+			slog.Warn("Jupiter manual buy request failed", "error", err)
+		}
 		if !jupiter_autotrade.XStocksResearchOpen(time.Now()) {
 			continue
 		}
@@ -134,7 +172,7 @@ func pollApprovedTrades(ctx context.Context, getenv func(string) string, account
 		cancel()
 		if err == nil && review != nil {
 			dispatch, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-			err = scheduled(dispatch, getenv, accountDSN, executionDSN, false, review, report)
+			err = scheduled(dispatch, getenv, accountDSN, executionDSN, false, review, nil, report)
 			cancel()
 		}
 		if err != nil && !failed && ctx.Err() == nil {

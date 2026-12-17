@@ -144,10 +144,27 @@ func TestTradingControlHTTP(t *testing.T) {
 	}
 	request("PUT", "mode/live", `{"enabled":true}`, false, 401, nil)
 	request("PUT", "mode/manual", `{}`, true, 400, nil)
+	const buy = `{"request_id":"9de6c892-015e-409b-abc5-7ceface87ba0","symbol":"NVDA","raw_amount":"10000000"}`
+	request("POST", "buy-requests", buy, false, 401, nil)
+	request("POST", "buy-requests", buy, true, 409, nil)
 	var mode jupiter_autotrade.TradeMode
 	request("PUT", "mode/manual", `{"enabled":true}`, true, 200, &mode)
 	if !mode.Manual || mode.Live {
 		t.Fatalf("manual alone must be active: %+v", mode)
+	}
+	request("POST", "buy-requests", strings.Replace(buy, "10000000", "100.00", 1), true, 400, nil)
+	request("POST", "buy-requests", buy, true, 204, nil)
+	request("POST", "buy-requests", buy, true, 204, nil)
+	request("POST", "buy-requests", strings.Replace(buy, "10000000", "10000001", 1), true, 409, nil)
+	manual, err := control.NextManualBuy(ctx)
+	if err != nil || manual == nil || manual.Symbol != "NVDA" || manual.RawAmount != "10000000" || manual.Revision != mode.Revision {
+		t.Fatalf("missing the exact durable purchase request: %+v %v", manual, err)
+	}
+	if next, err := control.NextManualBuy(ctx); err != nil || next != nil {
+		t.Fatalf("request leased twice: %+v %v", next, err)
+	}
+	if err := control.FinishManualBuy(ctx, *manual, jupiter_autotrade.ManualBuyRouteUnavailable); err != nil {
+		t.Fatal(err)
 	}
 	trade, quote := controlQuote(owner)
 	worse := quote
@@ -273,7 +290,7 @@ func TestScheduledTradeApprovalAndAutomaticModes(t *testing.T) {
 	if err := runner.EnableControl(control); err != nil {
 		t.Fatal(err)
 	}
-	slot := time.Now().UTC().Truncate(time.Minute).Add(-3 * time.Minute)
+	slot := time.Now().UTC().Truncate(time.Minute).Add(-10 * time.Minute)
 	if status, err := runner.Tick(ctx, slot); err != nil || status != "awaiting_approval" {
 		t.Fatalf("manual BUY: %s (%v)", status, err)
 	}
@@ -325,6 +342,46 @@ func TestScheduledTradeApprovalAndAutomaticModes(t *testing.T) {
 	}
 	if strings.Join(executor.automaticSides, ",") != "SELL,BUY" || executor.staged != 2 {
 		t.Fatalf("automatic mode did not prepare both sides directly: %+v", executor)
+	}
+	if _, err := control.Set(ctx, "manual", true); err != nil {
+		t.Fatal(err)
+	}
+	manualRequest := jupiter_autotrade.ManualBuyRequest{
+		ID: "9de6c892-015e-409b-abc5-7ceface87ba0", Symbol: "NVDA", RawAmount: "10000000",
+	}
+	if err := control.RequestBuy(ctx, manualRequest); err != nil {
+		t.Fatal(err)
+	}
+	manual, err := control.NextManualBuy(ctx)
+	if err != nil || manual == nil {
+		t.Fatalf("missing manual request: %+v %v", manual, err)
+	}
+	wallet.ObservedAt = time.Now().UTC()
+	snapshot, err := jupiter_autotrade.WalletFromSnapshot(wallet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := control.StageManualBuy(ctx, *manual, nvdaMint, snapshot, func(_ context.Context, trade jupiter_autotrade.Trade) (jupiter.PreparedSwap, error) {
+		if trade.IntentID != manualRequest.ID || trade.Side != "BUY" || trade.AssetMint != nvdaMint || trade.RawAmount != manualRequest.RawAmount {
+			t.Fatalf("manual request lost its exact terms: %+v", trade)
+		}
+		return prepared, nil
+	})
+	if err != nil || status != jupiter_autotrade.ManualBuyStaged {
+		t.Fatalf("manual buy without research: %s (%v)", status, err)
+	}
+	if err := control.FinishManualBuy(ctx, *manual, status); err != nil {
+		t.Fatal(err)
+	}
+	review, err := control.Waiting(ctx)
+	if err != nil || review == nil || review.ID != manualRequest.ID || executor.sent != 1 {
+		t.Fatalf("manual order must wait for owner confirmation: %+v %v", review, err)
+	}
+	if err := control.Decide(ctx, review.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.DispatchApproved(ctx, review.ID); !errors.Is(err, jupiter_autotrade.ErrReviewUnavailable) {
+		t.Fatalf("declined manual purchase became dispatchable: %v", err)
 	}
 }
 

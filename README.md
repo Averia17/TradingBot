@@ -819,8 +819,8 @@ Research worker перед получением заданий проверяе�
 
 | Manual | Live | Действие |
 |---|---|---|
-| ON | ON или OFF | Покупки и продажи после подтверждения владельца в Telegram |
-| OFF | ON | Автоматические покупки и продажи |
+| ON | ON или OFF | Jupiter сам предлагает сделку и ждёт подтверждения или отклонения в Telegram |
+| OFF | ON | Jupiter сам отправляет сделку и сообщает о подтверждённом исполнении |
 | OFF | OFF | Пауза новых сделок, сверка уже отправленных продолжается |
 
 В личном чате откройте «Торговля Jupiter» или отправьте `/trade`. Кнопки
@@ -830,14 +830,27 @@ Research worker перед получением заданий проверяе�
 - `/trade status` открывает ту же карточку.
 - `/trade manual on` и `/trade manual off` переключают подтверждение.
 - `/trade live on` и `/trade live off` переключают автоматический режим.
+- `/trade buy PLTR 25` запрашивает котировку покупки PLTR на 25 USDC
+  в режиме ручного подтверждения. Сумма задаётся с точностью до шести знаков.
+  Запрос использует текущий список бумаг, подписанный маршрут, баланс кошелька
+  и максимальные издержки 1%. В течение двух минут бот покажет карточку
+  с ценой либо сообщит об исходе запроса. Для другой бумаги сначала нужно
+  закрыть открытую позицию.
 
 Покупка проходит по показанной цене или дешевле, продажа — по показанной
-цене или дороже. Сообщение фиксирует инструмент, расход и минимальное
-получение. Предложение ждёт подтверждения или отклонения владельца.
+цене или дороже. Карточка Jupiter показывает инструмент, цену за единицу,
+расход и минимальное получение. Торговое действие Jupiter запускает подготовку
+карточки автоматически. Дополнительная команда `/trade buy` создаёт запрос
+владельца. Предложение ждёт подтверждения или отклонения владельца.
 При подтверждении планировщик запрашивает свежую котировку и отправляет
 новую транзакцию Solana, если получение по ней не меньше указанного.
 Если цена ухудшилась, бот сообщает об этом, а заявка закрывается без отправки.
 Отклонение и смена любого переключателя отменяют ожидающее предложение.
+
+В автоматическом режиме уведомление публикуется после финализации Solana
+и сверки резерва. Оно показывает фактические количества, среднюю цену обмена,
+сетевую комиссию, время подтверждения в UTC и срок пересмотра, если он задан
+решением. Портфельный отчёт PAPER показывает исследовательские действия.
 
 На стороне планировщика переменные
 `TRADINGBOT_JUPITER_MANUAL_CONFIRMATION` и
@@ -1241,7 +1254,12 @@ Portfolio Analytics читает из PostgreSQL котировки инстру
 [`research-schedule.compose.yaml`](deploy/research/research-schedule.compose.yaml).
 Он включает тот же Go-планировщик через
 `TRADINGBOT_PAPER_RESEARCH_SCHEDULE_ENABLED=true`. Значение `false` выключает
-расписание и сохраняет ручной запуск через `/research`. Для установки нужны
+расписание и сохраняет ручной запуск через `/research`. Если в Telegram уже
+приходит портфельный отчёт PAPER, `TRADINGBOT_TELEGRAM_HIDE_JUPITER_BRIEFS=true`
+скрывает дополнительную почасовую сводку Jupiter. В стеке с overlay
+`research-refresh.compose.yaml` это значение включено по умолчанию.
+Jupiter продолжает анализ, повторные проверки и подготовку предложений.
+Для установки нужны
 отдельные токены планировщика и worker из
 [`provider.compose.yaml`](deploy/research/provider.compose.yaml).
 
@@ -1255,14 +1273,15 @@ docker compose --env-file .env -f deploy/notifications/compose.yaml -f deploy/no
 docker compose --env-file .env -f deploy/research/compose.yaml -f deploy/research/research-refresh.compose.yaml up -d --build --wait trading-api
 ```
 
-Для кнопки в сводке Jupiter задайте в окружениях production и Telegram
+Для кнопки в отдельной сводке Jupiter задайте в окружениях production и Telegram
 `TRADINGBOT_JUPITER_RESEARCH_REPORT_SECRET_FILE` с путём к одному отдельному
 токену из 64 строчных шестнадцатеричных символов. При создании production lock
 и в `deploy_prod.sh` укажите `--operations --jupiter-reports`. Добавьте
 [`jupiter-research-report.compose.yaml`](deploy/notifications/jupiter-research-report.compose.yaml)
 к действующим Compose-файлам Telegram поверх `operations.compose.yaml`.
 Notifications читает `GET /v1/research/jupiter-reports/{job_id}` у
-`prod-trading-api`. Ручной PAPER-анализ использует свои прежние настройки.
+`prod-trading-api`. Для доставки отдельной сводки в чате с PAPER включите
+`TRADINGBOT_TELEGRAM_HIDE_JUPITER_BRIEFS=false`.
 
 Для выполнения `/research` также нужен запущенный research worker с настройкой
 провайдера. [HTTP-контракт списка бумаг](services/trading-api/internal/contract/portfolio-watchlist-http.schema.json).

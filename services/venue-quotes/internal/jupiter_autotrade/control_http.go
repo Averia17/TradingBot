@@ -47,6 +47,14 @@ func NewControlHandler(control *Control, token string) (http.Handler, error) {
 			Result *ReviewResult `json:"result"`
 		}{review, result}, err)
 	})
+	mux.HandleFunc("POST "+ControlPath+"buy-requests", func(w http.ResponseWriter, r *http.Request) {
+		var input ManualBuyRequest
+		if !readControlRequest(w, r, &input) {
+			controlReply(w, nil, ErrStoreInvalid)
+			return
+		}
+		controlReply(w, nil, control.RequestBuy(r.Context(), input))
+	})
 	mux.HandleFunc("POST "+ControlPath+"reviews/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			Approve *bool `json:"approve"`

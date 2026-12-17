@@ -166,10 +166,10 @@ func usageError() error {
 func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, report alertReporter) error {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Minute)
 	defer cancel()
-	return scheduled(ctx, getenv, accountDSN, executionDSN, checkOnly, nil, report)
+	return scheduled(ctx, getenv, accountDSN, executionDSN, checkOnly, nil, nil, report)
 }
 
-func scheduled(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, approved *jupiter_autotrade.Review, report alertReporter) error {
+func scheduled(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, approved *jupiter_autotrade.Review, manual *manualBuyAttempt, report alertReporter) error {
 	if !checkOnly && !jupiter_autotrade.XStocksResearchOpen(time.Now()) {
 		slog.Info("scheduled Jupiter research skipped", "status", "market_closed")
 		return nil
@@ -195,6 +195,10 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		mode, err := control.Mode(ctx)
 		if err != nil {
 			return err
+		}
+		if manual != nil && (!mode.Manual || mode.Revision != manual.buy.Revision) {
+			manual.status = jupiter_autotrade.ManualBuyBlocked
+			return nil
 		}
 		if !mode.Manual && (!mode.Live || approved != nil) {
 			return reconcile(ctx, getenv, accountDSN, executionDSN, report)
@@ -240,7 +244,8 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
-	if approved == nil {
+	defer source.CloseIdleConnections()
+	if approved == nil && manual == nil {
 		if err := source.CheckAccess(ctx); err != nil {
 			return err
 		}
@@ -309,6 +314,10 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		return err
 	}
 	if pending {
+		if manual != nil {
+			manual.status = jupiter_autotrade.ManualBuyBlocked
+			return nil
+		}
 		reconciler, err := jupiter_autotrade.NewSettlementReconciler(policy.Owner(), chain, accounts, sender)
 		if err != nil {
 			return err
@@ -355,6 +364,9 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 			return jupiter_autotrade.Wallet{}, jupiter_autotrade.ErrWalletNotReady
 		}
 		return fresh, err
+	}
+	if manual != nil {
+		return manual.stage(ctx, config, wallet, control, executor)
 	}
 	observe, closeObserver := newShadowObserver(journal, config, getenv, market, chain)
 	defer closeObserver()
