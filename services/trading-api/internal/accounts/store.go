@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"tradingbot/trading-api/internal/postgres_startup"
 )
 
 var (
@@ -72,6 +74,10 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		return nil, errors.New("configure paper PostgreSQL pool")
 	}
 	store := &Store{pool: pool}
+	if err := postgres_startup.Wait(ctx, pool); err != nil {
+		store.Close()
+		return nil, err
+	}
 	if err := store.migrate(ctx); err != nil {
 		store.Close()
 		return nil, err

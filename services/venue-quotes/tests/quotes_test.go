@@ -34,6 +34,35 @@ func TestQuoteRoundTrip_Success(t *testing.T) {
 	}
 }
 
+func TestJupiterZRoundTrip(t *testing.T) {
+	const path = "/v1/quotes/round-trip/jupiterz"
+	for _, tt := range []struct{ name, sellRouter string }{
+		{"success", "jupiterz"},
+		{"unexpected_sell_router", "metis"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			buy := mockJupiterZQuote(t, usdcMint, usdtMint, "100000000", "67800123", "jupiterz")
+			sell := mockJupiterZQuote(t, usdtMint, usdcMint, "67800123", "99123456", tt.sellRouter)
+			server := setupQuotes(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("inputMint") == usdcMint {
+					buy(w, r)
+					return
+				}
+				sell(w, r)
+			}))
+			if tt.sellRouter != "jupiterz" {
+				expectCode(t, server, http.MethodPost, path, quoteJSON, false, http.StatusBadGateway, "quote_provider_unavailable")
+				return
+			}
+			got := adapterCall[quotes.RoundTripObservation](t, t.Context(), server, http.MethodPost, path, quoteJSON, false, http.StatusOK)
+			if got.Buy.Route != "jupiterz" || got.Sell.Route != "jupiterz" ||
+				got.Sell.InAmount != got.Buy.OutAmount || got.QuoteCostRaw != "876544" || got.QuoteCostBPS != "87.6544" {
+				t.Fatalf("JupiterZ round-trip = %+v", got)
+			}
+		})
+	}
+}
+
 func TestQuotesDoesNotServeOrderBooks(t *testing.T) {
 	server := setupQuotes(t, noProviderCalls(t))
 	response, err := server.Client().Get(server.URL + "/v1/order-book?symbol=NVDA")

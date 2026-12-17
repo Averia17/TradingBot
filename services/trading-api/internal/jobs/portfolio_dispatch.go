@@ -12,6 +12,7 @@ import (
 	"github.com/goware/pgqueue"
 	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"tradingbot/trading-api/internal/contract"
 )
@@ -62,6 +63,9 @@ func (s *Store) RunPortfolioDispatch(ctx context.Context, brokers []string, topi
 		return
 	}
 	defer producer.Close()
+	if !waitForPortfolioDispatchTopic(ctx, producer, topic) {
+		return
+	}
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		retryPortfolioDispatch(ctx, "publish portfolio research", func(ctx context.Context) error {
@@ -78,6 +82,39 @@ func (s *Store) RunPortfolioDispatch(ctx context.Context, brokers []string, topi
 		})
 	})
 	workers.Wait()
+}
+
+func waitForPortfolioDispatchTopic(ctx context.Context, client *kgo.Client, topic string) bool {
+	// Delay claiming, leaving the durable outbox available while Kafka recovers.
+	request := kmsg.NewPtrMetadataRequest()
+	request.Topics = []kmsg.MetadataRequestTopic{{Topic: &topic}}
+	warnAt := time.Now().Add(time.Minute)
+	warned := false
+	for ctx.Err() == nil {
+		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+		metadata, err := request.RequestWith(probe, client)
+		cancel()
+		if err == nil && len(metadata.Topics) == 1 && metadata.Topics[0].ErrorCode == 0 {
+			partitions := metadata.Topics[0].Partitions
+			ready := len(partitions) > 0
+			for _, partition := range partitions {
+				ready = ready && partition.ErrorCode == 0 && partition.Leader >= 0
+			}
+			if ready {
+				return true
+			}
+		}
+		if !warned && ctx.Err() == nil && !time.Now().Before(warnAt) {
+			slog.Warn("portfolio dispatch waiting for Kafka", "topic", topic)
+			warned = true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(2 * time.Second):
+		}
+	}
+	return false
 }
 
 func retryPortfolioDispatch(ctx context.Context, operation string, run func(context.Context) error) {

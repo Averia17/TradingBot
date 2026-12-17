@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"tradingbot/notifications/internal/fill_event"
 	"tradingbot/notifications/internal/notifications"
@@ -49,14 +50,18 @@ type telegramPhoto struct {
 }
 
 type telegramStub struct {
-	updates   chan json.RawMessage
-	replies   chan telegramMessage
-	photos    chan telegramPhoto
-	menus     chan []string
-	menuSet   atomic.Bool
-	offset    atomic.Int64
-	clicks    atomic.Int64
-	editError atomic.Pointer[string]
+	updates       chan json.RawMessage
+	replies       chan telegramMessage
+	photos        chan telegramPhoto
+	menus         chan []string
+	menuSet       atomic.Bool
+	offset        atomic.Int64
+	clicks        atomic.Int64
+	editError     atomic.Pointer[string]
+	nextMessageID atomic.Int64
+	messageDate   atomic.Int64
+	deleteCalls   chan []int64
+	deleteError   atomic.Bool
 }
 
 func testTelegram(t *testing.T, handler http.HandlerFunc) *notifications.Telegram {
@@ -98,7 +103,7 @@ func telegramCommands(t *testing.T) (*notifications.Telegram, *telegramStub) {
 	t.Helper()
 	stub := &telegramStub{
 		updates: make(chan json.RawMessage, 16), replies: make(chan telegramMessage, 16), menus: make(chan []string, 1),
-		photos: make(chan telegramPhoto, 4),
+		photos: make(chan telegramPhoto, 4), deleteCalls: make(chan []int64, 4),
 	}
 	bot := testTelegram(t, func(w http.ResponseWriter, r *http.Request) {
 		method, valid := strings.CutPrefix(r.URL.Path, "/bot"+fakeToken+"/")
@@ -163,6 +168,26 @@ func telegramCommands(t *testing.T) (*notifications.Telegram, *telegramStub) {
 		case "answerCallbackQuery":
 			stub.clicks.Add(1)
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case "deleteMessages":
+			var body struct {
+				ChatID int64   `json:"chat_id"`
+				IDs    []int64 `json:"message_ids"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ChatID != chatID || len(body.IDs) < 1 || len(body.IDs) > 100 {
+				t.Errorf("invalid Telegram delete request: %+v (%v)", body, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			select {
+			case stub.deleteCalls <- body.IDs:
+			case <-r.Context().Done():
+				return
+			}
+			if stub.deleteError.Swap(false) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
 		case "sendPhoto":
 			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 			file, header, err := r.FormFile("photo")
@@ -192,7 +217,7 @@ func telegramCommands(t *testing.T) (*notifications.Telegram, *telegramStub) {
 			}
 			body.Edited = method == "editMessageText"
 			if body.Edited {
-				if body.MessageID != 10 {
+				if body.MessageID != 10 && stub.nextMessageID.Load() == 0 {
 					t.Errorf("editing unexpected message ID %d", body.MessageID)
 				}
 				if description := stub.editError.Swap(nil); description != nil {
@@ -200,10 +225,18 @@ func telegramCommands(t *testing.T) (*notifications.Telegram, *telegramStub) {
 					fmt.Fprintf(w, `{"ok":false,"error_code":400,"description":%q}`, *description)
 					return
 				}
+			} else if stub.nextMessageID.Load() != 0 {
+				body.MessageID = stub.nextMessageID.Add(1)
+			} else {
+				body.MessageID = 10
+			}
+			date := stub.messageDate.Swap(0)
+			if date == 0 {
+				date = time.Now().Unix()
 			}
 			select {
 			case stub.replies <- body:
-				writeTelegramSuccess(w)
+				fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"date":%d,"chat":{"id":%d,"type":"private"}}}`, body.MessageID, date, chatID)
 			case <-r.Context().Done():
 			}
 		default:
@@ -224,9 +257,13 @@ func (s *telegramStub) click(updateID, user int64, data string) {
 }
 
 func (s *telegramStub) clickMessage(updateID, user int64, data, message string) {
+	s.clickCard(updateID, user, data, telegramMessage{MessageID: 10, Text: message})
+}
+
+func (s *telegramStub) clickCard(updateID, user int64, data string, card telegramMessage) {
 	s.updates <- json.RawMessage(fmt.Sprintf(`{"update_id":%d,"callback_query":{"id":"fixture-%d",
-		"from":{"id":%d},"message":{"message_id":10,"chat":{"id":%d,"type":"private"},"text":%q},"data":%q}}`,
-		updateID, updateID, user, chatID, message, data))
+		"from":{"id":%d},"message":{"message_id":%d,"chat":{"id":%d,"type":"private"},"text":%q},"data":%q}}`,
+		updateID, updateID, user, card.MessageID, chatID, card.Text, data))
 }
 
 func writeTelegramSuccess(w http.ResponseWriter) {

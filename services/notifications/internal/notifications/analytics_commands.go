@@ -35,7 +35,8 @@ type PortfolioCommands struct {
 	cache           [maxCachedReports]cachedPortfolio
 	nextCache       int
 	researchMu      sync.Mutex
-	researchReports [2]cachedResearch
+	researchReports [3]cachedResearch
+	jupiterResearch *researchClient
 }
 
 type cachedPortfolio struct {
@@ -242,7 +243,7 @@ func (c *PortfolioCommands) handleCallback(ctx context.Context, id, data string,
 		return nil
 	}
 	if action, ok := strings.CutPrefix(data, menuCallbackPrefix); ok {
-		return c.handleMenuCallback(ctx, id, action, messageID)
+		return c.handleMenuCallback(ctx, id, action, messageID, messageText)
 	}
 	if page, ok := strings.CutPrefix(data, "health-page:"); ok && c.health != nil {
 		return c.handleHealthPage(ctx, id, page, messageID)
@@ -255,6 +256,9 @@ func (c *PortfolioCommands) handleCallback(ctx context.Context, id, data string,
 	}
 	if c.research != nil && strings.HasPrefix(data, "research:") {
 		return c.handleResearchCallback(ctx, id, data, messageID)
+	}
+	if c.jupiterResearch != nil && strings.HasPrefix(data, "research:"+jupiterResearchKeyPrefix) {
+		return c.handleResearchNavigation(ctx, id, data, messageID)
 	}
 	if period, ok := strings.CutPrefix(data, "period:"); ok && c.analytics != nil &&
 		(period == "7d" || period == "30d" || period == "all") {

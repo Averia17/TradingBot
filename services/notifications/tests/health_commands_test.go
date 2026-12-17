@@ -84,7 +84,7 @@ func TestHealthAlertWithoutTelegramCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	config := fmt.Sprintf(`[{"name":"Jupiter","url":%q,"mode":"checks","alert":true}]`, api.URL)
+	config := fmt.Sprintf(`[{"name":"Jupiter","url":%q,"mode":"checks","alert":true,"startup_grace_seconds":1}]`, api.URL)
 	if err := cmd.ConfigureHealth(config, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +92,43 @@ func TestHealthAlertWithoutTelegramCommand(t *testing.T) {
 	if !strings.Contains(message, "Jupiter") || !strings.Contains(message, "scheduler") ||
 		!strings.Contains(message, "preflight_not_ready") || strings.Contains(message, "submission_db") || strings.Contains(message, api.URL) {
 		t.Fatalf("unexpected automatic alert %q", message)
+	}
+}
+
+func TestHealthAlertWaitsForStartup(t *testing.T) {
+	var probes atomic.Int32
+	recovered := make(chan struct{})
+	api := testServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		switch probes.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"checks":{"scheduler":"preflight_not_ready"}}`)
+			return
+		case 2:
+			close(recovered)
+		}
+		fmt.Fprint(w, `{"checks":{"scheduler":"ok"}}`)
+	})
+	bot, stub := telegramCommands(t)
+	cmd, err := notifications.NewPortfolioCommands(bot, "", fmt.Sprint(ownerID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(`[{"name":"Jupiter","url":%q,"mode":"checks","alert":true}]`, api.URL)
+	if err := cmd.ConfigureHealth(config, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx := runCommands(t, cmd)
+	select {
+	case message := <-stub.replies:
+		t.Fatalf("startup failure sent an alert: %q", message.Text)
+	case <-recovered:
+	case <-ctx.Done():
+		t.Fatal("startup health check did not recover")
+	}
+	stub.command(1, ownerID, "/health")
+	if message := reply(t, ctx, stub).Text; !strings.Contains(message, "Проверок пройдено — 2") {
+		t.Fatalf("expected the health report without a startup alert, got %q", message)
 	}
 }
 

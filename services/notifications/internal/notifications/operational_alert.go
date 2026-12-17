@@ -18,7 +18,7 @@ var alertSource = regexp.MustCompile(`^[a-z][a-z0-9-]{0,47}$`)
 var alertCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 var alertReference = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$`)
 
-func decodeAlert(raw []byte) (string, string, error) {
+func decodeAlert(raw []byte) (string, notificationMessage, error) {
 	var event struct {
 		Version   string `json:"schema_version"`
 		Source    string `json:"source"`
@@ -27,24 +27,28 @@ func decodeAlert(raw []byte) (string, string, error) {
 		Detail    string `json:"detail,omitempty"`
 	}
 	if len(raw) > 16<<10 {
-		return "", "", errors.New("operational alert exceeds size limit")
+		return "", notificationMessage{}, errors.New("operational alert exceeds size limit")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&event); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF ||
 		event.Version != "1" || !alertSource.MatchString(event.Source) ||
 		!alertCode.MatchString(event.Code) || !alertReference.MatchString(event.Reference) {
-		return "", "", errors.New("invalid operational alert")
+		return "", notificationMessage{}, errors.New("invalid operational alert")
 	}
 	digest := sha256.Sum256([]byte(event.Source + "\n" + event.Code + "\n" + event.Reference))
 	if event.Source == "jupiter-autotrade" && event.Code == "research_follow_ups" {
 		if event.Detail == "" || len(event.Detail) > 3500 || strings.TrimSpace(event.Detail) != event.Detail {
-			return "", "", errors.New("invalid research brief")
+			return "", notificationMessage{}, errors.New("invalid research brief")
 		}
-		return hex.EncodeToString(digest[:]), event.Detail + "\n\nЗадание — " + event.Reference, nil
+		message := notificationMessage{text: event.Detail + "\n\nЗадание — " + event.Reference}
+		if researchUUID.MatchString(event.Reference) {
+			message.jupiterJobID = event.Reference
+		}
+		return hex.EncodeToString(digest[:]), message, nil
 	}
 	if event.Detail != "" || len(raw) > 1024 {
-		return "", "", errors.New("invalid operational alert detail")
+		return "", notificationMessage{}, errors.New("invalid operational alert detail")
 	}
 	copy := describeAlert(event.Source, event.Code)
 	reference := "Операция — " + event.Reference
@@ -61,7 +65,7 @@ func decodeAlert(raw []byte) (string, string, error) {
 	}
 	message := fmt.Sprintf("⚠ %s\n\n%s\n%s\n\n%s\nДиагностика — %s · %s",
 		copy.category, copy.detail, copy.action, reference, event.Source, event.Code)
-	return hex.EncodeToString(digest[:]), message, nil
+	return hex.EncodeToString(digest[:]), notificationMessage{text: message}, nil
 }
 
 type alertCopy struct {

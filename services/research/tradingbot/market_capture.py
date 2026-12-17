@@ -1,7 +1,7 @@
 """Capture Yahoo prices and completed-session indicators through pinned libraries."""
 
 from collections.abc import Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -16,6 +16,8 @@ from tradingbot.snapshots import ArchiveRecord
 
 _SYMBOL = TypeAdapter(Symbol)
 _OHLCV = ("Open", "High", "Low", "Close", "Volume")
+_MINUTE = timedelta(minutes=1)
+_SESSION_PRICE_MAX_AGE = timedelta(minutes=30)
 ADJUSTED_CLOSE_SESSIONS = 126
 BENCHMARK_SYMBOL = "SPY"
 BENCHMARK_RECORD = "market-benchmark-spy"
@@ -87,8 +89,79 @@ def _earnings_calendar(snapshot, session_date: date, yahoo_symbol: str) -> dict:
     return result
 
 
-def capture_market(symbol: str, *, include_calendar: bool = True) -> tuple[ArchiveRecord, ArchiveRecord]:
-    """Return the last regular trade and indicators known at one capture cutoff."""
+def _session_at(periods: dict, at: datetime) -> str:
+    return next((name for name, (start, end) in periods.items() if start <= at < end),
+                "closed" if periods else "unknown")
+
+
+def _extended_hours_minute(ticker, symbol: str, session: str, bounds: tuple[datetime, datetime]) -> dict | None:
+    try:
+        minutes = ticker.history(
+            period="1d", interval="1m", auto_adjust=False, actions=False, prepost=True, timeout=5,
+        )
+        metadata = ticker.get_history_metadata()
+        if metadata.get("symbol") != symbol or metadata.get("currency") != "USD":
+            return None
+        if "Close" not in minutes or not isinstance(minutes.index, pd.DatetimeIndex) or minutes.index.has_duplicates:
+            return None
+        cutoff = datetime.now(UTC)
+        start, end = bounds
+        for stamp, value in minutes["Close"].sort_index(ascending=False).items():
+            opened = _timestamp(stamp)
+            observed = opened + _MINUTE
+            if opened < start or observed > min(end, cutoff) or cutoff - observed > _SESSION_PRICE_MAX_AGE:
+                continue
+            price = _decimal(value)
+            if Decimal(price) > 0:
+                return {"session": session, "price_usd": price, "observed_at": observed.isoformat()}
+    except Exception:
+        # A failed optional minute feed leaves the regular reference and daily indicators usable.
+        return None
+    return None
+
+
+def current_equity_price(record: ArchiveRecord, as_of: datetime) -> dict:
+    """Resolve the observed price against the active equity session at the research cutoff."""
+    payload = record.payload
+    unavailable = {"session": "unknown", "status": "unavailable"}
+    try:
+        periods = {name: (_timestamp(bounds[0]), _timestamp(bounds[1]))
+                   for name, bounds in payload.get("session_bounds", {}).items()}
+        session = _session_at(periods, as_of)
+        if session == "closed" and as_of - record.available_at > _SESSION_PRICE_MAX_AGE:
+            session = "unknown"
+        unavailable["session"] = session
+        if session not in {"pre", "regular", "post"} or payload.get("currency") != "USD":
+            return unavailable
+        start, end = periods[session]
+        if session == "regular":
+            observed = record.event_time
+            price = payload["price_usd"]
+            basis = "regular_market_last_trade"
+            in_session = start <= observed < end
+        else:
+            minute = payload["extended_hours_minute"]
+            if minute["session"] != session:
+                return unavailable
+            observed = _timestamp(minute["observed_at"])
+            price = minute["price_usd"]
+            basis = "completed_minute_close"
+            in_session = start <= observed - _MINUTE and observed <= end
+        if (
+            in_session and as_of - _SESSION_PRICE_MAX_AGE <= observed <= record.available_at <= as_of
+            and isinstance(price, str) and Decimal(price).is_finite() and Decimal(price) > 0
+        ):
+            return {"session": session, "status": "available", "currency": "USD",
+                    "price_usd": price, "observed_at": observed.isoformat(), "basis": basis}
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, InvalidOperation):
+        pass
+    return unavailable
+
+
+def capture_market(
+    symbol: str, *, include_calendar: bool = True, include_extended: bool = True,
+) -> tuple[ArchiveRecord, ArchiveRecord]:
+    """Return regular trade evidence, optional extended-hours prices and completed daily indicators."""
     symbol = _SYMBOL.validate_python(symbol)
     yahoo_symbol = "BRK-B" if symbol == "BRK.B" else symbol
     ticker = yf.Ticker(yahoo_symbol)
@@ -126,10 +199,12 @@ def capture_market(symbol: str, *, include_calendar: bool = True) -> tuple[Archi
             if start >= end:
                 raise ValueError("Yahoo session bounds are not ordered")
             periods[name] = (start, end)
-    session = "closed" if periods else "unknown"
-    for name, (start, end) in periods.items():
-        if start <= cutoff < end:
-            session = name
+    session = _session_at(periods, cutoff)
+    extended = None
+    if include_extended and session in {"pre", "post"}:
+        extended = _extended_hours_minute(ticker, yahoo_symbol, session, periods[session])
+        cutoff = datetime.now(UTC)
+        session = _session_at(periods, cutoff)
 
     if (
         not isinstance(history, pd.DataFrame)
@@ -160,8 +235,8 @@ def capture_market(symbol: str, *, include_calendar: bool = True) -> tuple[Archi
     daily = daily[(daily.index.date < today) | ((daily.index.date == today) & today_closed)]
     if daily.empty:
         raise ValueError("Yahoo history contains no completed daily session")
-    ohlcv = daily.loc[:, list(_OHLCV)]
-    for row in ohlcv.itertuples(index=False, name=None):
+    invalid_ranges = []
+    for index, row in enumerate(daily.loc[:, list(_OHLCV)].itertuples(index=False, name=None)):
         values = [Decimal(str(value)) for value in row]
         if (
             any(not value.is_finite() for value in values)
@@ -172,9 +247,18 @@ def capture_market(symbol: str, *, include_calendar: bool = True) -> tuple[Archi
             raise ValueError("Yahoo completed daily OHLCV contains invalid values")
         opening, high, low, close, _ = values
         if high < max(opening, close, low) or low > min(opening, close, high):
-            raise ValueError("Yahoo completed daily price range is inconsistent")
+            invalid_ranges.append(index)
 
-    statistics = StockDataFrame.retype(ohlcv.copy())
+    skipped_session = None
+    if invalid_ranges:
+        if len(invalid_ranges) != 1 or len(daily) == 1:
+            raise ValueError("Yahoo completed daily price range is inconsistent")
+        invalid = invalid_ranges[0]
+        skipped_session = daily.index[invalid].date().isoformat()
+        # Keep a contiguous indicator window and never use the invalid candle.
+        daily = daily.iloc[:invalid] if invalid == len(daily) - 1 else daily.iloc[invalid + 1:]
+
+    statistics = StockDataFrame.retype(daily.loc[:, list(_OHLCV)].copy())
     indicators = {}
     for name, (column, warmup) in _INDICATORS.items():
         if len(daily) >= warmup:
@@ -199,7 +283,13 @@ def capture_market(symbol: str, *, include_calendar: bool = True) -> tuple[Archi
         available_at=cutoff,
         ingested_at=cutoff,
         payload=shared
-        | {"price_usd": price, "quote_type": "regular_market_last_trade", "session": session},
+        | {
+            "price_usd": price,
+            "quote_type": "regular_market_last_trade",
+            "session": session,
+            "session_bounds": {name: [start.isoformat(), end.isoformat()] for name, (start, end) in periods.items()},
+        }
+        | ({"extended_hours_minute": extended} if extended is not None else {}),
     )
     technical = ArchiveRecord(
         kind="bar",
@@ -224,6 +314,7 @@ def capture_market(symbol: str, *, include_calendar: bool = True) -> tuple[Archi
             "indicators": indicators,
         }
         | ({"yahoo_adjusted_closes": adjusted_closes} if adjusted_closes else {})
+        | ({"excluded_daily_session": skipped_session} if skipped_session else {})
         | ({"earnings_calendar": _earnings_calendar(calendar, today, yahoo_symbol)} if include_calendar else {}),
     )
     return trade, technical
@@ -231,7 +322,7 @@ def capture_market(symbol: str, *, include_calendar: bool = True) -> tuple[Archi
 
 def capture_benchmark() -> ArchiveRecord | None:
     try:
-        _, technical = capture_market(BENCHMARK_SYMBOL, include_calendar=False)
+        _, technical = capture_market(BENCHMARK_SYMBOL, include_calendar=False, include_extended=False)
     except Exception:
         # A benchmark is context for research and can be unavailable independently of the watchlist.
         return None

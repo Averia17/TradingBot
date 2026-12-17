@@ -71,7 +71,7 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, allo
 		paper = accountClient
 	}
 	if dsn != "" {
-		startup, cancel := context.WithTimeout(ctx, 10*time.Second)
+		startup, cancel := context.WithTimeout(ctx, time.Minute)
 		store, err = jobs.Open(startup, dsn)
 		cancel()
 		if err != nil {
@@ -98,6 +98,21 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, allo
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", researchRoles.wrap(handler))
+	jupiterReportToken, err := readCredential(os.Getenv, "TRADINGBOT_TELEGRAM_JUPITER_REPORT_TOKEN")
+	if err != nil {
+		return err
+	}
+	if jupiterReportToken != "" {
+		digest := researchCredentialDigest(jupiterReportToken)
+		if store == nil || !researchRoles.enabled || digest == researchRoles.scheduler || digest == researchRoles.worker {
+			return errors.New("Jupiter reports require protected job storage and a distinct read-only credential")
+		}
+		report, err := trading_api.NewJupiterResearchReportHandler(jupiterReportToken, identityRegistrySHA256, store)
+		if err != nil {
+			return err
+		}
+		mux.Handle("GET "+trading_api.JupiterResearchReportPath+"{id}", report)
+	}
 	if paperRoutes != nil {
 		mux.Handle(paperAPIPath, paperCaller.wrap(handler))
 	}

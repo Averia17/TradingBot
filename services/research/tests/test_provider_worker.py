@@ -23,6 +23,66 @@ from tradingbot.snapshots import ArchiveReference
 
 CONFIG = {"llm_provider": "chatgpt", "deep_think_llm": "gpt-5.4"}
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "selection"
+pytestmark = pytest.mark.usefixtures("provider_startup_available")
+
+
+@pytest.mark.parametrize(
+    ("auth_outage", "outage_seconds", "expected"),
+    [
+        (True, 10, []),
+        (True, 95, ["chatgpt_auth_unavailable"]),
+        (False, 10, []),
+    ],
+    ids=["transient_auth", "sustained_auth", "transient_model_api"],
+)
+def test_worker_waits_for_provider_before_claiming(
+    tmp_path, monkeypatch, control_server, auth_outage, outage_seconds, expected,
+):
+    _, registry = prepared_job(tmp_path, "local_archive")
+    stop = Event()
+    checks = iter((0, outage_seconds, outage_seconds + 1))
+    clock = 0
+    claim_times = []
+    monkeypatch.setattr(worker, "monotonic", lambda: clock)
+    monkeypatch.setattr(worker, "_PROVIDER_STARTUP_POLL_SECONDS", 0.001)
+
+    def provider_status(_):
+        nonlocal clock
+        clock = next(checks)
+        return {"chatgpt_auth_api": "connection_failed" if auth_outage and clock <= outage_seconds else "ok"}
+
+    def model_status(host, path):
+        assert (host, path) == ("api.openai.com", "/v1/models")
+        return "connection_failed" if not auth_outage and clock <= outage_seconds else "http_401"
+
+    monkeypatch.setattr(prepared_provider, "provider_readiness", provider_status)
+    monkeypatch.setattr(worker, "https_read_status", model_status)
+
+    def respond(method, path, headers, body):
+        if (method, path) == ("GET", "/v1/capabilities"):
+            return 200, {
+                "research_call_usage": True,
+                "research_job_schema_versions": ["0.3"],
+                "research_result_schema_versions": ["0.4"],
+            }
+        assert (method, path) == ("POST", "/v1/research/jobs/claim")
+        claim_times.append(clock)
+        stop.set()
+        return 204, None
+
+    with (
+        control_server(respond) as (origin, _),
+        control_server(lambda *_: (202, None)) as (outbox, alerts),
+    ):
+        monkeypatch.setenv("TRADINGBOT_ALERT_URL", outbox + "/v1/operations/alerts")
+        monkeypatch.setenv("TRADINGBOT_ALERT_TOKEN", "a" * 32)
+        worker.run_worker(
+            origin, "provider-test", stop=stop, archive_root=tmp_path,
+            identity_registry=registry, provider_config=CONFIG, poll_interval=0.001,
+        )
+
+    assert claim_times == [outage_seconds + 1]
+    assert [json.loads(body)["code"] for _, _, _, body in alerts] == expected
 
 
 @pytest.mark.parametrize(
@@ -101,7 +161,7 @@ def prepared_job(root, source_mode):
     }, registry
 
 
-@pytest.mark.parametrize("source", ["session_close", "sec_earnings"])
+@pytest.mark.parametrize("source", ["session_close", "sec_earnings", "intraday_breakout"])
 def test_scoped_follow_up_sends_only_pinned_archive_trigger(tmp_path, monkeypatch, source):
     request, registry = prepared_job(tmp_path, "local_archive")
     binding, = request["security_bindings"]
@@ -123,6 +183,14 @@ def test_scoped_follow_up_sends_only_pinned_archive_trigger(tmp_path, monkeypatc
         evidence.update(currency="USD", event_time_basis="daily_bar_label", session_date="2026-11-18", close="98.25")
         event_time = occurred - timedelta(hours=16)
         operator, threshold = "at_or_below", "100"
+    elif source == "intraday_breakout":
+        provider, kind, record_id = "yahoo-finance", "bar", "intraday-breakout"
+        evidence.update(currency="USD", event_time_basis="completed_minute_end", price_usd="120.84739685")
+        ingested = datetime.now(UTC) - timedelta(seconds=1)
+        occurred = ingested.replace(second=0, microsecond=0)
+        event_time = occurred
+        operator, threshold = None, None
+        request["portfolio"]["positions"] = []
     else:
         provider, kind, record_id = "sec-edgar", "filing", "sec-earnings-fixture"
         evidence.update(form="8-K", items="2.02,9.01", cik=entry["sec_cik"])
@@ -148,6 +216,8 @@ def test_scoped_follow_up_sends_only_pinned_archive_trigger(tmp_path, monkeypatc
     }
     if source == "session_close":
         event["price_usd"] = "98.25"
+    elif source == "intraday_breakout":
+        event["price_usd"] = "120.84739685"
     request["follow_up_observation"] = {
         "parent_job_id": str(uuid4()), "expires_at": deadline.isoformat(),
         "observed_at": as_of.isoformat(), "observed_price_usd": "105",
@@ -191,7 +261,7 @@ def test_scoped_follow_up_sends_only_pinned_archive_trigger(tmp_path, monkeypatc
     if source == "session_close":
         assert observation["archive_event"]["price_usd"] == "98.25"
 
-    event["record_id"] = "missing-from-pinned-archive"
+    event["revision"] = 2
     with pytest.raises(prepared_provider.ResearchFailure) as failure:
         prepared_provider.analyze_prepared_provider(request, 1, deadline, Event(), **options)
     assert failure.value.code == prepared_provider.ResearchFailureCode.ARCHIVE_UNAVAILABLE
@@ -232,6 +302,17 @@ def archive_adjusted_closes(root, job, registry):
         },
     }
     archive["records"].extend([technical, technical | {"revision": 2, "ingested_at": "2026-11-18T11:00:00Z"}])
+    archive["records"].append({
+        "kind": "bar", "symbol": "TSLA", "provider": "yahoo-finance", "record_id": "market-price", "revision": 1,
+        "event_time": "2026-11-17T21:00:00Z", "available_at": "2026-11-18T09:59:05Z",
+        "ingested_at": "2026-11-18T09:59:05Z",
+        "payload": {
+            "security_id": entry["security_id"], "currency": "USD", "price_usd": "123.00",
+            "quote_type": "regular_market_last_trade", "session": "pre",
+            "session_bounds": {"pre": ["2026-11-18T09:00:00Z", "2026-11-18T14:30:00Z"]},
+            "extended_hours_minute": {"session": "pre", "price_usd": "127.50", "observed_at": "2026-11-18T09:59:00Z"},
+        },
+    })
     archive["records"].append(technical | {
         "kind": "macro", "symbol": None, "record_id": "market-benchmark-spy",
         "payload": {
@@ -352,6 +433,11 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
         assert "benchmark" not in json.loads(prompt["reports"]["TSLA"]["market_report"])
         instrument_risk = risk["instruments"]["TSLA"]
         if adjusted_history:
+            market_report = json.loads(prompt["reports"]["TSLA"]["market_report"])
+            assert market_report["current_equity_price"] == {
+                "status": "available", "session": "pre", "currency": "USD", "price_usd": "127.50",
+                "basis": "completed_minute_close", "observed_at": "2026-11-18T09:59:00+00:00",
+            }
             assert instrument_risk["status"] == "available"
             assert instrument_risk["from"] == "2026-10-19"
             assert instrument_risk["to"] == "2026-11-17"
@@ -372,6 +458,9 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             assert "Write the thesis and invalidation conditions in Russian" in messages[0].content
             assert "first element of thesis" in messages[0].content
+            assert "Start directly with the main evidence-based reason" in messages[0].content
+            assert "The heading already shows the ticker and action" in messages[0].content
+            assert "For HOLD on an unheld symbol, name the concrete missing confirmation" in messages[0].content
             if strategy_profile is not None:
                 assert "supported price setup or catalyst over 1–72 hours" in messages[0].content
             early_entry = "before a completed-session close or an intraday volume confirmation"
@@ -502,8 +591,9 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
     if adjusted_history:
         market_report = result["reports"]["TSLA"]["market_report"]
         saved_market = json.loads(market_report)
-        technical, = [row for row in saved_market["records"] if row["provider"] == "yahoo-finance"]
+        technical, = [row for row in saved_market["records"] if row["record_id"] == "completed-daily-technical"]
         assert technical["revision"] == 1 and len(technical["payload"]["yahoo_adjusted_closes"]) == 23
+        assert saved_market["current_equity_price"]["price_usd"] == "127.50"
         assert result["batch"]["evidence_hashes"]["TSLA:market_report"] == hashlib.sha256(market_report.encode()).hexdigest()
         assert saved_market["benchmark"]["payload"]["benchmark"] == "SPY"
     metadata = result["metadata"]
@@ -597,19 +687,26 @@ def test_native_tradingagents_provider_dispatches_at_most_once(
     monkeypatch.setenv("TRADINGAGENTS_OPENAI_REASONING_EFFORT", "medium")
     sent = tmp_path / "provider-dispatched"
     response_format = tmp_path / "provider-response-format.json"
-    held = portfolio and action != "BUY"
+    is_scoped_follow_up = portfolio and action == "HOLD" and provider == "openai"
+    held = portfolio and (action in {"ADD", "REDUCE", "SELL"} or is_scoped_follow_up)
     if held:
         request["portfolio"]["positions"] = [{
             "symbol": "TSLA", "instrument_id": "fixture:TSLA",
             "quantity": "1", "mark_price_usd": "110",
         }]
-    review_hours = 24 if portfolio and action != "SELL" else None
+    review_hours = 24 if (portfolio and action == "BUY") or (held and action != "SELL") else None
     follow_up_plan = {
         "delay_seconds": 137, "interval_seconds": 23, "max_checks": 73,
         "price_operator": "at_or_below", "price_usd": "105.25", "source": "jupiter_bid",
     }
-    is_scoped_follow_up = portfolio and action == "HOLD" and provider == "openai"
     follow_up = follow_up_plan if portfolio and action == "HOLD" and not is_scoped_follow_up else None
+    hold_watch = None
+    if follow_up is not None:
+        follow_up = {
+            "delay_seconds": 47, "interval_seconds": 60, "max_checks": 4,
+            "price_operator": None, "price_usd": None, "source": "intraday_breakout",
+        }
+        hold_watch = {"rank": 1, "expires_after_seconds": 420, "confirmation": "Breakout confirmed in a completed minute"}
     observation_expiry = None
     if is_scoped_follow_up:
         at = datetime.now(UTC)
@@ -632,8 +729,9 @@ def test_native_tradingagents_provider_dispatches_at_most_once(
             "BUY": 6.0, "ADD": 0, "HOLD": None, "SELL": -4.0, "REDUCE": -2.0,
         }[action],
         "horizon": fixture["horizon"] | {"review_after_hours": review_hours},
-        "evidence_ids": [] if action == "HOLD" else fixture["evidence_ids"],
+        "evidence_ids": [] if action == "HOLD" and hold_watch is None else fixture["evidence_ids"],
         "follow_up": follow_up,
+        "hold_watch": hold_watch,
     }]}
     sse = "".join(f"data: {json.dumps(event)}\n\n" for event in [
         {"type": "response.output_item.added", "output_index": 0,
@@ -696,6 +794,12 @@ globalThis.fetch = async (input, init) => {{
     assert.equal(body.input[1].role, "user");
     assert.match(JSON.stringify(body.input[0]), /BUY, ADD, SELL and REDUCE require/);
     if ({json.dumps(portfolio)}) assert.match(JSON.stringify(body.input[0]), /Choose at most one non-HOLD intent/);
+    if ({json.dumps(portfolio and not is_scoped_follow_up)}) {{
+        assert.match(JSON.stringify(body.input[0]), /must provide a non-null follow_up/);
+        assert.match(JSON.stringify(body.input[0]), /invalidation_conditions alone never schedule a check/);
+        assert.match(JSON.stringify(body.input[0]), /from result completion/);
+        assert.match(JSON.stringify(body.input[0]), /recheck the remaining conditions in the new analysis/);
+    }}
     if ({json.dumps(is_scoped_follow_up)}) {{
         assert.match(JSON.stringify(body.input[1]), /follow_up_observation/);
         assert.match(JSON.stringify(body.input[1]), /Wait for the original trigger/);
@@ -813,6 +917,10 @@ globalThis.fetch = async (input, init) => {{
         assert "follow_up" not in result_intent
     else:
         assert result_intent["follow_up"] == follow_up
+    if hold_watch is None:
+        assert "hold_watch" not in result_intent
+    else:
+        assert result_intent["hold_watch"] == hold_watch
     if observation_expiry is not None:
         assert datetime.fromisoformat(result["batch"]["expires_at"]) == observation_expiry
     if review_hours is None:

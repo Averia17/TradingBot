@@ -1,10 +1,9 @@
 services:
-  trading-api:
-    networks: [market-collection]
-
   jupiter-autotrade:
     environment:
       TRADINGBOT_JUPITER_FOLLOW_UP_CAPTURE_URL: http://market-publisher:8088
+      TRADINGBOT_JUPITER_EARLY_HOLD_SHADOW_USDC_RAW: ${TRADINGBOT_PROD_EARLY_HOLD_SHADOW_USDC_RAW:-100000000}
+    networks: [market-collection]
 
 networks:
   market-collection:

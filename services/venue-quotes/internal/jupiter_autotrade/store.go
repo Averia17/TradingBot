@@ -69,6 +69,9 @@ var researchFollowUpsMigration string
 //go:embed 011_follow_up_outcomes.sql
 var followUpOutcomesMigration string
 
+//go:embed 012_follow_up_shadow_quotes.sql
+var followUpShadowQuotesMigration string
+
 const (
 	storeAttemptColumns = `owner, slot_utc, decision_id, intent_id::text, reservation_id::text,
 		side, raw_amount, expires_at, wallet_sha256, max_execution_cost_bps, asset_mint, review_after_hours, position_before_raw, signature`
@@ -142,7 +145,7 @@ func MigratePostgres(ctx context.Context, databaseURL string) error {
 	if !ok {
 		return errors.New("missing pgqueue migration boundary")
 	}
-	if _, err := tx.Exec(ctx, queueUp+"\n"+researchFollowUpsMigration+"\n"+followUpOutcomesMigration); err != nil {
+	if _, err := tx.Exec(ctx, queueUp+"\n"+researchFollowUpsMigration+"\n"+followUpOutcomesMigration+"\n"+followUpShadowQuotesMigration); err != nil {
 		return storeDatabaseError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {

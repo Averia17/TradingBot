@@ -268,22 +268,29 @@ func (h *PortfolioRefresher) status(w http.ResponseWriter, r *http.Request) {
 }
 
 func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Time, archiveRoot string, views portfolioReportViews) (portfolioResearchReport, error) {
+	var request jobRequest
+	if contract.Decode(job.Request, contract.ResearchProviderJob, &request) != nil {
+		return portfolioResearchReport{}, errors.New("invalid stored refresh request")
+	}
+	return renderResearchJobReport(job, request, result, marketAsOf, "Снимок PAPER-портфеля", archiveRoot, views)
+}
+
+func renderResearchJobReport(job jobs.Job, request jobRequest, result jobs.Result, marketAsOf time.Time, overviewTitle, archiveRoot string, views portfolioReportViews) (portfolioResearchReport, error) {
 	document, err := decodeArchivedResearchResult(job, result)
 	metadata, ok := document.Metadata.(workerResultMetadata)
 	if err != nil || !ok || document.SchemaVersion != providerResultVersion {
 		return portfolioResearchReport{}, errors.New("invalid refresh result")
-	}
-	var request jobRequest
-	if contract.Decode(job.Request, contract.ResearchProviderJob, &request) != nil {
-		return portfolioResearchReport{}, errors.New("invalid stored refresh request")
 	}
 	portfolio, err := contract.ParsePortfolio(request.Portfolio)
 	if err != nil {
 		return portfolioResearchReport{}, err
 	}
 	var overview strings.Builder
-	fmt.Fprintf(&overview, "Снимок счёта на %s\nПоследние ценовые бары по всем бумагам не старше %s\nКэш %s USD, в резерве %s USD\n",
-		portfolio.AsOf.UTC().Format(time.RFC3339), marketAsOf.UTC().Format(time.RFC3339), portfolio.Cash, portfolio.Reserved)
+	fmt.Fprintf(&overview, "Снимок счёта на %s\n", portfolio.AsOf.UTC().Format(time.RFC3339))
+	if !marketAsOf.IsZero() {
+		fmt.Fprintf(&overview, "Последние ценовые бары по всем бумагам не старше %s\n", marketAsOf.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintf(&overview, "Кэш %s USD, в резерве %s USD\n", portfolio.Cash, portfolio.Reserved)
 	if len(portfolio.Positions) == 0 {
 		overview.WriteString("Открытых позиций нет.\n")
 	}
@@ -295,11 +302,11 @@ func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Ti
 	decisions := analysis.portfolioSection()
 	decisions.Title = "Решения по этому анализу"
 	brief := portfolioBrief(analysis.checkedBatch.Intents, readArchivedBrief(archiveRoot, job.ID, result.Payload))
-	sections := []researchSection{brief, {Title: "Снимок PAPER-портфеля", Text: overview.String()}, decisions}
+	sections := []researchSection{brief, {Title: overviewTitle, Text: overview.String()}, decisions}
 	for _, symbol := range request.RequestedSymbols {
 		sections = append(sections, analysis.securitySections(symbol, views)...)
 	}
-	if views.details {
+	if views.details && !marketAsOf.IsZero() {
 		sections = append(sections, views.changesSection(document))
 	}
 	asOf := portfolio.AsOf.UTC()

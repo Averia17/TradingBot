@@ -193,9 +193,6 @@ func (e *Execution) prepareReservation(ctx context.Context, trade Trade, approve
 		}
 	}
 	strict := forReview || approved != nil
-	if !strict && route.NVDAxCLMM.Venue == jupiter.FluxBeamVenue {
-		return rejected("FluxBeam routes require a manual review")
-	}
 	route.MaximumSlippageBPS = min(route.MaximumSlippageBPS, jupiter.LiveSlippageLimitBPS)
 	if strict {
 		route.MaximumSlippageBPS = 0

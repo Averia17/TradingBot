@@ -75,7 +75,7 @@ func TestResearchPaperReport(t *testing.T) {
 	}
 	stub.command(5, ownerID, "/research_report")
 	summary := reply(t, ctx, stub)
-	stub.click(6, ownerID, findButton(t, summary, "По бумаге"))
+	stub.click(6, ownerID, findButton(t, summary, "Детали по бумаге"))
 	picker := reply(t, ctx, stub)
 	findButton(t, picker, "AAPL")
 	if !picker.Edited || !strings.Contains(picker.Text, "Страница 1 из 2") {
@@ -147,7 +147,7 @@ func TestResearchPaperFromOlderCompletedJob(t *testing.T) {
 	bot, stub := telegramCommands(t)
 	ctx := startCommands(t, bot, "", research.URL, token)
 	stub.click(1, ownerID, "research:job:"+first)
-	stub.click(2, ownerID, findButton(t, reply(t, ctx, stub), "По бумаге"))
+	stub.click(2, ownerID, findButton(t, reply(t, ctx, stub), "Детали по бумаге"))
 	openPaper := findButton(t, reply(t, ctx, stub), "NVDA")
 	stub.click(3, ownerID, "research:job:"+second)
 	_ = reply(t, ctx, stub)

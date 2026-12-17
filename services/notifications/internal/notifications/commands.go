@@ -21,6 +21,10 @@ func (c *PortfolioCommands) handleCommand(ctx context.Context, message string, m
 		if command == "/help" && len(args) == 1 && args[0] == "commands" {
 			return c.sendCommandReference(ctx, 0)
 		}
+	case "/clear":
+		if c.telegram.chatMessages != nil && len(args) == 0 {
+			return c.sendClearChatPrompt(ctx)
+		}
 	case "/portfolio":
 		return c.handlePortfolioCommand(ctx, args)
 	case "/positions", "/performance":
@@ -98,6 +102,9 @@ func (c *PortfolioCommands) researchHelp() string {
 
 func (c *PortfolioCommands) sendCommandReference(ctx context.Context, messageID int64) error {
 	sections := []string{"Команды TradingBot", "/help — открыть меню (также /start)"}
+	if c.telegram.chatMessages != nil {
+		sections = append(sections, "/clear — очистить недавние сообщения бота в этом чате")
+	}
 	if c.analytics != nil {
 		sections = append(sections, portfolioHelp+"\nТакже работают /positions и /performance [7d|30d|all].")
 	}

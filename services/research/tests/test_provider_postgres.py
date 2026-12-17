@@ -158,6 +158,7 @@ def expected_notification(order, recorded_at):
     }
 
 
+@pytest.mark.usefixtures("provider_startup_available")
 def test_scheduled_provider_buy_and_catalyst_sell_apply_to_real_paper_ledger(tmp_path, monkeypatch, services):
     accounts_database = urlsplit(ACCOUNTS_DATABASE_URL)
     notifications = os.environ.get("TRADINGBOT_TEST_PROVIDER_NOTIFICATIONS") == "1"

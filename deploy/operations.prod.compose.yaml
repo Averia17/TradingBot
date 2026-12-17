@@ -28,6 +28,9 @@ services:
       <<: *operations-alert
       TRADINGBOT_JUPITER_HEALTH_LISTEN: '0.0.0.0:8087'
     secrets: [operations_alert_token]
+    networks:
+      operations:
+        aliases: [prod-jupiter-autotrade]
 
 networks:
   operations:

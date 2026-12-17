@@ -69,6 +69,15 @@ type completedPaperDocument struct {
 	Dispatch *dispatchDocument `json:"dispatch,omitempty"`
 }
 
+func completedPaperWire(completed jobs.CompletedPaperResearch) completedPaperDocument {
+	document := completedPaperDocument{Job: jobWire(completed.Job), Result: resultWire(completed.Result)}
+	if completed.Dispatch != nil {
+		dispatch := dispatchWire(*completed.Dispatch)
+		document.Dispatch = &dispatch
+	}
+	return document
+}
+
 type dispatchDocument struct {
 	JobID         string `json:"job_id"`
 	AccountID     string `json:"account_id"`

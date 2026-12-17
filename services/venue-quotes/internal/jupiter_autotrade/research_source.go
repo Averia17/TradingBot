@@ -67,6 +67,13 @@ type ResearchDecision struct {
 	Summary           string        `json:"-"`
 	Invalidation      []string      `json:"-"`
 	FollowUp          *FollowUpPlan `json:"-"`
+	HoldWatch         *HoldWatch    `json:"-"`
+}
+
+type HoldWatch struct {
+	Rank                int    `json:"rank"`
+	ExpiresAfterSeconds int    `json:"expires_after_seconds"`
+	Confirmation        string `json:"confirmation"`
 }
 
 type ShadowModelUsage struct {
@@ -83,15 +90,27 @@ type researchJobReceipt struct {
 }
 
 func NewResearchSource(baseURL, token string) (*ResearchSource, error) {
+	return newResearchSource(baseURL, token, false)
+}
+
+// NewInternalResearchSource uses an operator-configured origin on a private service network.
+func NewInternalResearchSource(baseURL, token string) (*ResearchSource, error) {
+	return newResearchSource(baseURL, token, true)
+}
+
+func newResearchSource(baseURL, token string, internal bool) (*ResearchSource, error) {
 	base, err := url.Parse(baseURL)
 	if err != nil || base.Hostname() == "" || base.User != nil ||
 		base.RawPath != "" || (base.Path != "" && base.Path != "/") ||
 		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" ||
-		(base.Scheme != "https" && !(base.Scheme == "http" && net.ParseIP(base.Hostname()).IsLoopback())) ||
+		(base.Scheme != "https" && !(base.Scheme == "http" && (internal || net.ParseIP(base.Hostname()).IsLoopback()))) ||
 		strings.ContainsAny(token, " \t\r\n") || len(token) > 1024 {
 		return nil, errors.New("invalid Trading API research source")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if internal {
+		transport.Proxy = nil
+	}
 	transport.MaxResponseHeaderBytes = 16 << 10
 	return &ResearchSource{
 		base: base, token: token,

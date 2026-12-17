@@ -1,0 +1,13 @@
+{
+  "schema_version": "0.1",
+  "entries": [
+    {"symbol":"AAPL","security_id":"fixture-apple","available_at":"2020-01-01T00:00:00Z","effective_at":"2020-01-01T00:00:00Z","instrument":{"instrument_id":"solana:XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp","decimals":8}},
+    {"symbol":"ASML","security_id":"fixture-asml","available_at":"2020-01-01T00:00:00Z","effective_at":"2020-01-01T00:00:00Z","instrument":{"instrument_id":"solana:XshuHQ6o6SVpUNawvnnTMxsZ4tacZsNgVCLorv7TkFq","decimals":8}},
+    {"symbol":"BRK.B","security_id":"fixture-brk","available_at":"2020-01-01T00:00:00Z","effective_at":"2020-01-01T00:00:00Z","instrument":{"instrument_id":"solana:Xs6B6zawENwAbWVi7w92rjazLuAr5Az59qgWKcNb45x","decimals":8}},
+    {"symbol":"NVDA","security_id":"fixture-nvda","available_at":"2020-01-01T00:00:00Z","effective_at":"2020-01-01T00:00:00Z","instrument":{"instrument_id":"solana:Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh","decimals":8}},
+    {"symbol":"TSLA","security_id":"fixture-tsla","available_at":"2020-01-01T00:00:00Z","effective_at":"2020-01-01T00:00:00Z","instrument":{"instrument_id":"solana:XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB","decimals":8}},
+    {"symbol":"TSM","security_id":"fixture-tsm","available_at":"2020-01-01T00:00:00Z","effective_at":"2020-01-01T00:00:00Z","instrument":{"instrument_id":"solana:XsafvsGtzFqqHgTnA3aPC83EAMkacU5mcGtcSayhpVV","decimals":8}},
+    {"symbol":"UBER","security_id":"fixture-uber","available_at":"2020-01-01T00:00:00Z","effective_at":"2020-01-01T00:00:00Z","instrument":{"instrument_id":"solana:XsAsZLF4MmsvS1sDxRMrUz7REjHfwbC9UAMXSRBqgEB","decimals":8}},
+    {"symbol":"TEST","security_id":"fixture-new-security","available_at":"2020-01-01T00:00:00Z","effective_at":"2020-01-01T00:00:00Z","instrument":{"instrument_id":"solana:4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi","decimals":8}}
+  ]
+}

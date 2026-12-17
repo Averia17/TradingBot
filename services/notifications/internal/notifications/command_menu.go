@@ -20,7 +20,7 @@ type menuItem struct {
 }
 
 func (c *PortfolioCommands) menuItems() []menuItem {
-	items := make([]menuItem, 0, 5)
+	items := make([]menuItem, 0, 6)
 	if c.research != nil {
 		items = append(items, menuItem{telegramCommand{"research_report", "Последний отчёт TradingAgents, можно указать тикер"}, researchOpenButton()})
 	}
@@ -36,13 +36,21 @@ func (c *PortfolioCommands) menuItems() []menuItem {
 		items = append(items, menuItem{telegramCommand{"papers", "Список наблюдения"}, watchlistButton()})
 	}
 	if c.phantomReview != "" || c.trading != nil {
-		items = append(items, menuItem{telegramCommand{"trade", "Статус торговли и проверка сделки"},
+		items = append(items, menuItem{telegramCommand{"trade", "Режим торговли и проверка сделки"},
 			menuButton("Торговля Jupiter", "trade")})
+	}
+	if c.telegram.chatMessages != nil {
+		items = append(items, menuItem{telegramCommand{"clear", "Очистить недавние сообщения бота"},
+			menuButton("Очистить чат", "clear")})
 	}
 	return items
 }
 
 func (c *PortfolioCommands) sendHelp(ctx context.Context, messageID int64) error {
+	return c.sendMainMenu(ctx, messageID, "")
+}
+
+func (c *PortfolioCommands) sendMainMenu(ctx context.Context, messageID int64, notice string) error {
 	actions := c.menuItems()
 	if len(actions) == 0 {
 		return c.telegram.showScreen(ctx, messageID, "TradingBot\nДоступны /help и /start.", nil)
@@ -61,10 +69,21 @@ func (c *PortfolioCommands) sendHelp(ctx context.Context, messageID int64) error
 		rows = append(rows, []telegramButton{researchRefreshButton()})
 	}
 	rows = append(rows, []telegramButton{{Text: "Ручные команды", CallbackData: menuCallbackPrefix + "commands"}})
-	return c.telegram.showScreen(ctx, messageID, "TradingBot\nВыберите раздел.", rows)
+	content := "TradingBot\nВыберите раздел."
+	if notice != "" {
+		content = notice + "\n\n" + content
+	}
+	return c.telegram.showScreen(ctx, messageID, content, rows)
 }
 
-func (c *PortfolioCommands) handleMenuCallback(ctx context.Context, id, action string, messageID int64) error {
+func (c *PortfolioCommands) handleMenuCallback(ctx context.Context, id, action string, messageID int64, messageText string) error {
+	if action == "clear_confirm" {
+		if c.telegram.chatMessages == nil || messageID <= 0 || messageText != clearChatPrompt {
+			return c.answerCallback(ctx, id, "Откройте /clear, чтобы очистить чат.")
+		}
+		c.acknowledgeCallback(ctx, id, "Очищаю чат…")
+		return c.confirmClearChat(ctx, messageID)
+	}
 	var feedback string
 	switch action {
 	case "health", "health_details":
@@ -92,6 +111,10 @@ func (c *PortfolioCommands) handleMenuCallback(ctx context.Context, id, action s
 		return c.sendHelp(ctx, messageID)
 	case "commands":
 		return c.sendCommandReference(ctx, messageID)
+	case "clear":
+		if c.telegram.chatMessages != nil {
+			return c.sendClearChatPrompt(ctx)
+		}
 	}
 	return c.showScreen(ctx, messageID, "Действие сейчас недоступно.", nil)
 }

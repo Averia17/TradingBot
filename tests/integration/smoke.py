@@ -230,6 +230,42 @@ def docker(*args, env=None, capture=False, **kwargs):
     ).stdout
 
 
+def check_cold_database_start(compose):
+    # Start containers directly, as the engine does when restoring them.
+    # Keep both database containers stopped until the API probes have failed.
+    databases = ("postgres", "accounts-postgres")
+    apis = ("trading-api", "trading-api-accounts")
+    compose("create", "--no-build", *databases, "paper-internal-token", *apis)
+    token = compose("ps", "--all", "-q", "paper-internal-token", capture=True).strip()
+    docker("start", token)
+    checked(docker("wait", token, capture=True).strip() == "0", "paper token initialization failed")
+    ids = [compose("ps", "--all", "-q", service, capture=True).strip() for service in apis]
+
+    def states():
+        return [json.loads(row) for row in docker(
+            "inspect", "--format", "{{json .State}}", *ids, capture=True,
+        ).splitlines()]
+
+    docker("start", *ids)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        before = states()
+        checked(all(state["Running"] for state in before), "API exited while waiting for PostgreSQL")
+        if all(any(probe["ExitCode"] != 0 for probe in state["Health"]["Log"]) for state in before):
+            checked(all(state["Health"]["Status"] != "healthy" for state in before), "API ready without PostgreSQL")
+            break
+        time.sleep(0.25)
+    else:
+        raise RuntimeError("did not observe both APIs waiting for PostgreSQL")
+    compose("up", "-d", "--wait", "--wait-timeout", "60", "--no-build", *databases, *apis)
+    after = states()
+    checked(
+        all(new["StartedAt"] == old["StartedAt"] and new["Health"]["Status"] == "healthy"
+            for old, new in zip(before, after, strict=True)),
+        "APIs did not become healthy in their original processes",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -358,7 +394,6 @@ def main():
             ("paper-memory", ("lessons", "--help")),
             ("paper-nav", ("--help",)),
             ("paper-quote-pin", ("--help",)),
-            ("paper-quote-study", ("--help",)),
             ("paper-thesis-outcome", ("--help",)),
             ("paper-shadow-outcome", ("--help",)),
             ("research-replay-export", ("--help",)),
@@ -371,10 +406,7 @@ def main():
             "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh",
             images["trading-api"], "-ec", commands,
         )
-        compose(
-            "up", "-d", "--wait", "--wait-timeout", "60", "--no-build",
-            "postgres", "trading-api-accounts", "trading-api",
-        )
+        check_cold_database_start(compose)
         capabilities = request(origin, "/v1/capabilities", 200)
         checked(not capabilities["research_job_call_budget"], "unexpected internal model quota")
         checked(capabilities["research_call_usage"], "missing durable model usage capability")

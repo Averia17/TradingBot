@@ -55,6 +55,9 @@ func followUpArchiveFact(row researchArchiveBar, identity researchRegistryEntry,
 		Form        string          `json:"form"`
 		Items       json.RawMessage `json:"items"`
 		Close       string          `json:"close"`
+		Price       string          `json:"price_usd"`
+		PriorHigh   string          `json:"previous_30m_high_usd"`
+		VWAP        string          `json:"vwap_estimate_usd"`
 		Currency    string          `json:"currency"`
 		SessionDate string          `json:"session_date"`
 		EventBasis  string          `json:"event_time_basis"`
@@ -73,6 +76,17 @@ func followUpArchiveFact(row researchArchiveBar, identity researchRegistryEntry,
 		}
 		event.OccurredAt = regularSessionClose(payload.SessionDate)
 		event.PriceUSD = payload.Close
+	case IntradayBreakout:
+		price, priceOK := parseResearchAmount(payload.Price)
+		high, highOK := parseResearchAmount(payload.PriorHigh)
+		vwap, vwapOK := parseResearchAmount(payload.VWAP)
+		if row.Provider != "yahoo-finance" || row.Kind != "bar" || row.ID != "intraday-breakout" ||
+			payload.Currency != "USD" || payload.EventBasis != "completed_minute_end" ||
+			!row.EventTime.Equal(row.EventTime.Truncate(time.Minute)) || !shadowRegularSession(row.EventTime.Add(-time.Second)) ||
+			!priceOK || !highOK || !vwapOK || high.Sign() <= 0 || vwap.Sign() <= 0 || price.Cmp(high) <= 0 || price.Cmp(vwap) <= 0 {
+			return nil
+		}
+		event.PriceUSD = payload.Price
 	case "sec_earnings":
 		if row.Provider != "sec-edgar" || row.Kind != "filing" || payload.Form != "8-K" ||
 			identity.SECCIK == nil || payload.CIK != *identity.SECCIK || !earningsItem(payload.Items) {
@@ -124,3 +138,5 @@ func RegularCloseSince(after, now time.Time) bool {
 	closeAt := regularSessionClose(now.In(newYork).Format(time.DateOnly))
 	return closeAt.After(after) && !closeAt.After(now)
 }
+
+func RegularEquitySessionOpen(at time.Time) bool { return shadowRegularSession(at) }

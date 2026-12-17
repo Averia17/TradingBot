@@ -79,7 +79,7 @@ type XStockTransferPolicy struct {
 // XStockTransferPolicy reads the finalized mint used to authorize raw token
 // transfers. UI scaling uses the separate XStockMint observation and Clock.
 func (client *Client) XStockTransferPolicy(ctx context.Context, mint string) (XStockTransferPolicy, error) {
-	symbol := xStockSymbol(mint)
+	symbol := XStockSymbol(mint)
 	if symbol == "" {
 		return XStockTransferPolicy{}, ErrUnsupportedXStockMint
 	}
@@ -141,7 +141,7 @@ type xStockRPCAccount struct {
 // XStockMint reads only the supported canonical mints, with a matching
 // finalized Clock for Scaled UI Amount activation.
 func (client *Client) XStockMint(ctx context.Context, mint string) (XStockMintObservation, error) {
-	symbol := xStockSymbol(mint)
+	symbol := XStockSymbol(mint)
 	if symbol == "" {
 		return XStockMintObservation{}, ErrUnsupportedXStockMint
 	}
@@ -386,7 +386,7 @@ func (observation XStockMintObservation) NormalizeAmount(raw string) (string, er
 	}
 	const maximumMultiplierLength = 1076 // Maximum decimal span for a finite f64.
 	multiplier := observation.Scale.EffectiveMultiplier
-	if xStockSymbol(observation.Mint) != observation.Symbol || observation.Symbol == "" || observation.Decimals != xStockDecimals ||
+	if XStockSymbol(observation.Mint) != observation.Symbol || observation.Symbol == "" || observation.Decimals != xStockDecimals ||
 		observation.TokenProgram != token2022Program || len(multiplier) > maximumMultiplierLength {
 		return "", ErrUnsupportedXStockState
 	}
@@ -429,8 +429,4 @@ func zeroXStockBytes(data []byte) bool {
 		}
 	}
 	return true
-}
-
-func xStockSymbol(mint string) string {
-	return xStockSymbols[mint]
 }

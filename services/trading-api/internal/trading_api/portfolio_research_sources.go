@@ -3,6 +3,7 @@ package trading_api
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"slices"
@@ -31,23 +32,29 @@ var (
 )
 
 type archivedSourceRecord struct {
-	Kind      string    `json:"kind"`
-	Provider  string    `json:"provider"`
-	ID        string    `json:"record_id"`
-	Symbol    string    `json:"symbol"`
-	EventAt   time.Time `json:"event_time"`
-	Available time.Time `json:"available_at"`
-	Ingested  time.Time `json:"ingested_at"`
-	Payload   struct {
-		Headline      string `json:"headline"`
-		Title         string `json:"title"`
-		URL           string `json:"url"`
-		SourceURL     string `json:"source_url"`
-		Form          string `json:"form"`
-		FilingDate    string `json:"filing_date"`
-		SessionDate   string `json:"session_date"`
-		TimestampKind string `json:"timestamp_kind"`
-	} `json:"payload"`
+	Kind      string                `json:"kind"`
+	Provider  string                `json:"provider"`
+	ID        string                `json:"record_id"`
+	Symbol    string                `json:"symbol"`
+	EventAt   time.Time             `json:"event_time"`
+	Available time.Time             `json:"available_at"`
+	Ingested  time.Time             `json:"ingested_at"`
+	Payload   archivedSourcePayload `json:"payload"`
+}
+
+type archivedSourcePayload struct {
+	Headline      string `json:"headline"`
+	Title         string `json:"title"`
+	Summary       string `json:"summary"`
+	URL           string `json:"url"`
+	SourceURL     string `json:"source_url"`
+	Form          string `json:"form"`
+	FilingDate    string `json:"filing_date"`
+	SessionDate   string `json:"session_date"`
+	TimestampKind string `json:"timestamp_kind"`
+	archivedMarketValues
+	StatementPeriodEnd string                  `json:"statement_period_end"`
+	StatementFacts     []archivedStatementFact `json:"statement_facts"`
 }
 
 func (a archivedPortfolioResearch) decisionSources(intent contract.Intent) researchSection {
@@ -72,14 +79,14 @@ func (a archivedPortfolioResearch) decisionSources(intent contract.Intent) resea
 				text.WriteString("Модель указала разделы ниже. Записи показаны из архива этих разделов.")
 			}
 			fmt.Fprintf(&text, "\n\n%s · %s", symbol, group.title)
-			records := citedArchiveRecords(raw, symbol, group.kind, a.checkedBatch.AsOf)
+			records := archivedSourceRecords(raw, symbol, group.kind, a.checkedBatch.AsOf)
 			if len(records) == 0 {
 				text.WriteString("\nАрхивные записи для показа недоступны.")
 				break
 			}
 			shown := 0
 			for _, record := range records[:min(len(records), maxSourceRecordsPerSection)] {
-				entry := describeSourceRecord(record, a.checkedBatch.AsOf)
+				entry := describeSourceRecord(record, a.checkedBatch.AsOf, "")
 				if len(entry)+2 > remaining {
 					break
 				}
@@ -99,7 +106,7 @@ func (a archivedPortfolioResearch) decisionSources(intent contract.Intent) resea
 	return researchSection{Title: intent.Symbol + " • Источники решения", Text: text.String()}
 }
 
-func citedArchiveRecords(raw, symbol, kind string, asOf time.Time) []archivedSourceRecord {
+func archivedSourceRecords(raw, symbol, kind string, asOf time.Time) []archivedSourceRecord {
 	var report struct {
 		Records []json.RawMessage `json:"records"`
 	}
@@ -116,11 +123,16 @@ func citedArchiveRecords(raw, symbol, kind string, asOf time.Time) []archivedSou
 		}
 		records = append(records, record)
 	}
-	slices.SortStableFunc(records, func(a, b archivedSourceRecord) int { return b.EventAt.Compare(a.EventAt) })
+	slices.SortStableFunc(records, func(a, b archivedSourceRecord) int {
+		if order := b.EventAt.Compare(a.EventAt); order != 0 {
+			return order
+		}
+		return b.Ingested.Compare(a.Ingested)
+	})
 	return records
 }
 
-func describeSourceRecord(record archivedSourceRecord, asOf time.Time) string {
+func describeSourceRecord(record archivedSourceRecord, asOf time.Time, details string) string {
 	payload := record.Payload
 	name := compactSourceLabel(payload.Headline, 180)
 	if name == "" {
@@ -147,6 +159,9 @@ func describeSourceRecord(record archivedSourceRecord, asOf time.Time) string {
 		date += " · " + provider
 	}
 	text := fmt.Sprintf("• %s\n%s", name, date)
+	if details != "" {
+		text += "\n" + details
+	}
 	if link := archivedSourceLink(payload.URL, payload.SourceURL); link != "" {
 		text += "\n" + link
 	}
@@ -173,7 +188,7 @@ func sourceRecordDate(record archivedSourceRecord, asOf time.Time) string {
 }
 
 func compactSourceLabel(raw string, limit int) string {
-	raw = sourceEmbeddedURL.ReplaceAllString(raw, " ")
+	raw = sourceEmbeddedURL.ReplaceAllString(html.UnescapeString(raw), " ")
 	return shortenRussianReason(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return ' '

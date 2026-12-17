@@ -38,10 +38,13 @@ func RegisterTransactions(mux *http.ServeMux, chain ChainStatusProvider, executo
 	statusSlots := make(chan struct{}, maxConcurrent)
 	credential := sha256.Sum256([]byte(token))
 	enabled := executor != nil && token != ""
-	mux.Handle("POST /v1/swaps/execute", privateExecution(enabled, credential, limited(executionSlots, executeHandler(executor))))
-	mux.Handle("GET /v1/swaps/attempts/{intent_id}", privateExecution(enabled, credential, limited(executionSlots, receiptHandler(executor))))
-	mux.Handle("GET /v1/swaps/attempts/{intent_id}/settlement", privateExecution(enabled, credential, limited(executionSlots, settlementHandler(executor))))
-	mux.Handle("GET /v1/swaps/attempts/{intent_id}/failed-settlement", privateExecution(enabled, credential, limited(executionSlots, failedSettlementHandler(executor))))
+	registerExecution := func(pattern string, handle http.HandlerFunc) {
+		mux.Handle(pattern, privateExecution(enabled, credential, limited(executionSlots, handle)))
+	}
+	registerExecution("POST /v1/swaps/execute", executeHandler(executor))
+	registerExecution("GET /v1/swaps/attempts/{intent_id}", attemptLookup(executor, SubmissionService.Receipt))
+	registerExecution("GET /v1/swaps/attempts/{intent_id}/settlement", attemptLookup(executor, SubmissionService.Settlement))
+	registerExecution("GET /v1/swaps/attempts/{intent_id}/failed-settlement", attemptLookup(executor, SubmissionService.FailedSettlement))
 	mux.Handle("GET /v1/swaps/status", limited(statusSlots, transactionStatusHandler(chain)))
 }
 
@@ -108,36 +111,14 @@ func readExecutionRequest(body io.Reader) (jupiter_execution.Request, error) {
 	return request, nil
 }
 
-func receiptHandler(executor SubmissionService) http.HandlerFunc {
+func attemptLookup[T any](executor SubmissionService, lookup func(SubmissionService, context.Context, string) (T, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "" {
 			writeError(w, http.StatusBadRequest, invalidExecutionCode)
 			return
 		}
-		receipt, err := executor.Receipt(r.Context(), r.PathValue("intent_id"))
-		writeExecutionResponse(w, http.StatusOK, receipt, err)
-	}
-}
-
-func settlementHandler(executor SubmissionService) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.RawQuery != "" {
-			writeError(w, http.StatusBadRequest, invalidExecutionCode)
-			return
-		}
-		settlement, err := executor.Settlement(r.Context(), r.PathValue("intent_id"))
-		writeExecutionResponse(w, http.StatusOK, settlement, err)
-	}
-}
-
-func failedSettlementHandler(executor SubmissionService) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.RawQuery != "" {
-			writeError(w, http.StatusBadRequest, invalidExecutionCode)
-			return
-		}
-		proof, err := executor.FailedSettlement(r.Context(), r.PathValue("intent_id"))
-		writeExecutionResponse(w, http.StatusOK, proof, err)
+		result, err := lookup(executor, r.Context(), r.PathValue("intent_id"))
+		writeExecutionResponse(w, http.StatusOK, result, err)
 	}
 }
 

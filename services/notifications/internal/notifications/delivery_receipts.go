@@ -7,14 +7,20 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 //go:embed 001_delivery_receipts.sql
 var deliveryReceiptsSQL string
+
+//go:embed 002_telegram_chat_messages.sql
+var telegramChatMessagesSQL string
 
 type DeliveryReceipts struct {
 	pool        *pgxpool.Pool
@@ -41,18 +47,43 @@ func OpenDeliveryReceipts(ctx context.Context, dsn string, telegram *Telegram) (
 		pool.Close()
 		return nil, err
 	}
-	return &DeliveryReceipts{pool: pool, destination: fmt.Sprintf("%s:%d", telegram.botID, telegram.chatID)}, nil
+	return &DeliveryReceipts{pool: pool, destination: telegram.destination()}, nil
 }
 
 func (r *DeliveryReceipts) Close() { r.pool.Close() }
 
-func migrateDeliveryReceipts(ctx context.Context, pool *pgxpool.Pool) error {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return errors.New("connect to notification database")
+func beginReceiptMigration(ctx context.Context, pool *pgxpool.Pool) (pgx.Tx, error) {
+	for {
+		tx, err := pool.Begin(ctx)
+		if err == nil {
+			return tx, nil
+		}
+		var server *pgconn.PgError
+		var network net.Error
+		if errors.As(err, &server) {
+			if server.Code != "57P03" && server.Code != "57P01" {
+				return nil, errors.New("notification database rejected the startup connection")
+			}
+		} else if !errors.As(err, &network) && !pgconn.Timeout(err) {
+			return nil, errors.New("notification database startup connection failed")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
+}
+
+func migrateDeliveryReceipts(ctx context.Context, pool *pgxpool.Pool) error {
+	connect, cancel := context.WithTimeout(ctx, time.Minute)
+	tx, err := beginReceiptMigration(connect, pool)
+	cancel()
+	if err != nil {
+		return err
+	}
+	ctx, cancelMigration := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelMigration()
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
@@ -68,6 +99,9 @@ func migrateDeliveryReceipts(ctx context.Context, pool *pgxpool.Pool) error {
 	}
 	if _, err := tx.Exec(ctx, deliveryReceiptsSQL); err != nil {
 		return errors.New("migrate notification receipts")
+	}
+	if _, err := tx.Exec(ctx, telegramChatMessagesSQL); err != nil {
+		return errors.New("migrate Telegram chat messages")
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return errors.New("commit notification receipt migration")

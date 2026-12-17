@@ -51,6 +51,9 @@ func main() {
 }
 
 func readConfig(getenv func(string) string) (config, error) {
+	if err := solana_balance.ConfigureXStockRegistry(getenv); err != nil {
+		return config{}, err
+	}
 	mode := getenv(jupiter.EnvironmentEnv)
 	if mode == "dev" {
 		return config{}, errors.New("live Jupiter reservations are disabled in development")
@@ -131,7 +134,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	connect, cancel := context.WithTimeout(ctx, 5*time.Second)
+	connect, cancel := context.WithTimeout(ctx, time.Minute)
 	store, err := jupiter_signing.OpenPostgresReservations(connect, cfg.databaseURL, cfg.wallet)
 	cancel()
 	if err != nil {

@@ -1,3 +1,4 @@
+// Package paper_quotes validates synthetic quotes against owner-pinned tapes.
 package paper_quotes
 
 import (
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -231,6 +233,15 @@ func (t *Tape) HorizonExit(securityID string, instrument accounts.Instrument, qu
 		return Observation{}, false, nil
 	}
 	return selected.copy(), true, nil
+}
+
+func fresh(observed, expires, asOf time.Time, maxAge time.Duration) bool {
+	return !observed.IsZero() && !asOf.IsZero() && !observed.After(asOf) && asOf.Before(expires) && asOf.Sub(observed) <= maxAge
+}
+
+func decimal(value string) *big.Rat {
+	parsed, _ := new(big.Rat).SetString(value)
+	return parsed
 }
 
 // Verify proves exact membership and current execution eligibility, including

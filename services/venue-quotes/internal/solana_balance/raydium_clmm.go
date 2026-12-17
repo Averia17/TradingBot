@@ -33,7 +33,7 @@ type RaydiumCLMMPool struct {
 // native USDC and xStock mints and decimals before returning the account roles.
 func (client *Client) RaydiumCLMMPool(ctx context.Context, address, mint string) (RaydiumCLMMPool, error) {
 	pool, err := solana.PublicKeyFromBase58(address)
-	if err != nil || pool.IsZero() || xStockSymbol(mint) == "" {
+	if err != nil || pool.IsZero() || !IsXStockMint(mint) {
 		return RaydiumCLMMPool{}, errors.New("invalid Raydium CLMM pool or xStock mint")
 	}
 	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)

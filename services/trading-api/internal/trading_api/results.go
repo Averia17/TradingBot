@@ -271,8 +271,11 @@ func (d resultDocument) validate(job jobs.Job, dbNow time.Time, maxAge time.Dura
 		return errInvalidResult
 	}
 	for _, intent := range d.checkedBatch.Intents {
-		if intent.FollowUp != nil && (request.StrategyProfile != contract.JupiterPortfolioProfile ||
+		if (intent.FollowUp != nil || intent.HoldWatch != nil) && (request.StrategyProfile != contract.JupiterPortfolioProfile ||
 			request.FollowUpObservation != nil) {
+			return errInvalidResult
+		}
+		if intent.FollowUp != nil && intent.FollowUp.IsIntradayBreakout() && len(portfolio.Positions) != 0 {
 			return errInvalidResult
 		}
 	}

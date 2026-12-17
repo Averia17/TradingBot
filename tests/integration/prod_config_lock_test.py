@@ -107,6 +107,39 @@ class ProductionConfigLockTest(unittest.TestCase):
         with self.assertRaises(prod_config_lock.LockError):
             prod_config_lock.make_lock(self.env, self.release)
 
+    def test_jupiter_report_overlay_and_token_are_pinned(self):
+        overlay = self.root / "jupiter-reports.yaml"
+        overlay.write_text("services: {}\n", encoding="utf-8")
+        credential = self.root / "report-token"
+        credential.write_text("fixture-report-token", encoding="ascii")
+        self.model["secrets"]["jupiter_research_report_token"] = {"file": str(credential)}
+        with patch.object(prod_config_lock, "JUPITER_REPORTS_FILE", overlay):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                prod_config_lock.make_lock(self.env, self.release, operations=True, jupiter_reports=True)
+            digest = output.getvalue().strip()
+            prod_config_lock.verify_lock(self.env, self.release, digest, operations=True, jupiter_reports=True)
+            with self.assertRaises(prod_config_lock.LockError):
+                prod_config_lock.verify_lock(self.env, self.release, digest, operations=True)
+            credential.write_text("rotated-fixture-token", encoding="ascii")
+            with self.assertRaises(prod_config_lock.LockError):
+                prod_config_lock.verify_lock(self.env, self.release, digest, operations=True, jupiter_reports=True)
+
+    def test_market_follow_up_overlay_must_match_approved_lock(self):
+        overlay = self.root / "market-follow-up.yaml"
+        overlay.write_text("services: {}\n", encoding="utf-8")
+        with patch.object(prod_config_lock, "MARKET_FOLLOW_UP_FILE", overlay):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                prod_config_lock.make_lock(self.env, self.release, market_follow_up=True)
+            digest = output.getvalue().strip()
+            prod_config_lock.verify_lock(self.env, self.release, digest, market_follow_up=True)
+            with self.assertRaises(prod_config_lock.LockError):
+                prod_config_lock.verify_lock(self.env, self.release, digest)
+            overlay.write_text("services: {}\n# changed\n", encoding="utf-8")
+            with self.assertRaises(prod_config_lock.LockError):
+                prod_config_lock.verify_lock(self.env, self.release, digest, market_follow_up=True)
+
     def test_inherited_environment_is_scrubbed(self):
         with patch.dict(os.environ, {"TRADINGBOT_PROD_WALLET": "wrong", "compose_profiles": "live", "DOCKER_CONTEXT": "fixture"}):
             environment = prod_config_lock.compose_environment()

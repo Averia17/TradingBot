@@ -156,7 +156,8 @@ func (h jobHTTP) create(w http.ResponseWriter, r *http.Request) {
 	}
 	if followUp := request.FollowUpObservation; followUp != nil {
 		if request.StrategyProfile != contract.JupiterPortfolioProfile || len(request.RequestedSymbols) != 1 ||
-			followUp.ParentJobID == request.ID || !followUp.Valid(portfolio.AsOf) {
+			followUp.ParentJobID == request.ID || !followUp.Valid(portfolio.AsOf) ||
+			(followUp.RequiresFlatPortfolio() && len(portfolio.Positions) != 0) {
 			writeError(w, http.StatusUnprocessableEntity, "invalid_job_request")
 			return
 		}

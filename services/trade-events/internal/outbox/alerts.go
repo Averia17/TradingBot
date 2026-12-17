@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -122,6 +123,28 @@ func writeAlertProblem(w http.ResponseWriter, status int, code, category, detail
 }
 
 func (o *Outbox) RelayAlerts(ctx context.Context, producer *kgo.Client) error {
+	// The engine can restart this container before Kafka has recovered. Keep
+	// accepting alerts over HTTP while the relay waits to claim queued work.
+	warnAt := time.Now().Add(time.Minute)
+	warned := false
+	for ctx.Err() == nil {
+		status := topicHealth(ctx, producer, AlertTopic)
+		if status == "ok" {
+			break
+		}
+		if !warned && ctx.Err() == nil && !time.Now().Before(warnAt) {
+			slog.Warn("operations outbox waiting for Kafka", "topic", AlertTopic, "status", status)
+			warned = true
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	worker := pgqueue.NewWorker(o.queue, pgqueue.WithReapInterval(5*time.Second))
 	if err := pgqueue.Register(worker, publishAlertJob, &alertRelay{relay{producer: producer, topic: AlertTopic}}); err != nil {
 		return err

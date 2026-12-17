@@ -1,57 +1,148 @@
 package solana_balance
 
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
 const (
 	MaxXStockPortfolio = 30
 	XStockNVDAMint     = "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"
-	XStockTSLAMint     = "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB"
+
+	XStockRegistryRootEnv = "TRADINGBOT_RESEARCH_ARCHIVE_DIR"
+	XStockRegistryRefEnv  = "TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF"
+	XStockRegistryHashEnv = "TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256"
 )
 
-// xStockSymbols pins the Solana deployments published by the xStocks issuer
-// for the selected watchlist and the original registry. A mint identity grants no execution
-// rights. Route approval separately pins token state and transaction accounts.
-// Source: https://api.backed.fi/api/v2/public/assets/{symbol} (2026-12-13).
-var xStockSymbols = map[string]string{
-	"XsDZMGEU8zadWFCkTtPBoPWYcUX3JHVmghnwf2Mve2q": "ADBEx",
-	"XsQZdaWUAGC4R3fgD2N1fupKvJfJq6YM51ccnsLUWFA": "AMATx",
-	"XsXcJ6GZ9kVnjqGsjBnktRcuwMBmvKWh8S93RefZ1rF": "AMDx",
-	"XsrsM2RgtYxXqxmy4iWgxQJUkkHG1U5wzi74sVNUW8m": "ANETx",
-	"XshuHQ6o6SVpUNawvnnTMxsZ4tacZsNgVCLorv7TkFq": "ASMLx",
-	"XseQvfvuDT3KHKiwPNW1gcjfHbFjEMVTV5NJzDdNQmu": "BKNGx",
-	"XsrB8RyBpbMWm8zCQutdT2n95BgNj4rJFfxuhHFjk2v": "CDNSx",
-	"Xs7xXqkcK7K8urEqGg52SECi79dRp2cEKKuYjUePYDw": "CRWDx",
-	"Xsr3pdLQyXvDJBFgpR5nexCEZwXvigb8wbPYp4YoNFf": "CSCOx",
-	"XsDYSbgLh3T7oh59UmRX1F5WjDgJD3nmzACaG5LR1MB": "EBAYx",
-	"XspwhyYPdWVM8XBHZnpS9hgyag9MKjLRyE3tVfmCbSr": "IBMx",
-	"XsfodJMz7SyMNsSgATVDcbuMiQDqQoAiRTL1xuyHNUn": "INTUx",
-	"XsApJFV9MAktqnAc6jqzsHVujxkGm9xcSUffaBoYLKC": "MAx",
-	"XsQLZycSZ7QnBBdBXQaTbQdiUcbRqjNJgyBGAMzhHav": "MUx",
-	"XsBnEFd2EtpwBRNVfN8qLZcVUnuqXRaGCSEEFChLfxL": "NOWx",
-	"XsjFwUPiLofddX5cWFHW35GCbXcSu1BCUGfxoQAQjeL": "ORCLx",
-	"XsQ6NfzzLH8nspjrB9X8R2K64Zz7Tnxqu12juDiMPMW": "PANWx",
-	"XsUUG8bjFN2KvzLTpzavvEKdAjMAeLTZiTeAQJ9uhvB": "QCOMx",
-	"XsafvsGtzFqqHgTnA3aPC83EAMkacU5mcGtcSayhpVV": "TSMx",
-	"XsAsZLF4MmsvS1sDxRMrUz7REjHfwbC9UAMXSRBqgEB": "UBERx",
-	"XsqgsbXwWogGJsNcVZ3TyVouy2MbTkfCFhCGGGcQZ2p": "Vx",
-	"XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp": "AAPLx",
-	"Xs3eBt7uRfJX8QUs4suhyU8p2M6DoUDrJyWBa8LLZsg": "AMZNx",
-	"XsgSaSvNSqLTtFuyWPBhK9196Xb9Bbdyjj4fH3cPJGo": "AVGOx",
-	"Xs6B6zawENwAbWVi7w92rjazLuAr5Az59qgWKcNb45x": "BRK.Bx",
-	"XsCPL9dNWBMvFtTmwcCA5v3xWPSMEBCszbQdiLLq6aN": "GOOGLx",
-	"XshPgPdXFRWB8tP1j82rebb2Q9rPgGX37RuqzohmArM": "INTCx",
-	"XsMAqkcKsUewDrzVkait4e5u4y8REgtyS7jWgCpLV2C": "JPMx",
-	"XsqE9cRRpzxcGKDXj1BJ7Xmg4GRhZoyY1KpmGSxAWT2": "MCDx",
-	"Xsa62P5mvPszXL1krVUnU5ar38bBSVcWAB6fmPCo5Zu": "METAx",
-	"XspzcW1PRtgf6Wj92HCiZdjzKCyFekVD8P5Ueh3dRMX": "MSFTx",
-	"XsEH7wWfJJu2ZT3UCFeVfALnVA6CP5ur7Ee11KmzVpL": "NFLXx",
-	XStockNVDAMint: "NVDAx",
-	"XsoBhf2ufR8fTyNSjqfU71DYGaE6Z3SUGAidpzriAA4": "PLTRx",
-	XStockTSLAMint: "TSLAx",
-	"Xs151QeqTCiuKtinzfRATnUESM2xTU6V9Wy8Vy538ci": "WMTx",
-	"XsaHND8sHyfMfsWPj6kSdd5VwvCayZvjYgKmmcNL5qh": "XOMx",
+type xStockRegistry struct {
+	hash       string
+	identities map[string]xStockIdentity
 }
 
-// IsXStockMint reports whether mint belongs to the selected Solana universe.
-func IsXStockMint(mint string) bool { return xStockSymbols[mint] != "" }
+type xStockIdentity struct {
+	symbol     string
+	securityID string
+}
 
-// XStockSymbol returns the issuer's ticker for a registered Solana mint.
-func XStockSymbol(mint string) string { return xStockSymbols[mint] }
+var registeredXStocks atomic.Pointer[xStockRegistry]
+var stockTicker = regexp.MustCompile(`^[A-Z][A-Z0-9.\-]{0,15}$`)
+var errXStockRegistry = errors.New("invalid or unverified Solana stock identity registry")
+
+// ConfigureXStockRegistry loads the same pinned identity document as research.
+// Each process keeps the verified identities for its lifetime.
+func ConfigureXStockRegistry(getenv func(string) string) error {
+	root, ref, digest := getenv(XStockRegistryRootEnv), getenv(XStockRegistryRefEnv), getenv(XStockRegistryHashEnv)
+	if ref == "" && digest == "" {
+		return nil
+	}
+	if !filepath.IsAbs(root) || !fs.ValidPath(ref) || ref == "." || len(digest) != 64 {
+		return errXStockRegistry
+	}
+	if registry := registeredXStocks.Load(); registry != nil && registry.hash == digest {
+		return nil
+	}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return errXStockRegistry
+	}
+	defer dir.Close()
+	file, err := dir.Open(ref)
+	if err != nil {
+		return errXStockRegistry
+	}
+	defer file.Close()
+	const limit = 1 << 20
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > limit {
+		return errXStockRegistry
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
+	sum := sha256.Sum256(raw)
+	if err != nil || len(raw) > limit || hex.EncodeToString(sum[:]) != digest {
+		return errXStockRegistry
+	}
+	identities, err := readXStockIdentities(raw, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if !registeredXStocks.CompareAndSwap(nil, &xStockRegistry{hash: digest, identities: identities}) &&
+		registeredXStocks.Load().hash != digest {
+		return errors.New("restart the service to load a different Solana stock identity registry")
+	}
+	return nil
+}
+
+func readXStockIdentities(raw []byte, now time.Time) (map[string]xStockIdentity, error) {
+	var registry struct {
+		Version string `json:"schema_version"`
+		Entries []struct {
+			Symbol      string     `json:"symbol"`
+			SecurityID  string     `json:"security_id"`
+			EffectiveAt time.Time  `json:"effective_at"`
+			AvailableAt time.Time  `json:"available_at"`
+			ExpiresAt   *time.Time `json:"expires_at"`
+			Instrument  *struct {
+				ID       string `json:"instrument_id"`
+				Decimals *int   `json:"decimals"`
+			} `json:"instrument"`
+		} `json:"entries"`
+	}
+	if json.Unmarshal(bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf}), &registry) != nil ||
+		registry.Version != "0.1" || len(registry.Entries) == 0 || len(registry.Entries) > 1000 {
+		return nil, errXStockRegistry
+	}
+	identities := make(map[string]xStockIdentity)
+	seenSymbols := make(map[string]bool)
+	seenSecurities := make(map[string]bool)
+	for _, entry := range registry.Entries {
+		if entry.Instrument == nil || !strings.HasPrefix(entry.Instrument.ID, "solana:") ||
+			entry.AvailableAt.After(now) || entry.EffectiveAt.After(now) ||
+			(entry.ExpiresAt != nil && !now.Before(*entry.ExpiresAt)) {
+			continue
+		}
+		mint := strings.TrimPrefix(entry.Instrument.ID, "solana:")
+		if !ValidAddress(mint) || !stockTicker.MatchString(entry.Symbol) || entry.SecurityID == "" ||
+			entry.AvailableAt.IsZero() || entry.EffectiveAt.IsZero() ||
+			entry.Instrument.Decimals == nil || *entry.Instrument.Decimals != xStockDecimals ||
+			identities[mint].symbol != "" || seenSymbols[entry.Symbol] || seenSecurities[entry.SecurityID] {
+			return nil, errXStockRegistry
+		}
+		identities[mint] = xStockIdentity{symbol: entry.Symbol + "x", securityID: entry.SecurityID}
+		seenSymbols[entry.Symbol] = true
+		seenSecurities[entry.SecurityID] = true
+	}
+	return identities, nil
+}
+
+// IsXStockMint checks identity only. Execution additionally requires an owner-signed route.
+func IsXStockMint(mint string) bool { return XStockSymbol(mint) != "" }
+
+func XStockSymbol(mint string) string {
+	if registry := registeredXStocks.Load(); registry != nil {
+		return registry.identities[mint].symbol
+	}
+	// Historical single-instrument API and journal records predate the registry.
+	if mint == XStockNVDAMint {
+		return "NVDAx"
+	}
+	return ""
+}
+
+// XStockMatchesSecurity checks the exact published registry row for a mint.
+func XStockMatchesSecurity(mint, symbol, securityID string) bool {
+	if registry := registeredXStocks.Load(); registry != nil {
+		return registry.identities[mint] == (xStockIdentity{symbol: symbol + "x", securityID: securityID})
+	}
+	return false
+}

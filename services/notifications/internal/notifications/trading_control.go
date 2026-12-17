@@ -114,27 +114,77 @@ func (c *tradeControlClient) request(ctx context.Context, method, path string, i
 }
 
 func (c *PortfolioCommands) handleTradingCommand(ctx context.Context, args []string) error {
-	var mode tradingMode
-	var err error
 	switch {
 	case len(args) == 0 || (len(args) == 1 && args[0] == "status"):
-		err = c.trading.request(ctx, http.MethodGet, "mode", nil, &mode)
-	case len(args) == 2 && (args[0] == "manual" || args[0] == "live") && (args[1] == "on" || args[1] == "off"):
-		input := struct {
-			Enabled bool `json:"enabled"`
-		}{args[1] == "on"}
-		err = c.trading.request(ctx, http.MethodPut, "mode/"+args[0], input, &mode)
+		return c.sendTradingScreen(ctx, 0)
+	case len(args) == 2 && validTradingSetting(args[0], args[1]):
+		return c.setTradingMode(ctx, 0, args[0], args[1])
 	default:
 		return c.telegram.Send(ctx, tradingHelp)
 	}
+}
+
+func validTradingSetting(field, value string) bool {
+	return (field == "manual" || field == "live") && (value == "on" || value == "off")
+}
+
+func (c *PortfolioCommands) setTradingMode(ctx context.Context, messageID int64, field, value string) error {
+	input := struct {
+		Enabled bool `json:"enabled"`
+	}{value == "on"}
+	var mode tradingMode
+	err := c.trading.request(ctx, http.MethodPut, "mode/"+field, input, &mode)
 	if errors.Is(err, errTradeConflict) {
-		return c.telegram.Send(ctx, "Обрабатывается сделка. Повторите команду через несколько секунд.")
+		return c.renderTradingScreen(ctx, messageID, tradingMode{}, "Обрабатывается сделка. Проверьте статус через несколько секунд.")
 	}
 	if err != nil || mode.Revision <= 0 {
-		return c.showScreen(ctx, 0, "Управление торговлей Jupiter сейчас недоступно.",
-			[][]telegramButton{{menuButton("Проверить режим", "trade")}})
+		return c.renderTradingScreen(ctx, messageID, tradingMode{}, "Смена режима не подтверждена. Проверьте текущий статус.")
 	}
-	return c.showScreen(ctx, 0, tradingModeText(mode), [][]telegramButton{{menuButton("Обновить режим", "trade")}})
+	return c.renderTradingScreen(ctx, messageID, mode, "")
+}
+
+func (c *PortfolioCommands) sendTradingScreen(ctx context.Context, messageID int64) error {
+	var mode tradingMode
+	if c.trading == nil {
+		return c.renderTradingScreen(ctx, messageID, mode, "")
+	}
+	if err := c.trading.request(ctx, http.MethodGet, "mode", nil, &mode); err != nil || mode.Revision <= 0 {
+		return c.renderTradingScreen(ctx, messageID, tradingMode{}, "Режим торговли сейчас недоступен.")
+	}
+	return c.renderTradingScreen(ctx, messageID, mode, "")
+}
+
+func (c *PortfolioCommands) renderTradingScreen(ctx context.Context, messageID int64, mode tradingMode, notice string) error {
+	var rows [][]telegramButton
+	text := "Торговля Jupiter"
+	if mode.Revision > 0 {
+		text = tradingModeText(mode) + "\nПри Manual ON сделки требуют подтверждения, даже если Live включён."
+		rows = append(rows,
+			[]telegramButton{tradingSettingButton("ручное подтверждение", "manual", mode.Manual)},
+			[]telegramButton{tradingSettingButton("Live", "live", mode.Live)},
+		)
+	}
+	if notice != "" {
+		text += "\n" + notice
+	}
+	if c.trading != nil {
+		rows = append(rows, []telegramButton{menuButton("Проверить статус", "trade")})
+	}
+	if c.phantomReview != "" {
+		rows = append(rows, []telegramButton{{Text: "Проверить сделку в Phantom", URL: c.phantomReview, Style: "primary"}})
+		if mode.Revision <= 0 {
+			text += "\nУсловия сделки и подпись доступны в браузере с Phantom."
+		}
+	}
+	return c.showScreen(ctx, messageID, text, rows)
+}
+
+func tradingSettingButton(label, field string, enabled bool) telegramButton {
+	action, value := "Включить", "on"
+	if enabled {
+		action, value = "Выключить", "off"
+	}
+	return telegramButton{Text: action + " " + label, CallbackData: "trade:mode:" + field + ":" + value}
 }
 
 func tradingModeText(mode tradingMode) string {
@@ -154,6 +204,14 @@ func tradingModeText(mode tradingMode) string {
 }
 
 func (c *PortfolioCommands) handleTradingCallback(ctx context.Context, callback, data string, messageID int64, messageText string) error {
+	if setting, ok := strings.CutPrefix(data, "trade:mode:"); ok {
+		field, value, found := strings.Cut(setting, ":")
+		if !found || !validTradingSetting(field, value) || messageID <= 0 {
+			return c.answerCallback(ctx, callback, "Настройка недоступна. Откройте /trade.")
+		}
+		c.acknowledgeCallback(ctx, callback, "Сохраняю режим торговли…")
+		return c.setTradingMode(ctx, messageID, field, value)
+	}
 	action, id, found := strings.Cut(strings.TrimPrefix(data, "trade:"), ":")
 	if !found || (action != "approve" && action != "decline") || !tradeReviewID.MatchString(id) {
 		return c.answerCallback(ctx, callback, "Заявка недоступна.")

@@ -365,7 +365,7 @@ func (a archivedPortfolioResearch) securitySections(symbol string, views portfol
 	for _, section := range researchEvidenceSections {
 		raw := a.Reports[symbol][section.field]
 		item := researchSection{Title: symbol + " • " + section.title,
-			Text: "Архивные данные на " + a.checkedBatch.AsOf.UTC().Format(time.RFC3339) + "\n\n" + raw}
+			Text: renderEvidenceSection(raw, symbol, section.kind, a.checkedBatch.AsOf)}
 		if views.charts && section.field == "market_report" {
 			item.PriceChart = archivedPriceChart(raw, symbol, a.checkedBatch.AsOf, a.completedAt)
 		}

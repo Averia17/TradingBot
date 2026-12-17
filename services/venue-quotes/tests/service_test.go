@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -32,6 +35,31 @@ const (
 	fixtureAPIKey = "jupiter-integration-test-fixture"
 	executorToken = "jupiter-runtime-integration-test-token"
 )
+
+func TestMain(m *testing.M) {
+	dir, err := filepath.Abs("testdata")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	const ref = "xstock_registry.json"
+	raw, err := os.ReadFile(filepath.Join(dir, ref))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	sum := sha256.Sum256(raw)
+	env := map[string]string{
+		solana_balance.XStockRegistryRootEnv: dir,
+		solana_balance.XStockRegistryRefEnv:  ref,
+		solana_balance.XStockRegistryHashEnv: hex.EncodeToString(sum[:]),
+	}
+	if err := solana_balance.ConfigureXStockRegistry(func(key string) string { return env[key] }); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
 
 func newJupiterFixtureClient(t *testing.T, server *httptest.Server) *jupiter.Client {
 	t.Helper()

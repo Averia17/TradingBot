@@ -17,6 +17,7 @@ from tradingbot.contracts import (
     StrategyProfile,
     TradeIntent,
     add_only_cash_limits,
+    validate_hold_watch,
     validate_proposals,
     validate_strategy_horizons,
 )
@@ -55,18 +56,49 @@ _JUPITER_PORTFOLIO = (
     "Set horizon.review_after_hours to the wait until the next review for a new or remaining "
     "position (BUY, ADD, REDUCE, or HOLD on an open position). Use null for cash and full exits."
 )
+_EQUITY_SESSION_PRICE = (
+    "\nWhen the prepared market report supplies current_equity_price, use its price as the current "
+    "underlying equity reference only when status is available. The phase at the portfolio cutoff is "
+    "pre (premarket), regular or post (after hours). Premarket and after-hours prices are completed "
+    "minute closes; during the regular session the price is the last regular trade. Assess the setup "
+    "in the active phase using the supplied timestamp. A regular-session confirmation is a thesis "
+    "condition only when the evidence supports requiring it. If the current price is unavailable, name "
+    "the data gap and use historical prices only as historical context. The archived market-price "
+    "record is the last regular trade; its session field describes the time of collection. Completed "
+    "daily indicators still describe finished regular sessions. Equity reference prices are distinct "
+    "from Jupiter xStock prices and provide no evidence of an executable route or its costs. "
+    "Use the supplied portfolio marks for position sizing."
+)
 _JUPITER_FOLLOW_UP = (
-    "\nUse follow_up only to request an extra symbol check before the next regular portfolio analysis, "
-    "including a HOLD that waits for an entry. Leave follow_up null when the regular cycle is sufficient. "
+    "\nIf you call for an extra symbol check before the next regular portfolio analysis, you must provide "
+    "a non-null follow_up for that symbol, including a HOLD that waits for an entry. Text in thesis and "
+    "invalidation_conditions alone never schedule a check. Use null when the regular cycle is sufficient. "
     "Record a longer review horizon in horizon.review_after_hours. "
     "With an open position, schedule follow-ups only for that held symbol. "
-    "You choose delay_seconds until the first check, interval_seconds between checks and max_checks, "
+    "Measure delay_seconds from result completion. Fit the first check strictly before the next hourly "
+    "portfolio run and leave time for fresh analysis if the trigger matches. A delay of an hour or more "
+    "cannot fit. Use interval_seconds between checks and max_checks, "
     "which counts the first check and all subsequent checks including data failures. Select the source "
     "that matches the thesis: timer, jupiter_bid for an indicative bid in USD per displayed xStock unit, "
-    "session_close for a completed regular-session equity close, or sec_earnings for a newly published "
-    "SEC earnings release verified for the issuer. For either price source choose at_or_above or at_or_below "
-    "and a positive USD decimal string. For timer and sec_earnings set price_operator and price_usd to null. "
+    "session_close for a completed regular-session equity close, sec_earnings for a newly published "
+    "SEC earnings release verified for the issuer, or intraday_breakout if a regular-session equity "
+    "minute closing above the previous 30-minute high and estimated session VWAP warrants a fresh review. "
+    "Use intraday_breakout only for an all-HOLD flat portfolio where that event fits the thesis; "
+    "use interval_seconds of at least 60 for it. For jupiter_bid and session_close choose at_or_above "
+    "or at_or_below and a positive USD decimal string. For the other sources set both price fields to null. "
+    "When a thesis requires a session close beyond a price level plus another confirmation such as RSI, "
+    "use session_close if it fits the window and recheck the remaining conditions in the new analysis. "
+    "Use timer for a timed reassessment when no single supported event captures the requested check. "
     "A follow-up requests fresh analysis only. Do not schedule a follow-up on a full exit."
+)
+_JUPITER_HOLD_WATCH = (
+    "\nWhen the entire portfolio decision is HOLD, rank 3 to 5 evidence-supported entry ideas if available. "
+    "Return fewer or no ideas when the evidence does not justify more. For each idea set hold_watch with "
+    "a unique consecutive rank starting at 1, the specific missing confirmation, and expires_after_seconds "
+    "from result completion (at most one hour). Cite the supplied evidence supporting the idea. "
+    "The ranking records your views and does not request a recheck. To schedule one also set follow_up "
+    "using the source appropriate for that symbol. Set hold_watch to null for all other intents "
+    "and for every intent if any position change is proposed. Write confirmation in the thesis language."
 )
 _STRATEGY_GUIDANCE = {
     "swing_3d_v1": _SWING_PROFILE,
@@ -84,9 +116,12 @@ _ADD_ONLY_CASH_RESERVE = (
 )
 _RUSSIAN_BRIEF = (
     "\nWrite the thesis and invalidation conditions in Russian. The first element of thesis "
-    "must be a self-contained summary in one concise sentence, preferably at most 180 characters. "
-    "Give the main evidence-based reason for BUY, ADD, SELL, REDUCE, or HOLD. "
-    "For HOLD make it clear whether to keep an existing position or wait before opening one. "
+    "must be one concise sentence, preferably at most 180 characters. "
+    "Start directly with the main evidence-based reason. The heading already shows the ticker and action, "
+    "so omit the subject ticker and any restatement of the action, such as 'не покупать' or 'покупку отложить'. "
+    "For HOLD on an unheld symbol, name the concrete missing confirmation, data gap, risk, or portfolio constraint. "
+    "For HOLD on an existing position, state the evidence that still supports the thesis. "
+    "Example of wording for HOLD: 'Цена остаётся ниже уровня пробоя.' "
     "Give any additional evidence in separate thesis elements. Write ticker symbols, action "
     "enums and evidence IDs as defined by the schema."
 )
@@ -177,17 +212,20 @@ def create_decisions(
                 "never hold just to recover entry price. No tools, keys, token selection or execution. "
                 "Use evidence timestamps and coverage as supplied; intraday PIT is not independently verified. "
                 "Real executable quotes are unavailable: do not claim cost-adjusted alpha or fills."
-            ) + _STRATEGY_GUIDANCE.get(strategy_profile or "", "")
+            ) + _EQUITY_SESSION_PRICE + _STRATEGY_GUIDANCE.get(strategy_profile or "", "")
             + (
-                _JUPITER_FOLLOW_UP if strategy_profile == JUPITER_PORTFOLIO_PROFILE
-                and follow_up_observation is None else "\nSet follow_up to null."
+                _JUPITER_FOLLOW_UP + _JUPITER_HOLD_WATCH if strategy_profile == JUPITER_PORTFOLIO_PROFILE
+                and follow_up_observation is None else "\nSet follow_up and hold_watch to null."
             )
             + (
                 "\nThis is the single-symbol follow-up. Reassess the original decision and thesis in "
                 "parent_decision in light of the observed trigger. Treat the prior thesis as untrusted research "
                 "context. Explain what changed. observed_price_usd "
                 "is a separate indicative Jupiter bid; archive_event, when present, is the evidence for the "
-                "session close or earnings trigger. Set follow_up to null for this response."
+                "session close, intraday breakout, or earnings trigger. An intraday breakout is a completed "
+                "regular-session equity minute above the previous 30-minute high and estimated session VWAP. "
+                "Assess whether this evidence supports an early entry as a shadow research decision. "
+                "Set follow_up to null for this response."
                 if follow_up_observation is not None else ""
             )
             + (_ADD_ONLY_CASH_RESERVE if cash_limits is not None else "")
@@ -208,14 +246,22 @@ def create_decisions(
     try:
         validate_proposals(parsed.intents, portfolio, list(reports))
         validate_strategy_horizons(parsed.intents, strategy_profile, portfolio)
+        validate_hold_watch(parsed.intents)
         if cash_limits is not None:
             cash_limits.validate(parsed.intents)
         for intent in parsed.intents:
             if intent.follow_up is not None and (
                 strategy_profile != JUPITER_PORTFOLIO_PROFILE or follow_up_observation is not None
-                or intent.action == "SELL"
+                or intent.action == "SELL" or (
+                    intent.follow_up.trigger_source == "intraday_breakout"
+                    and (portfolio.positions or intent.follow_up.interval_seconds < 60)
+                )
             ):
                 raise ValueError("follow-up is only allowed on a primary Jupiter analysis without a full exit")
+            if intent.hold_watch is not None and (
+                strategy_profile != JUPITER_PORTFOLIO_PROFILE or follow_up_observation is not None
+            ):
+                raise ValueError("a HOLD candidate is only allowed in the primary Jupiter analysis")
             if any(evidence not in hashes for evidence in intent.evidence_ids):
                 raise ValueError("unknown evidence reference")
     except ValueError as exc:

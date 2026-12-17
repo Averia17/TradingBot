@@ -60,7 +60,7 @@ services:
     volumes:
       - notification-data:/var/lib/postgresql/data
     healthcheck:
-      test: [CMD, pg_isready, -h, 127.0.0.1, -U, notification_delivery, -d, notification_delivery]
+      test: [CMD-SHELL, 'psql --no-password -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc "SELECT 1"']
       interval: 5s
       timeout: 3s
       retries: 12

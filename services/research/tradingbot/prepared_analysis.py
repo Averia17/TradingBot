@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from tradingbot.adapters.tradingagents_worker import WorkerEngineError, run_engine_bridge
 from tradingbot.contracts import PortfolioSnapshot
 from tradingbot.earnings_observations import describe_earnings
-from tradingbot.market_capture import BENCHMARK_RECORD, BENCHMARK_SYMBOL
+from tradingbot.market_capture import BENCHMARK_RECORD, BENCHMARK_SYMBOL, current_equity_price
 from tradingbot.security_identity import StablePointInTimeSnapshot
 from tradingbot.snapshots import ArchiveRecord, PointInTimeSnapshot, load_snapshot
 
@@ -178,12 +178,20 @@ def build_prepared_reports(
             if latest_per_kind is not None:
                 records = sorted(records, key=lambda item: (item.available_at, item.key()))
                 records = records[-latest_per_kind:]
+            market_price = next(
+                (record for record in records
+                 if kind == "bar" and record.provider == "yahoo-finance" and record.record_id == "market-price"),
+                None,
+            )
             evidence = json.dumps(
                 {
                     "as_of": as_of,
                     "archive_source_mode": snapshot.source_mode,
                     "records": [item.model_dump(mode="json") for item in records],
-                } | ({"benchmark": benchmark} if kind == "bar" and benchmark is not None else {}),
+                }
+                | ({"benchmark": benchmark} if kind == "bar" and benchmark is not None else {})
+                | ({"current_equity_price": current_equity_price(market_price, snapshot.as_of)}
+                   if market_price is not None else {}),
                 ensure_ascii=True, separators=(",", ":"), sort_keys=True,
             )
             if len(evidence) > MAX_REPORT_BYTES:

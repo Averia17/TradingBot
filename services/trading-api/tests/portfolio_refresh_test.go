@@ -332,6 +332,8 @@ func TestPortfolioRefreshNotifications(t *testing.T) {
 		t.Fatalf("cited news section was duplicated: %q", sources)
 	}
 	archiveViews := readPortfolioViews(t, restarted, trading_api.PortfolioResearchPath, true)
+	assertReadablePaperSections(t, sourceViews)
+	assertReadablePaperSections(t, archiveViews)
 	if archiveViews["NVDA • Источники решения"] != sources {
 		t.Fatal("latest saved report and completed analysis returned different citations")
 	}
@@ -415,8 +417,13 @@ func assertPortfolioPriceChart(t *testing.T, api endpoint, jobID string, complet
 			t.Fatal("report sent chart data to a client without chart support")
 		}
 	}
+	assertPortfolioChartsOnPaths(t, api, completedAt, []string{trading_api.PortfolioResearchPath, trading_api.PortfolioRefreshPath + "/" + jobID})
+}
+
+func assertPortfolioChartsOnPaths(t *testing.T, api endpoint, completedAt time.Time, paths []string) {
+	t.Helper()
 	var previous [][]string
-	for _, path := range []string{trading_api.PortfolioResearchPath, trading_api.PortfolioRefreshPath + "/" + jobID} {
+	for _, path := range paths {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, api.url+path, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -627,7 +634,18 @@ func completePortfolioRefresh(t *testing.T, worker endpoint, lease jobLease, req
 			"currency": "USD", "event_time_basis": "daily_bar_label", "session_date": closing.Format(time.DateOnly),
 			"yahoo_adjusted_closes": prices,
 			"source_url":            "https://market.example.test/history/NVDA",
+			"open":                  "160.00",
+			"high":                  "165.00",
+			"low":                   "159.00",
+			"close":                 "164.12345678",
+			"volume":                1234567,
+			"indicators":            object{"rsi14": "54.10", "sma50": "157.32"},
 		},
+	}
+	lastTrade := object{
+		"kind": "bar", "symbol": "NVDA", "provider": "yahoo-finance", "record_id": "market-price",
+		"event_time": snapshot.Add(-time.Minute), "available_at": snapshot, "ingested_at": snapshot,
+		"payload": object{"currency": "USD", "quote_type": "regular_market_last_trade", "price_usd": "167.90"},
 	}
 	futureRecord := object{}
 	for k, v := range marketRecord {
@@ -636,9 +654,10 @@ func completePortfolioRefresh(t *testing.T, worker endpoint, lease jobLease, req
 	futureRecord["ingested_at"] = snapshot.Add(time.Second)
 	futureRecord["payload"] = object{
 		"currency": "USD", "event_time_basis": "daily_bar_label", "session_date": closing.Format(time.DateOnly),
+		"close":                 "999.99999",
 		"yahoo_adjusted_closes": [][]string{{prices[0][0], "1.00000000"}, {prices[64][0], "2.00000000"}},
 	}
-	market, err := json.Marshal(object{"records": []object{marketRecord, futureRecord}})
+	market, err := json.Marshal(object{"records": []object{marketRecord, futureRecord, lastTrade}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,14 +719,47 @@ func addFixtureDecisionSources(t *testing.T, snapshot time.Time, nvda, tsla map[
 		return string(encode(t, object{"records": records}))
 	}
 	nvda["news_report"] = pack(
-		record("NVDA", "news", "issuer-release", newsDay, object{"headline": "Issuer release", "timestamp_kind": "rss_pub_date", "url": "https://ir.example.test/news/release?item=98"}),
+		record("NVDA", "news", "issuer-release", newsDay, object{"headline": "Issuer release", "timestamp_kind": "rss_pub_date",
+			"summary": "Результаты &amp; прогноз.\nПодробности в релизе.", "url": "https://ir.example.test/news/release?item=98"}),
 		record("NVDA", "news", "link-missing", newsDay.Add(-time.Hour), object{"headline": "Archive item without a public link", "url": "ftp://ir.example.test/publication"}),
 		record("NVDA", "news", "unsafe-link", newsDay, object{"headline": "Archive item with private URL", "url": "https://ir.example.test/article?api_key=fixture-credential"}),
 		record("NVDA", "news", "future-release", snapshot.Add(time.Minute), object{"headline": "Future release"}),
 		record("TSLA", "news", "other-release", newsDay, object{"headline": "Other security release"}),
 	)
-	nvda["fundamentals_report"] = pack(record("NVDA", "filing", "uncited", filingDay, object{"title": "Uncited issuer filing"}))
+	periodEnd := filingDay.AddDate(0, 0, -15).Format(time.DateOnly)
+	nvda["fundamentals_report"] = pack(record("NVDA", "filing", "uncited", filingDay, object{
+		"title": "Uncited issuer filing", "form": "10-Q", "filing_date": filingDay.Format(time.DateOnly), "statement_period_end": periodEnd,
+		"source_url": "https://filings.example.test/nvda/10q.htm",
+		"statement_facts": []object{
+			{"concept": "Revenues", "unit": "USD", "value": "23000000000.125", "period_start": filingDay.AddDate(0, -3, -14).Format(time.DateOnly), "period_end": periodEnd},
+			{"concept": "NetIncomeLoss", "unit": "USD", "value": "-1200500", "period_start": filingDay.AddDate(0, -6, -14).Format(time.DateOnly), "period_end": periodEnd},
+			{"concept": "Assets", "unit": "USD", "value": "100000000000", "period_end": periodEnd},
+		},
+	}))
 	tsla["fundamentals_report"] = pack(record("TSLA", "filing", "tsla-quarter", filingDay, object{
 		"form": "10-Q", "filing_date": filingDay.Format(time.DateOnly), "source_url": "https://filings.example.test/tsla/10q.htm",
 	}))
+}
+
+func assertReadablePaperSections(t *testing.T, sections map[string]string) {
+	t.Helper()
+	for section, want := range map[string][]string{
+		"NVDA • Рынок": {"167.90 USD", "Закрытие — 164.12345678 USD", "Объём — 1 234 567 акций", "RSI (14) — 54.10"},
+		"NVDA • Фундаментальные данные": {"Uncited issuer filing", "10-Q", "Выручка — 23 000 000 000.125 USD", "Чистая прибыль — -1 200 500 USD",
+			"Активы — 100 000 000 000 USD", "Баланс на ", "https://filings.example.test/nvda/10q.htm"},
+		"NVDA • Новости": {"Issuer release", "Опубликовано ", "Результаты & прогноз. Подробности в релизе.", "https://ir.example.test/news/release?item=98"},
+		"TSLA • Новости": {"В сохранённом снимке нет данных для этого раздела."},
+	} {
+		body := sections[section]
+		for _, snippet := range want {
+			if !strings.Contains(body, snippet) {
+				t.Errorf("%s omitted %q: %.350s", section, snippet, body)
+			}
+		}
+		for _, snippet := range []string{`{"records"`, "yahoo_adjusted_closes", "statement_facts", `\n`, "999.99999", "Future release", "Other security release", "fixture-credential", "ftp://", "Fixture news"} {
+			if strings.Contains(body, snippet) {
+				t.Errorf("%s exposed raw or unavailable data %q", section, snippet)
+			}
+		}
+	}
 }

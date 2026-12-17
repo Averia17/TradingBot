@@ -3,6 +3,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from subprocess import CalledProcessError
 from threading import Thread
 
 import pytest
@@ -15,6 +16,7 @@ from tradingbot.snapshots import ArchiveRecord, ArchiveReference
 
 NOW = datetime(2026, 12, 1, 21, 0, tzinfo=UTC)
 BINDING = SecurityBinding(symbol="NVDA", security_id="xnas-nvda")
+SEC_ARGS = ("--sec-capture", "fixture-capture", "--sec-contact-file", "fixture-contact.txt")
 
 
 def dump(path, content):
@@ -123,15 +125,31 @@ def observations(at):
     )
 
 
-def publish(path, registry):
-    return cli(
-        path.parent, "--descriptor", path, "--registry-ref", registry.ref,
-        "--registry-sha256", registry.sha256, "--watchlist", "NVDA=xnas-nvda",
-        entrypoint=publisher.main,
-    )
+@pytest.fixture
+def publish(control_server):
+    def run(path, registry, *args, bindings=(BINDING,)):
+        token = path.with_name("token.txt")
+        token.write_text("a" * 64, encoding="ascii")
+        scope = publisher.MarketCollection(
+            schema_version="1.0", watchlist_revision=1, account_version=1,
+            input_ref=path.name, identity_registry=registry, securities=bindings,
+        )
+
+        def respond(method, target, headers, _body):
+            assert (method, target) == ("GET", "/v1/research/portfolio-watchlist/collection")
+            assert headers.get("Authorization") == "Bearer " + "a" * 64
+            return 200, scope.model_dump(mode="json")
+
+        with control_server(respond) as (origin, _):
+            return cli(
+                path.parent, "--archive-root", path.parent, "--watchlist-api", origin,
+                "--watchlist-token-file", token, *args, entrypoint=publisher.main,
+            )
+
+    return run
 
 
-def test_publish_success(source, monkeypatch):
+def test_publish_success(source, monkeypatch, publish):
     path, original, registry, archive, preserved = source
     at = NOW - timedelta(seconds=15)
     monkeypatch.setattr(publisher, "capture_market", lambda symbol: observations(at))
@@ -142,7 +160,8 @@ def test_publish_success(source, monkeypatch):
 
     assert pin.ref == f"market-{pin.sha256}.json"
     assert json.loads(path.read_bytes()) == original | {
-        "data_manifest": pin.model_dump(mode="json")
+        "data_manifest": pin.model_dump(mode="json"),
+        "research_scope": {"watchlist_revision": 1, "securities": [BINDING.model_dump(mode="json")]},
     }
     assert hashlib.sha256((path.parent / archive.ref).read_bytes()).hexdigest() == archive.sha256
     snapshot = load_identity_snapshot(path.parent, pin, registry, NOW, (BINDING,))
@@ -155,7 +174,55 @@ def test_publish_success(source, monkeypatch):
     assert publish(path, registry).stdout == result.stdout
 
 
-@pytest.mark.parametrize("trigger", ["session_close", "sec_earnings"])
+@pytest.mark.parametrize("same_session", [True, False])
+def test_publish_spcx_daily_label_and_other_market_observations(source, monkeypatch, publish, same_session):
+    path, original, registry, archive, _ = source
+    symbol = "SPCX"
+    spcx = SecurityBinding(symbol=symbol, security_id="xnas-spcx")
+    previous_label = NOW.replace(hour=14, minute=30)
+    listed_at = (previous_label - timedelta(days=1)).isoformat()
+    raw_registry = json.loads((path.parent / registry.ref).read_bytes())
+    raw_registry["entries"].append(raw_registry["entries"][0] | spcx.model_dump() | {
+        "effective_at": listed_at, "available_at": listed_at,
+    })
+    registry = dump(path.parent / registry.ref, raw_registry)
+    raw = json.loads((path.parent / archive.ref).read_bytes())
+    payload = {"session_date": "2026-12-01", "event_time_basis": "daily_bar_label", "close": "148"}
+    for row in list(raw["records"]):
+        bound = row | {"symbol": symbol, "payload": row["payload"] | {"security_id": spcx.security_id}}
+        if row["kind"] == "listing":
+            bound.update(event_time=listed_at, available_at=listed_at, ingested_at=listed_at)
+            bound["payload"]["effective_at"] = listed_at
+        if row["record_id"] == "completed-daily-technical":
+            bound.update(event_time=previous_label.isoformat(), payload=bound["payload"] | payload)
+        raw["records"].append(bound)
+    original["data_manifest"] = dump(path.parent / archive.ref, raw).model_dump(mode="json")
+    dump(path, original)
+    trade, technical = observations(NOW)
+    new_label = NOW.replace(hour=5) - timedelta(days=not same_session)
+    new_daily = technical.model_copy(update={
+        "symbol": symbol, "event_time": new_label, "payload": payload | {"session_date": new_label.date().isoformat()},
+    })
+    monkeypatch.setattr(publisher, "capture_market", lambda ticker: (
+        (trade.model_copy(update={"symbol": symbol}), new_daily) if ticker == symbol else (trade, technical)
+    ))
+
+    result = publish(path, registry, bindings=(BINDING, spcx))
+    if not same_session:
+        assert result.returncode == 2
+        assert b"SPCX: market replacement changes identity or moves backwards" in result.stderr
+        assert json.loads(path.read_bytes()) == original
+        return
+    assert result.returncode == 0, result.stderr.decode()
+    pin = ArchiveReference.model_validate_json(result.stdout)
+    snapshot = load_identity_snapshot(path.parent, pin, registry, NOW, (BINDING, spcx))
+    rows = {(item.symbol, item.record_id): item for item in snapshot.records}
+    assert rows["SPCX", "completed-daily-technical"].event_time == previous_label
+    assert rows["SPCX", "market-price"].event_time == NOW
+    assert rows["NVDA", "market-price"].event_time == NOW
+
+
+@pytest.mark.parametrize("trigger", ["session_close", "sec_earnings", "intraday_breakout"])
 def test_follow_up_capture_publishes_only_requested_evidence(source, monkeypatch, trigger):
     path, original, registry, archive, _ = source
     original["research_scope"] = {"watchlist_revision": 1, "securities": [BINDING.model_dump(mode="json")]}
@@ -165,10 +232,19 @@ def test_follow_up_capture_publishes_only_requested_evidence(source, monkeypatch
         input_ref=path.name, identity_registry=registry, securities=(BINDING,),
     )
     monkeypatch.setattr(follow_up_capture, "datetime", publisher.datetime)
-    monkeypatch.setattr(follow_up_capture, "_read_collection", lambda *_: collection)
+    watchlist_ready = False
+
+    def watchlist(_origin, token):
+        assert token == "a" * 64
+        if not watchlist_ready:
+            raise publisher.MarketCollectionUnavailable("watchlist unavailable")
+        return collection
+
+    monkeypatch.setattr(follow_up_capture, "_read_collection", watchlist)
     requested = []
 
-    def yahoo(symbol, *, include_calendar):
+    def yahoo(symbol, *, include_calendar, include_extended):
+        assert not include_extended
         requested.append(("yahoo", symbol))
         assert not include_calendar
         trade, close = observations(NOW)
@@ -181,7 +257,15 @@ def test_follow_up_capture_publishes_only_requested_evidence(source, monkeypatch
             {"security_id": entry.security_id, "cik": "0001045810", "form": "8-K", "items": "2.02"},
         )),)
 
+    def intraday(symbol, security_id, _after):
+        requested.append(("yahoo", symbol))
+        return ArchiveRecord.model_validate(record("bar", "yahoo-finance", "intraday-breakout", NOW, {
+            "security_id": security_id, "currency": "USD", "price_usd": "120.84739685",
+            "event_time_basis": "completed_minute_end",
+        }))
+
     monkeypatch.setattr(follow_up_capture, "capture_market", yahoo)
+    monkeypatch.setattr(follow_up_capture, "capture_intraday_breakout", intraday)
     monkeypatch.setattr(follow_up_capture, "collect_follow_up_earnings", sec)
     server = follow_up_capture.capture_server(("127.0.0.1", 0), path.parent, "a" * 64, "b" * 64, path)
     thread = Thread(target=server.serve_forever)
@@ -192,6 +276,14 @@ def test_follow_up_capture_publishes_only_requested_evidence(source, monkeypatch
     ).model_dump_json()
     connection = HTTPConnection(*server.server_address, timeout=5)
     try:
+        connection.request("GET", "/readyz", headers={"Authorization": "Bearer " + "b" * 64})
+        with connection.getresponse() as response:
+            assert response.status == 503
+            response.read()
+        watchlist_ready = True
+        connection.request("GET", "/readyz", headers={"Authorization": "Bearer " + "b" * 64})
+        with connection.getresponse() as response:
+            assert response.status == 204
         for token, status in (("a" * 64, 401), ("b" * 64, 200)):
             connection.request("POST", "/v1/follow-up-evidence", body, {
                 "Authorization": "Bearer " + token, "Content-Type": "application/json",
@@ -206,14 +298,15 @@ def test_follow_up_capture_publishes_only_requested_evidence(source, monkeypatch
         thread.join()
     pin = ArchiveReference.model_validate_json(raw)
     evidence = json.loads((path.parent / pin.ref).read_bytes())["records"]
-    expected = "completed-daily-technical" if trigger == "session_close" else "new-earnings"
+    expected = {"session_close": "completed-daily-technical", "sec_earnings": "new-earnings",
+                "intraday_breakout": "intraday-breakout"}[trigger]
     assert [row["symbol"] for row in evidence if row["record_id"] == expected] == [BINDING.symbol]
-    assert requested == [("yahoo" if trigger == "session_close" else "sec", BINDING.symbol)]
+    assert requested == [("sec" if trigger == "sec_earnings" else "yahoo", BINDING.symbol)]
     assert json.loads(path.read_bytes()) == original
     assert hashlib.sha256((path.parent / archive.ref).read_bytes()).hexdigest() == archive.sha256
 
 
-def test_publish_pins_one_benchmark_without_adding_a_watchlist_security(source, monkeypatch):
+def test_publish_pins_one_benchmark_without_adding_a_watchlist_security(source, monkeypatch, publish):
     path, _, registry, _, _ = source
     at = NOW - timedelta(seconds=15)
     monkeypatch.setattr(publisher, "capture_market", lambda symbol: observations(at))
@@ -233,7 +326,7 @@ def test_publish_pins_one_benchmark_without_adding_a_watchlist_security(source, 
     assert publish(path, registry).stdout == result.stdout
 
 
-def test_publish_merges_disclosures_without_retimestamping_replay(source, monkeypatch):
+def test_publish_merges_disclosures_without_retimestamping_replay(source, monkeypatch, publish):
     path, _, registry, _, _ = source
     raw_registry = json.loads((path.parent / registry.ref).read_bytes())
     raw_registry["entries"][0]["sec_cik"] = "0001045810"
@@ -245,20 +338,23 @@ def test_publish_merges_disclosures_without_retimestamping_replay(source, monkey
     filing = ArchiveRecord.model_validate(record("filing", "sec-edgar", "sec-quarter", published_at, issuer))
     news = ArchiveRecord.model_validate(record("news", "sec-edgar", "sec-event", published_at, issuer))
 
-    def disclosures(root, entries, urgent):
+    def disclosures(root, _executable, _contact, entries, *, urgent):
         assert not urgent
         assert root == path.parent and [entry.sec_cik for entry in entries] == ["0001045810"]
         return (filing, news)
 
-    first = publisher.publish_market(path, registry, [BINDING], collect_sec=disclosures)
-    second = publisher.publish_market(path, registry, [BINDING], collect_sec=disclosures)
-    assert first == second
-    snapshot = load_identity_snapshot(path.parent, first, registry, NOW, [BINDING])
+    monkeypatch.setattr(publisher, "collect_disclosures", disclosures)
+    first = publish(path, registry, *SEC_ARGS)
+    second = publish(path, registry, *SEC_ARGS)
+    assert first.returncode == second.returncode == 0
+    assert first.stdout == second.stdout
+    pin = ArchiveReference.model_validate_json(first.stdout)
+    snapshot = load_identity_snapshot(path.parent, pin, registry, NOW, [BINDING])
     assert filing in snapshot.records and news in snapshot.records
 
 
 @pytest.mark.parametrize("with_filing", [False, True])
-def test_publish_checks_full_evidence_when_sec_capture_fails(source, monkeypatch, with_filing):
+def test_publish_checks_full_evidence_when_sec_capture_fails(source, monkeypatch, publish, with_filing):
     path, original, registry, archive, _ = source
     if not with_filing:
         raw = json.loads((path.parent / archive.ref).read_bytes())
@@ -267,24 +363,22 @@ def test_publish_checks_full_evidence_when_sec_capture_fails(source, monkeypatch
         dump(path, original)
     monkeypatch.setattr(publisher, "capture_market", lambda symbol: observations(NOW))
 
-    def unavailable(_root, _entries, _urgent):
+    def unavailable(*_args, **_kwargs):
         raise research_disclosures.DisclosureCaptureError("SEC capture failed")
 
-    def publish_current():
-        return publisher.publish_market(
-            path, registry, [BINDING], collect_sec=unavailable, check_collection=lambda: None,
-            watchlist_revision=1,
-        )
+    monkeypatch.setattr(publisher, "collect_disclosures", unavailable)
+    result = publish(path, registry, *SEC_ARGS)
 
     if with_filing:
-        current = publish_current()
+        assert result.returncode == 0, result.stderr.decode()
+        current = ArchiveReference.model_validate_json(result.stdout)
         snapshot = load_identity_snapshot(path.parent, current, registry, NOW, [BINDING])
         assert [row.event_time for row in snapshot.records if row.kind == "filing"] == [
             NOW - timedelta(minutes=45)
         ]
     else:
-        with pytest.raises(ValueError, match="NVDA: prepared data is missing an available filing"):
-            publish_current()
+        assert result.returncode == 2
+        assert b"NVDA: prepared data is missing an available filing" in result.stderr
         assert json.loads(path.read_bytes()) == original
 
 
@@ -324,20 +418,52 @@ def test_sec_refresh_reuses_same_issuer_and_collects_new_subscriptions(tmp_path,
     assert {item.payload["security_id"] for item in expanded} == {"issuer-NVDA", "issuer-AMZN"}
 
 
-def test_manual_publish_cannot_replace_the_trading_api_watchlist(source):
-    path, original, registry, _, _ = source
-    active = original | {"research_scope": {
-        "watchlist_revision": 1, "securities": [BINDING.model_dump(mode="json")],
-    }}
-    dump(path, active)
+def test_publish_sec_mu_failure_keeps_filing_and_archives_orcl(source, monkeypatch, publish):
+    path, original, registry, archive, _ = source
+    raw_registry = json.loads((path.parent / registry.ref).read_bytes())
+    raw = json.loads((path.parent / archive.ref).read_bytes())
+    bindings = []
+    for symbol, cik in (("MU", "0000723125"), ("ORCL", "0001341439")):
+        binding = SecurityBinding(symbol=symbol, security_id="xnas-" + symbol.lower())
+        bindings.append(binding)
+        raw_registry["entries"].append(raw_registry["entries"][0] | binding.model_dump() | {
+            "sec_cik": cik, "record_providers": ["yahoo-finance", "issuer", "sec-edgar"],
+        })
+        raw["records"].extend(
+            row | {"symbol": symbol, "payload": row["payload"] | {"security_id": binding.security_id}}
+            for row in raw["records"][:6] if symbol == "MU" or row["kind"] != "filing"
+        )
+    registry = dump(path.parent / registry.ref, raw_registry)
+    original["data_manifest"] = dump(path.parent / archive.ref, raw).model_dump(mode="json")
+    dump(path, original)
+    monkeypatch.setattr(publisher, "capture_market", lambda symbol: tuple(
+        row.model_copy(update={"symbol": symbol}) for row in observations(NOW)
+    ))
+    (path.parent / SEC_ARGS[1]).touch()
+    (path.parent / SEC_ARGS[3]).write_text("Test collector admin@example.test", encoding="ascii")
+    observed = NOW - timedelta(minutes=5)
 
-    result = publish(path, registry)
-    assert result.returncode == 2
-    assert b"managed by the Trading API watchlist" in result.stderr
-    assert json.loads(path.read_bytes()) == active
+    def run(args, **_kwargs):
+        if "--allow-partial" not in args:
+            raise CalledProcessError(1, args)
+        assert args[args.index("--symbols") + 1] == "MU,ORCL"
+        draft = path.parent / args[args.index("--out") + 1]
+        filing = record("filing", "sec-edgar", "sec-quarter", observed, {"cik": "0001341439"})
+        dump(draft, {"schema_version": "0.1", "source_mode": "local_archive",
+                     "records": [filing | {"symbol": "ORCL"}]})
+
+    monkeypatch.setattr(research_disclosures.subprocess, "run", run)
+    args = ("--sec-capture", path.parent / SEC_ARGS[1], "--sec-contact-file", path.parent / SEC_ARGS[3])
+    result = publish(path, registry, *args, bindings=tuple(bindings))
+    assert result.returncode == 0, result.stderr.decode()
+    pin = ArchiveReference.model_validate_json(result.stdout)
+    snapshot = load_identity_snapshot(path.parent, pin, registry, NOW, bindings)
+    assert {row.symbol: row.event_time for row in snapshot.records if row.kind == "filing"} == {
+        "MU": NOW - timedelta(minutes=45), "ORCL": observed,
+    }
 
 
-def test_publish_stale_capture_err(source, monkeypatch):
+def test_publish_stale_capture_err(source, monkeypatch, publish):
     path, _, registry, _, _ = source
     raw = path.read_bytes()
     monkeypatch.setattr(
@@ -352,7 +478,7 @@ def test_publish_stale_capture_err(source, monkeypatch):
     assert not list(path.parent.glob("market-*.json"))
 
 
-def test_publish_descriptor_changed_err(source, monkeypatch):
+def test_publish_descriptor_changed_err(source, monkeypatch, publish):
     path, original, registry, _, _ = source
     edited = original | {"max_market_age_hours": 2}
 
@@ -400,10 +526,10 @@ def test_publish_uses_trading_api_collection(source, monkeypatch, changed, compo
     with ThreadingHTTPServer(("127.0.0.1", 0), CollectionEndpoint) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
         if compose:
-            origin = "http://trading-api:8080"
+            origin = "http://market-watchlist-api:8080"
 
             def connect(host, port, *, timeout):
-                assert (host, port) == ("trading-api", 8080)
+                assert (host, port) == ("market-watchlist-api", 8080)
                 return HTTPConnection("127.0.0.1", server.server_port, timeout=timeout)
 
             monkeypatch.setattr(publisher, "HTTPConnection", connect)

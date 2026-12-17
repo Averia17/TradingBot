@@ -26,11 +26,12 @@ import (
 )
 
 type healthTarget struct {
-	Name     string `json:"name"`
-	URL      string `json:"url"`
-	Mode     string `json:"mode"`
-	TokenEnv string `json:"token_env"`
-	Alert    bool   `json:"alert"`
+	Name                string `json:"name"`
+	URL                 string `json:"url"`
+	Mode                string `json:"mode"`
+	TokenEnv            string `json:"token_env"`
+	Alert               bool   `json:"alert"`
+	StartupGraceSeconds *int   `json:"startup_grace_seconds"`
 }
 
 type healthChecks struct {
@@ -55,7 +56,8 @@ func (c *PortfolioCommands) ConfigureHealth(config string, brokers, topics []str
 		if target.Name == "" || len([]rune(target.Name)) > 60 || names[target.Name] ||
 			strings.IndexFunc(target.Name, unicode.IsControl) >= 0 || err != nil || u.Hostname() == "" ||
 			(u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Fragment != "" ||
-			(target.TokenEnv != "" && !healthEnv.MatchString(target.TokenEnv)) {
+			(target.TokenEnv != "" && !healthEnv.MatchString(target.TokenEnv)) ||
+			(target.StartupGraceSeconds != nil && (*target.StartupGraceSeconds < 0 || *target.StartupGraceSeconds > 600)) {
 			return errors.New("invalid configured health target")
 		}
 		switch target.Mode {
@@ -76,10 +78,14 @@ type healthResult struct{ name, code string }
 
 const summaryFailureLimit = 5
 const healthAlertInterval = 30 * time.Second
+const healthStartupGrace = 90 * time.Second
 
 func (c *PortfolioCommands) monitorHealth(ctx context.Context, target healthTarget) {
-	ticker := time.NewTicker(healthAlertInterval)
-	defer ticker.Stop()
+	grace := healthStartupGrace
+	if target.StartupGraceSeconds != nil {
+		grace = time.Duration(*target.StartupGraceSeconds) * time.Second
+	}
+	graceEnds := time.Now().Add(grace)
 	var reportedFailure bool
 	for ctx.Err() == nil {
 		var failures []string
@@ -89,7 +95,11 @@ func (c *PortfolioCommands) monitorHealth(ctx context.Context, target healthTarg
 			}
 		}
 		failed := len(failures) != 0
-		if failed != reportedFailure && ctx.Err() == nil {
+		if !failed {
+			graceEnds = time.Time{}
+		}
+		starting := time.Now().Before(graceEnds)
+		if !starting && failed != reportedFailure && ctx.Err() == nil {
 			message := "✅ Восстановлена готовность · " + target.Name
 			if failed {
 				message = "⚠️ Сервис недоступен · " + target.Name + "\n" + strings.Join(failures, "\n")
@@ -101,10 +111,16 @@ func (c *PortfolioCommands) monitorHealth(ctx context.Context, target healthTarg
 				slog.Info("health alert delivered", "target", target.Name, "unavailable", failed)
 			}
 		}
+		delay := healthAlertInterval
+		if starting {
+			delay = min(5*time.Second, time.Until(graceEnds))
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }

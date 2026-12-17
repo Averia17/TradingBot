@@ -40,6 +40,15 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string) error {
+	if err := solana_balance.ConfigureXStockRegistry(getenv); err != nil {
+		return err
+	}
+	if len(args) == 1 && args[0] == "--watchlist-access" {
+		return writeWatchlistAccess(getenv, os.Stdout)
+	}
+	if len(args) == 2 && args[0] == "--follow-up-shadow" {
+		return writeFollowUpShadow(ctx, getenv, os.Stdout, args[1])
+	}
 	if len(args) > 0 && (args[0] == "--shadow-observations" || args[0] == "--shadow-summary" || args[0] == "--execution-audit") {
 		if len(args) > 2 {
 			return usageError()
@@ -151,7 +160,7 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --shadow-observations [BEFORE_UTC] | --shadow-summary [BEFORE_UTC] | --execution-audit [BEFORE_UTC] | --inspect-build-route [--exact-price] BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool|fluxbeam]")
+	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --watchlist-access | --follow-up-shadow JOB_ID | --shadow-observations [BEFORE_UTC] | --shadow-summary [BEFORE_UTC] | --execution-audit [BEFORE_UTC] | --inspect-build-route [--exact-price] BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool]")
 }
 
 func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, report alertReporter) error {
@@ -227,7 +236,7 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if len(researchToken) != 64 {
 		return errors.New("dedicated Trading API scheduler token is required")
 	}
-	source, err := jupiter_autotrade.NewResearchSource(config.ResearchURL, researchToken)
+	source, err := configuredResearchSource(config, getenv, researchToken)
 	if err != nil {
 		return err
 	}
@@ -274,9 +283,16 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		if err := signer.Check(ctx); err != nil {
 			return err
 		}
-		wallet, err := selector(ctx, true)
-		if err != nil || wallet.SOL == 0 || (wallet.USDC == 0 && wallet.NVDAx == 0) {
-			return errors.New("the trading wallet needs finalized canonical accounts and funds")
+		snapshot, err := chain.Balances(ctx, true)
+		if err != nil {
+			return errors.New("Solana RPC could not read finalized trading wallet balances")
+		}
+		wallet, err := jupiter_autotrade.PortfolioWallet(snapshot, scope)
+		if err != nil {
+			return errors.New("the trading wallet needs finalized canonical accounts")
+		}
+		if wallet.SOL == 0 || (wallet.USDC == 0 && wallet.NVDAx == 0) {
+			return errors.New("the trading wallet needs SOL and an available trading balance")
 		}
 		research, err := portfolioResearchConfig(config, wallet)
 		if err != nil {
@@ -342,12 +358,20 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	}
 	observe, closeObserver := newShadowObserver(journal, config, getenv, market, chain)
 	defer closeObserver()
+	earlyAmount, err := earlyShadowAmount(getenv)
+	if err != nil {
+		return err
+	}
+	scheduleFollowUps := func(ctx context.Context, job jupiter_autotrade.ResearchJob, result jupiter_autotrade.ResearchPoll) error {
+		return journal.ScheduleResearchFollowUps(ctx, job, result,
+			earlyAmount != "" && jupiter_autotrade.RegularEquitySessionOpen(result.CompletedAt))
+	}
 	evaluateWallet := func(ctx context.Context, slot time.Time, wallet jupiter_autotrade.Wallet) (jupiter_autotrade.Signal, error) {
 		research, err := portfolioResearchConfig(config, wallet)
 		if err != nil {
 			return jupiter_autotrade.Signal{}, err
 		}
-		return evaluate(source, market, accounts, research, observe, journal.ScheduleResearchFollowUps)(ctx, slot, wallet)
+		return evaluate(source, market, accounts, research, observe, scheduleFollowUps)(ctx, slot, wallet)
 	}
 	runner, err := jupiter_autotrade.NewRunner(policy.Owner(), readWallet, evaluateWallet, journal, executor)
 	if err != nil {

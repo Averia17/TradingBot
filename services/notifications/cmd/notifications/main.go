@@ -58,8 +58,16 @@ func run(ctx context.Context) error {
 	if refreshToken != "" && researchURL == "" {
 		return errors.New("Telegram research refresh requires TRADINGBOT_TELEGRAM_RESEARCH_URL")
 	}
+	jupiterReportURL := strings.TrimSpace(os.Getenv("TRADINGBOT_TELEGRAM_JUPITER_REPORT_URL"))
+	jupiterReportToken, err := loadCommandToken("TRADINGBOT_TELEGRAM_JUPITER_REPORT_TOKEN", 66)
+	if err != nil {
+		return err
+	}
+	if (jupiterReportURL != "") != (jupiterReportToken != "") {
+		return errors.New("Telegram Jupiter research reports require both the Trading API origin and a dedicated token")
+	}
 	owner := strings.TrimSpace(os.Getenv("TRADINGBOT_TELEGRAM_OWNER_USER_ID"))
-	enableCommands := owner != "" || analyticsURL != "" || researchURL != "" || phantomReview != "" || healthTargets != "" || tradingURL != ""
+	enableCommands := owner != "" || analyticsURL != "" || researchURL != "" || phantomReview != "" || healthTargets != "" || tradingURL != "" || jupiterReportURL != ""
 	receipts, err := notifications.OpenDeliveryReceipts(ctx, os.Getenv("TRADINGBOT_NOTIFICATION_DATABASE_URL"), telegram)
 	if err != nil {
 		return err
@@ -75,6 +83,9 @@ func run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if err := commands.ConfigureChatCleanup(receipts); err != nil {
+			return err
+		}
 		if phantomReview != "" {
 			if err := commands.ConfigurePhantomReview(phantomReview); err != nil {
 				return err
@@ -87,6 +98,11 @@ func run(ctx context.Context) error {
 		}
 		if refreshToken != "" {
 			if err := commands.ConfigureResearchRefresh(refreshToken, receipts); err != nil {
+				return err
+			}
+		}
+		if jupiterReportURL != "" {
+			if err := commands.ConfigureJupiterResearch(jupiterReportURL, jupiterReportToken); err != nil {
 				return err
 			}
 		}
@@ -109,7 +125,7 @@ func run(ctx context.Context) error {
 		}
 		workers.Go(func() {
 			for ctx.Err() == nil {
-				err := notifications.Consume(ctx, kafkaConfig.Brokers, topic, consumerGroup, receipts, telegram.Send)
+				err := telegram.Consume(ctx, kafkaConfig.Brokers, topic, consumerGroup, receipts, jupiterReportURL != "")
 				if ctx.Err() != nil {
 					return
 				}

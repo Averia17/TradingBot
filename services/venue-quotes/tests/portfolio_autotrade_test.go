@@ -179,6 +179,16 @@ func TestPortfolioResearchIncludesPaperWithoutApprovedRoute(t *testing.T) {
 func portfolioChoiceAPI(t *testing.T, job jupiter_autotrade.ResearchJob, now time.Time, actions []string,
 	followUps ...map[string]*jupiter_autotrade.FollowUpPlan) *httptest.Server {
 	t.Helper()
+	var plans map[string]*jupiter_autotrade.FollowUpPlan
+	if len(followUps) != 0 {
+		plans = followUps[0]
+	}
+	return portfolioChoiceAPIWithModel(t, job, now, actions, plans, nil)
+}
+
+func portfolioChoiceAPIWithModel(t *testing.T, job jupiter_autotrade.ResearchJob, now time.Time, actions []string,
+	plans map[string]*jupiter_autotrade.FollowUpPlan, watches map[string]jupiter_autotrade.HoldWatch) *httptest.Server {
+	t.Helper()
 	reports := make(map[string]map[string]string)
 	evidence := make(map[string]string)
 	intents := make([]map[string]any, 0, len(actions))
@@ -203,8 +213,11 @@ func portfolioChoiceAPI(t *testing.T, job jupiter_autotrade.ResearchJob, now tim
 			"thesis": []string{"fixture thesis"}, "invalidation_conditions": []string{"fixture invalidation"},
 			"evidence_ids": []string{symbol + ":market_report"}, "max_execution_cost_bps": 50,
 			"decision_id": fmt.Sprintf("00000000-0000-4000-8000-%012d", i+2)}
-		if len(followUps) != 0 && followUps[0][symbol] != nil {
-			intent["follow_up"] = followUps[0][symbol]
+		if plan := plans[symbol]; plan != nil {
+			intent["follow_up"] = plan
+		}
+		if watch, ranked := watches[symbol]; ranked {
+			intent["hold_watch"] = watch
 		}
 		intents = append(intents, intent)
 	}
@@ -220,7 +233,8 @@ func portfolioChoiceAPI(t *testing.T, job jupiter_autotrade.ResearchJob, now tim
 				Symbols  []string `json:"requested_symbols"`
 			}
 			if json.NewDecoder(r.Body).Decode(&request) != nil ||
-				request.Strategy != "jupiter_portfolio_v1" || strings.Join(request.Symbols, ",") != "NVDA,AAPL" {
+				request.Strategy != "jupiter_portfolio_v1" ||
+				strings.Join(request.Symbols, ",") != strings.Join(job.Request.RequestedSymbols, ",") {
 				t.Errorf("unexpected portfolio selection request: %+v", request)
 				http.Error(w, "bad fixture request", http.StatusBadRequest)
 				return

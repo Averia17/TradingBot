@@ -57,6 +57,10 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
+	if err := solana_balance.ConfigureXStockRegistry(os.Getenv); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	if err := run(ctx, *policyPath, *authority, *output, *buy, *sell, *portfolio, *manual); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

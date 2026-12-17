@@ -14,6 +14,7 @@ import (
 
 	"tradingbot/trading-api/internal/accounts_http"
 	"tradingbot/trading-api/internal/jobs_http"
+	"tradingbot/trading-api/internal/local_file"
 	"tradingbot/trading-api/internal/paper_thesis"
 )
 
@@ -41,15 +42,16 @@ func run(ctx context.Context, dsn string, args []string, output io.Writer) error
 	if flags.NArg() != 0 || *request == "" || *digest == "" || *entry == "" || *exit == "" || dsn == "" {
 		return errors.New("provide --input, --sha256, --entry, --exit and TRADINGBOT_ACCOUNTS_DATABASE_URL")
 	}
-	raw, err := readLocal(*request)
+	const description = "paper shadow input"
+	raw, err := local_file.ReadBounded(*request, description, paper_thesis.MaxShadowInputBytes)
 	if err != nil {
 		return err
 	}
-	buy, err := readLocal(*entry)
+	buy, err := local_file.ReadBounded(*entry, description, paper_thesis.MaxShadowInputBytes)
 	if err != nil {
 		return err
 	}
-	sell, err := readLocal(*exit)
+	sell, err := local_file.ReadBounded(*exit, description, paper_thesis.MaxShadowInputBytes)
 	if err != nil {
 		return err
 	}
@@ -71,21 +73,4 @@ func run(ctx context.Context, dsn string, args []string, output io.Writer) error
 		return err
 	}
 	return json.NewEncoder(output).Encode(report)
-}
-
-func readLocal(path string) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > paper_thesis.MaxShadowInputBytes {
-		return nil, errors.New("paper shadow input must be a bounded regular file")
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, errors.New("open paper shadow input failed")
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, paper_thesis.MaxShadowInputBytes+1))
-	if err != nil {
-		return nil, errors.New("read paper shadow input failed")
-	}
-	return raw, nil
 }

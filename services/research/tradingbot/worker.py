@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 from tradingbot.adapters.tradingagents_worker import WorkerDiagnostic
 from tradingbot.failures import ResearchFailure, ResearchFailureCode
 from tradingbot.llm_usage import LLMCall
-from tradingbot.operations import AlertReporter, worker_readiness
+from tradingbot.operations import AlertReporter, https_read_status, worker_readiness
 from tradingbot.prepared_analysis import MAX_PREPARED_COMPLETION_BYTES
 from tradingbot.snapshots import ArchiveReference
 
@@ -33,6 +33,8 @@ _MAX_REQUEST_BYTES = 256 * 1024
 _MAX_RESPONSE_BYTES = 512 * 1024
 _MAX_COMPLETION_RESPONSE_BYTES = MAX_PREPARED_COMPLETION_BYTES + 4096
 _CONTROL_ALERT_DELAY_SECONDS = 30
+_PROVIDER_STARTUP_GRACE_SECONDS = 90
+_PROVIDER_STARTUP_POLL_SECONDS = 5
 _RESULT_KEYS = {"result_schema_version", "batch", "reports", "metadata"}
 _PERMIT_KEYS = {"job_id", "call_id", "attempt"}
 _USAGE_KEYS = {"job_id", "call_id", "attempt", "recorded_at"}
@@ -294,8 +296,8 @@ class _Worker:
     provider_config: "ProviderConfig"
     alerts: AlertReporter
 
-    def run(self) -> None:
-        if not self.wait_for_call_usage():
+    def run(self, check_provider: Callable[[], dict[str, str]]) -> None:
+        if not self.wait_for_call_usage() or not self.wait_for_provider(check_provider):
             return
         _LOG.info(
             "Research worker ready provider=%s model=%s",
@@ -326,6 +328,22 @@ class _Worker:
                 if not self.run_attempt(*claimed):
                     return
             claim_id = str(uuid4())
+
+    def wait_for_provider(self, check: Callable[[], dict[str, str]]) -> bool:
+        alert_at = monotonic() + _PROVIDER_STARTUP_GRACE_SECONDS
+        while not self.stop.is_set():
+            failures = {name: status for name, status in check().items() if status != "ok"}
+            if self.stop.is_set():
+                return False
+            if not failures:
+                return True
+            now = monotonic()
+            if now >= alert_at:
+                _LOG.warning("Research provider startup checks failed: %s", failures)
+                self.alerts.send(_provider_startup_alert(failures), _control_incident())
+                alert_at = now + 300
+            self.stop.wait(_PROVIDER_STARTUP_POLL_SECONDS)
+        return False
 
     def claim(self, claim_id: str) -> tuple[_Lease, dict] | None:
         identity = {
@@ -683,6 +701,23 @@ def _control_incident() -> str:
     return now.replace(minute=now.minute // 5 * 5).strftime("%Y%m%dT%H%MZ")
 
 
+def _provider_startup_alert(failures: dict[str, str]) -> str:
+    if "chatgpt_auth_file" in failures:
+        return "chatgpt_sign_in_required"
+    if "chatgpt_auth_api" in failures:
+        return "chatgpt_auth_unavailable"
+    match failures.get("openai_model_api"):
+        case "missing_credentials":
+            return "openai_credentials_invalid"
+        case "http_401" | "http_403":
+            return "provider_auth_rejected"
+        case "http_404":
+            return "provider_model_unavailable"
+        case "http_429":
+            return "provider_rate_limit"
+    return "provider_network_error"
+
+
 def run_worker(
     control_url: str,
     worker_id: str | None = None,
@@ -697,7 +732,7 @@ def run_worker(
     worker_token: str | None = None,
 ) -> None:
     """Poll Trading API for prepared-provider jobs bound to the owner registry."""
-    from tradingbot.adapters.prepared_provider import ProviderConfig
+    from tradingbot.adapters.prepared_provider import ProviderConfig, provider_readiness
     from tradingbot.adapters.tradingagents_worker import configured_runtime
     from tradingbot.security_identity import load_identity_registry
 
@@ -732,15 +767,21 @@ def run_worker(
     )
     max_silence = max(30, 2 * max(poll_interval, heartbeat_interval) + request_timeout)
 
-    def check() -> dict[str, str]:
-        from tradingbot.adapters.prepared_provider import provider_readiness
+    def check_provider() -> dict[str, str]:
+        checks = provider_readiness(provider)
+        if provider.llm_provider == "chatgpt" and all(value == "ok" for value in checks.values()):
+            # An anonymous read verifies reachability without refreshing credentials or dispatching a model.
+            status = https_read_status("api.openai.com", "/v1/models")
+            checks["chatgpt_model_api"] = "ok" if status == "http_401" else status
+        return checks
 
+    def check() -> dict[str, str]:
         progress = control.last_progress
         if progress is None:
             status = "waiting_for_control_api"
         else:
             status = "ok" if monotonic() - progress <= max_silence else "control_loop_stale"
-        return {"control_loop": status} | provider_readiness(provider)
+        return {"control_loop": status} | check_provider()
 
     with worker_readiness(check):
-        worker.run()
+        worker.run(check_provider)

@@ -43,9 +43,13 @@ func researchAccessFrom(getenv func(string) string, required bool) (researchAcce
 	}
 	return researchAccess{
 		enabled:   true,
-		scheduler: sha256.Sum256([]byte("Bearer " + scheduler)),
-		worker:    sha256.Sum256([]byte("Bearer " + worker)),
+		scheduler: researchCredentialDigest(scheduler),
+		worker:    researchCredentialDigest(worker),
 	}, nil
+}
+
+func researchCredentialDigest(token string) [sha256.Size]byte {
+	return sha256.Sum256([]byte("Bearer " + token))
 }
 
 func (access researchAccess) wrap(next http.Handler) http.Handler {

@@ -14,7 +14,7 @@ import (
 )
 
 // Consume sends one Kafka record at a time and acknowledges only confirmed deliveries.
-func Consume(ctx context.Context, brokers []string, topic, group string, receipts *DeliveryReceipts, send func(context.Context, string) error) error {
+func (t *Telegram) Consume(ctx context.Context, brokers []string, topic, group string, receipts *DeliveryReceipts, jupiterReports bool) error {
 	if receipts == nil {
 		return errors.New("notification delivery receipts are required")
 	}
@@ -39,14 +39,21 @@ func Consume(ctx context.Context, brokers []string, topic, group string, receipt
 
 	slog.Info("polling Kafka for notifications", "topic", topic, "group", group)
 	for ctx.Err() == nil {
-		if err := pollAndDeliver(ctx, kafka, receipts, send); err != nil {
+		if err := pollAndDeliver(ctx, kafka, receipts, func(ctx context.Context, message notificationMessage) error {
+			if jupiterReports && message.jupiterJobID != "" {
+				button := researchReportButton(researchPickerLabel, jupiterResearchKeyPrefix+message.jupiterJobID, "list", "open")
+				button.Style = "primary"
+				return t.showScreen(ctx, 0, message.text, [][]telegramButton{{button}})
+			}
+			return t.Send(ctx, message.text)
+		}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func pollAndDeliver(ctx context.Context, kafka *kgo.Client, receipts *DeliveryReceipts, send func(context.Context, string) error) error {
+func pollAndDeliver(ctx context.Context, kafka *kgo.Client, receipts *DeliveryReceipts, send func(context.Context, notificationMessage) error) error {
 	fetches := kafka.PollRecords(ctx, 1)
 	defer kafka.AllowRebalance()
 	if ctx.Err() != nil {
@@ -74,7 +81,7 @@ func pollAndDeliver(ctx context.Context, kafka *kgo.Client, receipts *DeliveryRe
 	return nil
 }
 
-func deliverRecord(ctx context.Context, receipts *DeliveryReceipts, record *kgo.Record, send func(context.Context, string) error) error {
+func deliverRecord(ctx context.Context, receipts *DeliveryReceipts, record *kgo.Record, send func(context.Context, notificationMessage) error) error {
 	id, message, err := decodeMessage(record)
 	if err != nil {
 		return rejectRecord(ctx, receipts, record, "invalid_payload")
@@ -104,22 +111,27 @@ func rejectRecord(ctx context.Context, receipts *DeliveryReceipts, record *kgo.R
 	return nil
 }
 
-func decodeMessage(record *kgo.Record) (id, message string, err error) {
+type notificationMessage struct {
+	text         string
+	jupiterJobID string
+}
+
+func decodeMessage(record *kgo.Record) (string, notificationMessage, error) {
 	if record.Topic == AlertTopic {
 		return decodeAlert(record.Value)
 	}
 	if record.Topic == fill_event.PaperTopic {
 		event, err := fill_event.DecodePaper(record.Value)
 		if err != nil {
-			return "", "", fmt.Errorf("invalid paper fill event: %w", err)
+			return "", notificationMessage{}, fmt.Errorf("invalid paper fill event: %w", err)
 		}
-		return event.ID, paperMessage(event), nil
+		return event.ID, notificationMessage{text: paperMessage(event)}, nil
 	}
 	event, err := fill_event.Decode(record.Value)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid trade event: %w", err)
+		return "", notificationMessage{}, fmt.Errorf("invalid trade event: %w", err)
 	}
-	return event.ID, tradeMessage(event), nil
+	return event.ID, notificationMessage{text: tradeMessage(event)}, nil
 }
 
 func paperMessage(event fill_event.PaperEvent) string {

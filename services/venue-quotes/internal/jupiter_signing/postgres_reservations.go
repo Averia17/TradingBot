@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,7 +72,7 @@ func OpenPinnedPostgresReservations(ctx context.Context, databaseURL, owner, gen
 		return nil, ErrReservationStoreUnavailable
 	}
 	var storedOwner string
-	if err := pool.QueryRow(ctx, "SELECT owner FROM jupiter_reservation_wallet WHERE singleton").Scan(&storedOwner); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err := readReservationOwner(ctx, pool, &storedOwner); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		pool.Close()
 		return nil, ErrReservationStoreUnavailable
 	}
@@ -84,6 +85,30 @@ func OpenPinnedPostgresReservations(ctx context.Context, databaseURL, owner, gen
 		return nil, ErrReservationStoreUnavailable
 	}
 	return &PostgresReservations{pool: pool, owner: publicKey, genesis: genesis}, nil
+}
+
+func readReservationOwner(ctx context.Context, pool *pgxpool.Pool, owner *string) error {
+	for {
+		err := pool.QueryRow(ctx, "SELECT owner FROM jupiter_reservation_wallet WHERE singleton").Scan(owner)
+		var connect *pgconn.ConnectError
+		if !errors.As(err, &connect) {
+			return err
+		}
+		var server *pgconn.PgError
+		var network net.Error
+		if errors.As(err, &server) {
+			if server.Code != "57P03" && server.Code != "57P01" {
+				return err
+			}
+		} else if !errors.As(err, &network) && !pgconn.Timeout(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }
 
 func (store *PostgresReservations) Close() { store.pool.Close() }

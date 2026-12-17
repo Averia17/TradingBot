@@ -9,6 +9,7 @@ import (
 	"github.com/goware/pgkit/v2"
 	"github.com/goware/pgqueue"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -47,10 +48,10 @@ func Open(ctx context.Context, dsn string) (*Outbox, error) {
 	}
 	queue := pgqueue.New(db)
 	// Serialize schema setup so multiple processes can start against a fresh DB.
-	tx, err := db.Conn.Begin(ctx)
+	tx, err := beginMigration(ctx, db.Conn)
 	if err != nil {
 		db.Conn.Close()
-		return nil, errors.New("connect to PostgreSQL outbox")
+		return nil, err
 	}
 	err = migrate(ctx, tx, queue)
 	if err != nil {
@@ -58,6 +59,26 @@ func Open(ctx context.Context, dsn string) (*Outbox, error) {
 		return nil, err
 	}
 	return &Outbox{db: db, queue: queue}, nil
+}
+
+func beginMigration(ctx context.Context, pool *pgxpool.Pool) (pgx.Tx, error) {
+	for {
+		tx, err := pool.Begin(ctx)
+		if err == nil {
+			return tx, nil
+		}
+		// Retry before running any migration statements. PostgreSQL may still
+		// be starting or rejecting connections while recovering.
+		var server *pgconn.PgError
+		if errors.As(err, &server) && server.Code != "57P03" && server.Code != "57P01" {
+			return nil, errors.New("connect to PostgreSQL outbox")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("connect to PostgreSQL outbox: %w", ctx.Err())
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }
 
 func migrate(ctx context.Context, tx pgx.Tx, queue *pgqueue.Queue) error {

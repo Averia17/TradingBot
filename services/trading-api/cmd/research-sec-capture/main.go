@@ -11,35 +11,16 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
 )
 
-var issuers = map[string]string{
-	"AAPL":  "0000320193",
-	"AMD":   "0000002488",
-	"AMZN":  "0001018724",
-	"AVGO":  "0001730168",
-	"GOOGL": "0001652044",
-	"INTC":  "0000050863",
-	"META":  "0001326801",
-	"MSFT":  "0000789019",
-	"MU":    "0000723125",
-	"NFLX":  "0001065280",
-	"NVDA":  "0001045810",
-	"PLTR":  "0001321655",
-	"TSLA":  "0001318605",
-}
-
-var defaultResearchSymbols = strings.Join(slices.Sorted(maps.Keys(issuers)), ",")
 var symbolPattern = regexp.MustCompile(`^[A-Z][A-Z0-9.\-]{0,15}$`)
 var cikPattern = regexp.MustCompile(`^[0-9]{10}$`)
 
@@ -72,19 +53,21 @@ func main() {
 
 func run(ctx context.Context, args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("research-sec-capture", flag.ContinueOnError)
-	symbols := flags.String("symbols", defaultResearchSymbols, "comma-separated US technology and platform research symbols")
+	symbols := flags.String("symbols", "", "optional comma-separated subset of the supplied issuers")
 	agent := flags.String("user-agent", os.Getenv("TRADINGBOT_SEC_USER_AGENT"), "truthful SEC User-Agent identifying the requesting organization/contact")
 	path := flags.String("out", "", "new archive JSON file; omitted writes the archive to stdout")
 	cutoff := flags.String("as-of", "", "UTC cutoff in RFC3339; defaults to capture start")
 	earningsAfter := flags.String("earnings-after", "", "collect only a new Item 2.02 8-K after this RFC3339 cutoff")
-	configuredIssuers := maps.Clone(issuers)
-	explicit := make(map[string]bool)
+	allowPartial := flags.Bool("allow-partial", false, "report failed issuers and archive the complete results of successful issuers")
+	configuredIssuers := make(map[string]string)
+	var issuerOrder []string
 	flags.Func("issuer", "explicit SYMBOL=CIK from an owner-pinned registry (repeatable)", func(value string) error {
 		symbol, cik, found := strings.Cut(value, "=")
-		if !found || !symbolPattern.MatchString(symbol) || !cikPattern.MatchString(cik) || explicit[symbol] {
+		if !found || !symbolPattern.MatchString(symbol) || !cikPattern.MatchString(cik) || configuredIssuers[symbol] != "" {
 			return errors.New("each issuer must specify a unique SYMBOL and a ten-digit CIK")
 		}
-		configuredIssuers[symbol], explicit[symbol] = cik, true
+		configuredIssuers[symbol] = cik
+		issuerOrder = append(issuerOrder, symbol)
 		return nil
 	})
 	if err := flags.Parse(args); err != nil {
@@ -101,16 +84,24 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		asOf = parsed.UTC()
 	}
-	selected, err := parseSymbols(*symbols, configuredIssuers)
-	if err != nil {
-		return err
+	if len(issuerOrder) == 0 {
+		return errors.New("provide issuer bindings from the pinned registry with --issuer SYMBOL=CIK")
+	}
+	selected := issuerOrder
+	if *symbols != "" {
+		var err error
+		selected, err = parseSymbols(*symbols, configuredIssuers)
+		if err != nil {
+			return err
+		}
 	}
 	var after time.Time
 	if *earningsAfter != "" {
-		after, err = time.Parse(time.RFC3339Nano, *earningsAfter)
-		if err != nil || after.IsZero() || !after.Before(asOf) || len(selected) != 1 {
-			return errors.New("--earnings-after requires one issuer and a cutoff before --as-of")
+		parsed, err := time.Parse(time.RFC3339Nano, *earningsAfter)
+		if err != nil || parsed.IsZero() || !parsed.Before(asOf) || len(selected) != 1 || *allowPartial {
+			return errors.New("--earnings-after requires one issuer, strict capture and a cutoff before --as-of")
 		}
+		after = parsed
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -122,12 +113,18 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	}}
 	source := collector{client: client, userAgent: *agent, dataRoot: "https://data.sec.gov", archiveRoot: "https://www.sec.gov", now: time.Now, earningsAfter: after}
 	result := archive{Version: "0.1", Source: "local_archive", Records: []record{}}
+	captured := make([]string, 0, len(selected))
 	for _, symbol := range selected {
 		rows, err := source.capture(ctx, symbol, configuredIssuers[symbol], asOf)
 		if err != nil {
-			return fmt.Errorf("%s: %w", symbol, err)
+			if !*allowPartial || ctx.Err() != nil {
+				return fmt.Errorf("%s: %w", symbol, err)
+			}
+			fmt.Fprintf(os.Stderr, "SEC capture skipped %s: %v\n", symbol, err)
+			continue
 		}
 		result.Records = append(result.Records, rows...)
+		captured = append(captured, symbol)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -147,7 +144,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	digest := sha256.Sum256(raw)
 	return json.NewEncoder(output).Encode(map[string]any{
 		"archive_path": *path, "sha256": hex.EncodeToString(digest[:]), "records": len(result.Records),
-		"source_mode": result.Source, "symbols": selected,
+		"source_mode": result.Source, "symbols": captured,
 	})
 }
 

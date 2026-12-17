@@ -38,6 +38,9 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 	})
 	// Startup can become ready outside market hours. Each trade still starts
 	// only at a research occurrence allowed by the market calendar.
+	const preflightGrace = 90 * time.Second
+	alertAt := time.Now().Add(preflightGrace)
+	retryDelay := 2 * time.Second
 	for ctx.Err() == nil {
 		startup, cancel := context.WithTimeout(ctx, time.Minute)
 		err := scheduled(startup, getenv, accountDSN, executionDSN, true, nil, report)
@@ -48,12 +51,16 @@ func serveSchedule(ctx context.Context, getenv func(string) string, accountDSN, 
 		if ctx.Err() != nil {
 			return nil
 		}
-		slog.Error("scheduled Jupiter preflight failed", "error", err)
-		report(ctx, "startup_preflight_failed", alertSlot(time.Now()))
-		select {
-		case <-ctx.Done():
+		if !time.Now().Before(alertAt) {
+			slog.Error("scheduled Jupiter preflight failed", "error", err)
+			report(ctx, "startup_preflight_failed", alertSlot(time.Now()))
+			retryDelay = time.Minute
+		}
+		if !waitUntil(ctx, time.Now().Add(retryDelay)) {
 			return nil
-		case <-time.After(time.Minute):
+		}
+		if retryDelay < time.Minute {
+			retryDelay = min(retryDelay*2, 15*time.Second)
 		}
 	}
 	if ctx.Err() != nil {

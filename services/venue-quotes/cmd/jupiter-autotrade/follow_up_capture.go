@@ -21,6 +21,33 @@ type followUpCapture struct {
 	client   *http.Client
 }
 
+func (c *followUpCapture) checkAccess(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	origin, err := url.Parse(c.endpoint)
+	if err != nil {
+		return errors.New("invalid follow-up evidence capture origin")
+	}
+	origin.Path = "/readyz"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin.String(), nil)
+	if err != nil {
+		return errors.New("invalid follow-up evidence capture origin")
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	response, err := c.client.Do(req)
+	if err != nil {
+		return errors.New("follow-up evidence capture unavailable")
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusUnauthorized {
+		return errors.New("market publisher rejected the follow-up token")
+	}
+	if response.StatusCode != http.StatusNoContent {
+		return errors.New("follow-up evidence capture unavailable")
+	}
+	return nil
+}
+
 func newFollowUpCapture(origin, token string) (*followUpCapture, error) {
 	if origin == "" {
 		return nil, nil
@@ -40,6 +67,11 @@ func (c *followUpCapture) refresh(ctx context.Context, task jupiter_autotrade.Fo
 ) (*jupiter_autotrade.ResearchReference, error) {
 	if c == nil {
 		return nil, nil
+	}
+	if task.Plan.TriggerSource() == jupiter_autotrade.IntradayBreakout {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
 	}
 	raw, err := json.Marshal(struct {
 		Version    string    `json:"schema_version"`

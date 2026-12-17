@@ -11,10 +11,7 @@ import (
 // The empty value preserves existing Raydium policy documents.
 type BuildVenue string
 
-const (
-	OrcaWhirlpoolVenue BuildVenue = "orca_whirlpool"
-	FluxBeamVenue      BuildVenue = "fluxbeam"
-)
+const OrcaWhirlpoolVenue BuildVenue = "orca_whirlpool"
 
 type BuildRoute struct {
 	Pool        string
@@ -32,8 +29,6 @@ func (venue BuildVenue) Label() string {
 		return "Raydium CLMM"
 	case OrcaWhirlpoolVenue:
 		return "Whirlpool"
-	case FluxBeamVenue:
-		return "FluxBeam"
 	default:
 		return ""
 	}
@@ -52,8 +47,6 @@ func MatchExactInRouteV2(data []byte, venue BuildVenue, input, output uint64, sl
 	switch venue {
 	case "":
 		return false, bytes.Equal(data[34:], []byte{40, 0x10, 0x27, 0, 1})
-	case FluxBeamVenue:
-		return false, bytes.Equal(data[34:], []byte{30, 0x10, 0x27, 0, 1})
 	case OrcaWhirlpoolVenue:
 		// WhirlpoolSwapV2 { a_to_b, remaining_accounts_info: None }.
 		if len(data) == 41 && data[34] == 47 && data[35] <= 1 && bytes.Equal(data[36:], []byte{0, 0x10, 0x27, 0, 1}) {
@@ -67,8 +60,6 @@ func (venue BuildVenue) poolAccounts() (program string, poolIndex int, writable 
 	switch venue {
 	case OrcaWhirlpoolVenue:
 		return solana_balance.OrcaWhirlpoolProgram, 15, true
-	case FluxBeamVenue:
-		return solana_balance.FluxBeamProgram, 11, false
 	default:
 		return solana_balance.RaydiumCLMMProgram, 13, true
 	}

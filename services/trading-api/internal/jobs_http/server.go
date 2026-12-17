@@ -56,10 +56,10 @@ func NewHandler(store Store, config Config) (http.Handler, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+PathPrefix+"clock", h.clock)
 	mux.HandleFunc("GET "+PathPrefix+"ready", h.ready)
-	mux.HandleFunc("GET "+PathPrefix+"{id}", h.get)
-	mux.HandleFunc("GET "+PathPrefix+"{id}/result", h.result)
-	mux.HandleFunc("GET "+PathPrefix+"{id}/completed-paper", h.completedPaper)
-	mux.HandleFunc("GET "+PathPrefix+"{id}/dispatch", h.dispatch)
+	mux.HandleFunc("GET "+PathPrefix+"{id}", lookupJob(store.Get, jobWire))
+	mux.HandleFunc("GET "+PathPrefix+"{id}/result", lookupJob(store.GetResult, resultWire))
+	mux.HandleFunc("GET "+PathPrefix+"{id}/completed-paper", lookupJob(store.ReadCompletedPaperResearch, completedPaperWire))
+	mux.HandleFunc("GET "+PathPrefix+"{id}/dispatch", lookupJob(store.GetPaperDispatch, dispatchWire))
 	mux.HandleFunc("POST "+PathPrefix+"{$}", h.create)
 	mux.HandleFunc("POST "+PathPrefix+"{id}/dispatch", h.finish)
 
@@ -95,61 +95,19 @@ func (h handler) clock(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, clockDocument{now})
 }
 
-func (h handler) get(w http.ResponseWriter, r *http.Request) {
-	id, ok := readID(w, r)
-	if !ok {
-		return
+func lookupJob[Record, Document any](read func(context.Context, string) (Record, error), wire func(Record) Document) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := readID(w, r)
+		if !ok {
+			return
+		}
+		record, err := read(r.Context(), id)
+		if err != nil {
+			writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, wire(record))
 	}
-	job, err := h.store.Get(r.Context(), id)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, jobWire(job))
-}
-
-func (h handler) result(w http.ResponseWriter, r *http.Request) {
-	id, ok := readID(w, r)
-	if !ok {
-		return
-	}
-	result, err := h.store.GetResult(r.Context(), id)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resultWire(result))
-}
-
-func (h handler) completedPaper(w http.ResponseWriter, r *http.Request) {
-	id, ok := readID(w, r)
-	if !ok {
-		return
-	}
-	completed, err := h.store.ReadCompletedPaperResearch(r.Context(), id)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	document := completedPaperDocument{Job: jobWire(completed.Job), Result: resultWire(completed.Result)}
-	if completed.Dispatch != nil {
-		dispatch := dispatchWire(*completed.Dispatch)
-		document.Dispatch = &dispatch
-	}
-	writeJSON(w, http.StatusOK, document)
-}
-
-func (h handler) dispatch(w http.ResponseWriter, r *http.Request) {
-	id, ok := readID(w, r)
-	if !ok {
-		return
-	}
-	task, err := h.store.GetPaperDispatch(r.Context(), id)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, dispatchWire(task))
 }
 
 func (h handler) ready(w http.ResponseWriter, r *http.Request) {

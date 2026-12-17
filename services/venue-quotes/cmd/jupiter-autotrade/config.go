@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"tradingbot/venue-quotes/internal/jupiter_autotrade"
@@ -70,6 +71,13 @@ func configuredSigner(config settings) (*jupiter_autotrade.SSHSigner, error) {
 	}
 }
 
+func configuredResearchSource(config settings, getenv func(string) string, token string) (*jupiter_autotrade.ResearchSource, error) {
+	if origin := getenv("TRADINGBOT_JUPITER_INTERNAL_RESEARCH_URL"); origin != "" {
+		return jupiter_autotrade.NewInternalResearchSource(origin, token)
+	}
+	return jupiter_autotrade.NewResearchSource(config.ResearchURL, token)
+}
+
 func readConfig(path, owner string) (settings, error) {
 	var config settings
 	if !filepath.IsAbs(path) {
@@ -110,8 +118,9 @@ func readConfig(path, owner string) (settings, error) {
 			PolicyVersion: config.ResearchPolicyVersion, MaxPositionPct: "1",
 			MaxMarkAge: 15 * time.Second, MaxArchiveAge: archiveAge,
 		}
-		mint := research.AssetMint()
-		if mint == "" || seen[mint] || asset.Buy.Owner != config.Owner || asset.Sell.Owner != config.Owner ||
+		mint, solanaInstrument := strings.CutPrefix(research.InstrumentID, "solana:")
+		if !solanaInstrument || !solana_balance.ValidAddress(mint) || seen[mint] ||
+			asset.Buy.Owner != config.Owner || asset.Sell.Owner != config.Owner ||
 			asset.Buy.OutputMint != mint || asset.Sell.InputMint != mint ||
 			asset.BuyMaxAccounts > 64 || asset.SellMaxAccounts > 64 {
 			return settings{}, errors.New("invalid or duplicate autotrade asset identity")

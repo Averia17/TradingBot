@@ -46,6 +46,9 @@ func main() {
 }
 
 func readConfig() (config, error) {
+	if err := solana_balance.ConfigureXStockRegistry(os.Getenv); err != nil {
+		return config{}, err
+	}
 	development, err := jupiter.DevelopmentMode(os.Getenv)
 	if err != nil {
 		return config{}, err

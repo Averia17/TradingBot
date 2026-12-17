@@ -30,7 +30,7 @@ func runAlerts(ctx context.Context, address string) error {
 	if err != nil {
 		return err
 	}
-	startup, cancel := context.WithTimeout(ctx, 10*time.Second)
+	startup, cancel := context.WithTimeout(ctx, 30*time.Second)
 	queue, err := outbox.Open(startup, dsn)
 	cancel()
 	if err != nil {

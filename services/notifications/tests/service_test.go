@@ -215,14 +215,14 @@ func startConsumer(t *testing.T, ctx context.Context, brokers []string, topic, g
 	return startConsumerWithDatabase(t, ctx, brokers, topic, group, bot, notificationTestDatabase(t, ctx))
 }
 
-func startConsumerWithDatabase(t *testing.T, ctx context.Context, brokers []string, topic, group string, bot *notifications.Telegram, dsn string) <-chan error {
+func startConsumerWithDatabase(t *testing.T, ctx context.Context, brokers []string, topic, group string, bot *notifications.Telegram, dsn string, jupiterReports ...bool) <-chan error {
 	t.Helper()
 	receipts := openTestDeliveryReceipts(t, ctx, dsn, bot)
 	run, stop := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	go func() {
 		defer close(done)
-		done <- notifications.Consume(run, brokers, topic, group, receipts, bot.Send)
+		done <- bot.Consume(run, brokers, topic, group, receipts, len(jupiterReports) != 0 && jupiterReports[0])
 	}()
 	t.Cleanup(func() {
 		stop()

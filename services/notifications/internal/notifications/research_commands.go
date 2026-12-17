@@ -22,17 +22,19 @@ import (
 )
 
 const (
-	researchOpenCallback  = "research:open"
-	researchChartsHeader  = "X-TradingBot-Research-Charts"
-	researchViewsHeader   = "X-TradingBot-Research-Views"
-	researchSourcesHeader = "X-TradingBot-Research-Sources"
-	researchBriefTitle    = "Краткий анализ"
-	researchChangesTitle  = "Что изменилось"
-	researchSourcesTitle  = "Источники решения"
-	maxResearchResponse   = 8 << 20
-	maxResearchSections   = 184 // Four portfolio sections and up to six sections for each of 30 papers.
-	maxResearchTitle      = 100
-	researchPageSize      = 3500 // UTF-16 units with room for the Telegram page heading.
+	researchOpenCallback     = "research:open"
+	researchChartsHeader     = "X-TradingBot-Research-Charts"
+	researchViewsHeader      = "X-TradingBot-Research-Views"
+	researchSourcesHeader    = "X-TradingBot-Research-Sources"
+	researchBriefTitle       = "Краткий анализ"
+	researchChangesTitle     = "Что изменилось"
+	researchSourcesTitle     = "Источники решения"
+	jupiterResearchPath      = "/v1/research/jupiter-reports/"
+	jupiterResearchKeyPrefix = "j"
+	maxResearchResponse      = 8 << 20
+	maxResearchSections      = 184 // Four portfolio sections and up to six sections for each of 30 papers.
+	maxResearchTitle         = 100
+	researchPageSize         = 3500 // UTF-16 units with room for the Telegram page heading.
 )
 
 var (
@@ -44,6 +46,7 @@ type researchClient struct {
 	client       *http.Client
 	endpoint     url.URL
 	refreshToken string
+	reportToken  string
 	receipts     *DeliveryReceipts
 }
 
@@ -72,14 +75,37 @@ type cachedResearch struct {
 
 // ConfigureResearch enables archived TradingAgents reports before Run starts.
 func (c *PortfolioCommands) ConfigureResearch(rawURL string) error {
+	client, err := newResearchClient(rawURL, "/v1/research/portfolio-report")
+	if err != nil {
+		return err
+	}
+	c.research = client
+	return nil
+}
+
+// ConfigureJupiterResearch enables read-only access to the completed Jupiter job named in a brief.
+func (c *PortfolioCommands) ConfigureJupiterResearch(rawURL, token string) error {
+	if !lowerHexDigest.MatchString(token) {
+		return errors.New("Jupiter research reports require a 64-character lowercase hexadecimal token")
+	}
+	client, err := newResearchClient(rawURL, jupiterResearchPath)
+	if err != nil {
+		return err
+	}
+	client.reportToken = token
+	c.jupiterResearch = client
+	return nil
+}
+
+func newResearchClient(rawURL, path string) (*researchClient, error) {
 	endpoint, err := url.Parse(rawURL)
 	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Hostname() == "" ||
 		endpoint.User != nil || endpoint.Opaque != "" || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" ||
 		(endpoint.Path != "" && endpoint.Path != "/") || endpoint.RawPath != "" {
-		return errors.New("TRADINGBOT_TELEGRAM_RESEARCH_URL must contain an HTTP or HTTPS origin")
+		return nil, errors.New("Telegram research URL must contain an HTTP or HTTPS origin")
 	}
-	endpoint.Path = "/v1/research/portfolio-report"
-	c.research = &researchClient{
+	endpoint.Path = path
+	return &researchClient{
 		endpoint: *endpoint,
 		client: &http.Client{
 			Timeout: 8 * time.Second,
@@ -87,12 +113,17 @@ func (c *PortfolioCommands) ConfigureResearch(rawURL string) error {
 				return http.ErrUseLastResponse
 			},
 		},
-	}
-	return nil
+	}, nil
 }
 
 func (c *researchClient) fetch(ctx context.Context) (researchReport, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint.String(), nil)
+	return c.fetchReport(ctx, "")
+}
+
+func (c *researchClient) fetchReport(ctx context.Context, jobID string) (researchReport, string, error) {
+	endpoint := c.endpoint
+	endpoint.Path += jobID
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return researchReport{}, "", errors.New("cannot build TradingAgents report request")
 	}
@@ -100,11 +131,17 @@ func (c *researchClient) fetch(ctx context.Context) (researchReport, string, err
 	req.Header.Set(researchChartsHeader, "1")
 	req.Header.Set(researchViewsHeader, "1")
 	req.Header.Set(researchSourcesHeader, "1")
+	if c.reportToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.reportToken)
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return researchReport{}, "", errors.New("TradingAgents report transport failed")
 	}
 	defer resp.Body.Close()
+	if jobID != "" && resp.StatusCode == http.StatusNotFound {
+		return researchReport{}, "", errResearchReportStale
+	}
 	if resp.StatusCode != http.StatusOK {
 		return researchReport{}, "", fmt.Errorf("TradingAgents report returned HTTP %d", resp.StatusCode)
 	}
@@ -211,7 +248,9 @@ func (c *PortfolioCommands) handleResearchCallback(ctx context.Context, id, data
 
 func (c *PortfolioCommands) cacheResearch(report researchReport, key string) cachedResearch {
 	index := 0
-	if researchUUID.MatchString(key) {
+	if _, ok := jupiterResearchJobID(key); ok {
+		index = 2
+	} else if researchUUID.MatchString(key) {
 		index = 1
 	}
 	c.researchMu.Lock()
@@ -301,10 +340,12 @@ func (c *PortfolioCommands) sendResearchPage(ctx context.Context, messageID int6
 		rows = append(rows, nav)
 	}
 	heading := "Сохранённый отчёт TradingAgents"
-	if !researchUUID.MatchString(report.key) {
-		rows = append(rows, []telegramButton{{Text: "Обновить отчёт", CallbackData: researchOpenCallback}})
-	} else {
+	if _, ok := jupiterResearchJobID(report.key); ok {
+		heading = "Сохранённый анализ TradingAgents · Jupiter"
+	} else if researchUUID.MatchString(report.key) {
 		heading = "Анализ TradingAgents завершён\nРекомендации PAPER. По этому отчёту заявки не создаются."
+	} else {
+		rows = append(rows, []telegramButton{{Text: "Обновить отчёт", CallbackData: researchOpenCallback}})
 	}
 	text := fmt.Sprintf("%s\nПоследний портфельный снимок: %s\nСтраница %d из %d\n\n%s\n\n%s",
 		heading, timestamp(report.asOf), page+1, len(report.pages), content.Title, content.Text)
@@ -317,6 +358,7 @@ func researchPages(sections []researchSection) []researchSection {
 		title := cleanResearchText(section.Title)
 		text := cleanResearchText(section.Text)
 		_, label, _ := strings.Cut(title, " • ")
+		keepParagraphs := label == researchSourcesTitle || label == "Новости" || label == "Фундаментальные данные"
 		start := len(pages)
 		for len(text) > 0 {
 			cut := len(text)
@@ -334,7 +376,7 @@ func researchPages(sections []researchSection) []researchSection {
 				}
 				if r == '\n' && units >= researchPageSize/2 {
 					lineBreak = index + 1
-					if label == researchSourcesTitle && index > 0 && text[index-1] == '\n' {
+					if keepParagraphs && index > 0 && text[index-1] == '\n' {
 						blockBreak = lineBreak
 					}
 				}

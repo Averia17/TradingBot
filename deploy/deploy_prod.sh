@@ -2,8 +2,8 @@
 set -efu
 
 usage() {
-    printf '%s\n' 'Usage: sh deploy/deploy_prod.sh [--build-only | --validate-only] [--env-file PATH] [--enable-live] [--operations]' \
-        '       [--config-lock PATH --expected-config-lock-sha256 HEX]'
+    printf '%s\n' 'Usage: sh deploy/deploy_prod.sh [--build-only | --validate-only] [--env-file PATH] [--enable-live] [--operations [--jupiter-reports]]' \
+        '       [--market-follow-up] [--config-lock PATH --expected-config-lock-sha256 HEX]'
 }
 
 fail() {
@@ -17,6 +17,8 @@ config_lock=
 expected_config_lock=
 enable_live=false
 operations=false
+jupiter_reports=false
+market_follow_up=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --build-only|--validate-only)
@@ -30,6 +32,14 @@ while [ "$#" -gt 0 ]; do
         --operations)
             [ "$operations" = false ] || fail 'Pass --operations only once.'
             operations=true
+            ;;
+        --jupiter-reports)
+            [ "$jupiter_reports" = false ] || fail 'Pass --jupiter-reports only once.'
+            jupiter_reports=true
+            ;;
+        --market-follow-up)
+            [ "$market_follow_up" = false ] || fail 'Pass --market-follow-up only once.'
+            market_follow_up=true
             ;;
         --env-file)
             [ "$#" -gt 1 ] && [ -n "$2" ] && [ -z "$env_file" ] || fail 'Pass one path to --env-file.'
@@ -57,6 +67,8 @@ done
 
 [ "$enable_live" = false ] || [ "$mode" != --build-only ] || fail '--enable-live requires deployment or validation.'
 [ "$operations" = false ] || [ "$mode" != --build-only ] || fail '--operations requires deployment or validation.'
+[ "$jupiter_reports" = false ] || [ "$operations" = true ] || fail '--jupiter-reports requires --operations.'
+[ "$market_follow_up" = false ] || [ "$mode" != --build-only ] || fail '--market-follow-up requires deployment or validation.'
 
 script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
 build_env_dir=
@@ -130,6 +142,12 @@ if [ -n "$build_image" ]; then
 fi
 
 compose() {
+    if [ "$market_follow_up" = true ]; then
+        set -- --file "$script_dir/market-follow-up.prod.compose.yaml" "$@"
+    fi
+    if [ "$jupiter_reports" = true ]; then
+        set -- --file "$script_dir/jupiter-research-report.prod.compose.yaml" "$@"
+    fi
     if [ "$operations" = true ]; then
         set -- --file "$script_dir/operations.prod.compose.yaml" "$@"
     fi
@@ -148,6 +166,12 @@ active_compose() {
 check_config_lock() {
     if [ "$operations" = true ]; then
         set -- --operations
+    fi
+    if [ "$jupiter_reports" = true ]; then
+        set -- "$@" --jupiter-reports
+    fi
+    if [ "$market_follow_up" = true ]; then
+        set -- "$@" --market-follow-up
     fi
     "$lock_python" "$script_dir/prod_config_lock.py" verify --env-file "$env_file" \
         --lock "$config_lock" --expected-sha256 "$expected_config_lock" "$@"

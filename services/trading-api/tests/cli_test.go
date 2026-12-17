@@ -114,21 +114,13 @@ func TestPaperFacadeAccess(t *testing.T) {
 	requireError(t, local.request(t, http.MethodGet, accountPath, nil, http.StatusNotFound), "paper_record_not_found")
 }
 
-func TestOfflineCommandsSuccess(t *testing.T) {
-	for _, tc := range []struct {
-		command string
-		args    []string
-		want    string
-	}{
-		{"paper-quote-compare", []string{"--input", "testdata/valid-paper-quote-comparison.json"}, `"effective_usd":"100.25"`},
-		{"equity-route", []string{"--study", "testdata/valid-equity-route-study.json", "--theses", "testdata/valid-equity-route-theses.json"}, `"candidates":`},
-	} {
-		t.Run(tc.command, func(t *testing.T) {
-			cmd := exec.CommandContext(t.Context(), buildCommand(t, tc.command), tc.args...)
-			out, err := cmd.CombinedOutput()
-			if err != nil || !bytes.Contains(out, []byte(tc.want)) {
-				t.Fatalf("%s = %s (%v), want %s", tc.command, out, err, tc.want)
-			}
-		})
+func TestEquityRouteSuccess(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), buildCommand(t, "equity-route"),
+		"--study", "testdata/valid-equity-route-study.json",
+		"--theses", "testdata/valid-equity-route-theses.json",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte(`"candidates":`)) {
+		t.Fatalf("equity-route = %s (%v), want candidates", out, err)
 	}
 }

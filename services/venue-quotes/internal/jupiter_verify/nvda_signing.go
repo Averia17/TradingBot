@@ -149,8 +149,6 @@ func verifyXStockForSigning(ctx context.Context, chain xStockSigningChain, prepa
 	switch profile.Venue {
 	case jupiter.OrcaWhirlpoolVenue:
 		input, output, err = checkOrcaWhirlpoolAccounts(ctx, chain, message, resolved, policy, prepared.AssetMint, direction)
-	case jupiter.FluxBeamVenue:
-		input, output, err = checkFluxBeamAccounts(ctx, chain, message, resolved, policy, prepared.AssetMint, prepared.Side)
 	default:
 		pool, poolErr := xStockCLMMPool(ctx, chain, prepared.AssetMint, policy)
 		if poolErr != nil {

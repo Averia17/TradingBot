@@ -9,6 +9,7 @@ CAPABILITIES = {
     "research_result_schema_versions": ["0.4"],
 }
 TOKEN = "a" * 64
+pytestmark = pytest.mark.usefixtures("provider_startup_available")
 
 
 def worker_command(tmp_path, origin, **credentials):

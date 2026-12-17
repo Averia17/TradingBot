@@ -26,15 +26,12 @@ func Run(ctx context.Context, args []string, getenv func(string) string, output 
 		return inspectBuildRoute(ctx, getenv, args[0], args[1], solana_balance.XStockNVDAMint, jupiter.BuildRoute{}, slippage, output)
 	}
 	if len(args) < 4 || len(args) > 6 {
-		return errors.New("usage: jupiter-autotrade --inspect-build-route [--exact-price] BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool|fluxbeam]")
+		return errors.New("usage: jupiter-autotrade --inspect-build-route [--exact-price] BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool]")
 	}
 	route := jupiter.BuildRoute{Pool: args[3]}
-	if venue := jupiter.BuildVenue(args[len(args)-1]); len(args) > 4 && venue.Supported() && venue != "" {
-		route.Venue = venue
+	if len(args) > 4 && args[len(args)-1] == string(jupiter.OrcaWhirlpoolVenue) {
+		route.Venue = jupiter.OrcaWhirlpoolVenue
 		args = args[:len(args)-1]
-	}
-	if route.Venue == jupiter.FluxBeamVenue && slippage != 0 {
-		return errors.New("FluxBeam inspection requires --exact-price")
 	}
 	if len(args) > 5 {
 		return errors.New("unsupported Jupiter Build venue")

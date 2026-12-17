@@ -9,11 +9,26 @@ import (
 	"unicode"
 
 	"github.com/goware/pgqueue"
+
+	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 type FollowUpResultObserver struct {
-	Read   func(context.Context, ResearchJob) (ResearchPoll, error)
-	Market ShadowQuoter
+	Read            func(context.Context, ResearchJob) (ResearchPoll, error)
+	Market          ShadowQuoter
+	EarlyShadowUSDC string
+}
+
+func (store *Postgres) FollowUpShadowQuotes(ctx context.Context, owner, jobID string) (json.RawMessage, error) {
+	if !solana_balance.ValidAddress(owner) || !researchUUIDPattern.MatchString(jobID) {
+		return nil, ErrStoreInvalid
+	}
+	var observation json.RawMessage
+	err := store.pool.QueryRow(ctx, `SELECT jsonb_build_object('job_id', job->>'id', 'symbol', job->>'execution_symbol',
+		'trigger', job#>'{request,follow_up_observation,archive_event}', 'quotes', shadow_quotes)
+		FROM jupiter_research_follow_up_handoffs
+		WHERE job->>'owner'=$1 AND job->>'id'=$2 AND shadow_quotes IS NOT NULL`, owner, jobID).Scan(&observation)
+	return observation, err
 }
 
 type followUpResultTask struct {
@@ -109,6 +124,8 @@ func followUpResultBrief(job ResearchJob, result ResearchPoll) string {
 		trigger = "закрытие регулярной сессии $" + o.ArchiveEvent.PriceUSD
 	case "sec_earnings":
 		trigger = "опубликована отчётность SEC " + o.ArchiveEvent.RecordID
+	case IntradayBreakout:
+		trigger = "закрылась минута выше максимума предыдущих 30 минут и VWAP · $" + o.ArchiveEvent.PriceUSD
 	}
 	brief := fmt.Sprintf("Повторный анализ TradingAgents · %s\nПовод — %s", job.ExecutionSymbol, trigger)
 	if result.Status != "completed" || len(result.Decisions) != 1 {

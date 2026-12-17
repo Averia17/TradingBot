@@ -14,6 +14,8 @@ from pathlib import Path
 
 COMPOSE_FILE = Path(__file__).resolve().with_name("compose.prod.yaml")
 OPERATIONS_FILE = COMPOSE_FILE.with_name("operations.prod.compose.yaml")
+JUPITER_REPORTS_FILE = COMPOSE_FILE.with_name("jupiter-research-report.prod.compose.yaml")
+MARKET_FOLLOW_UP_FILE = COMPOSE_FILE.with_name("market-follow-up.prod.compose.yaml")
 PROD_PROJECT = "tradingbot-prod"
 SCHEMA_VERSION = "1"
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -57,13 +59,17 @@ def docker_endpoint(environment):
     return endpoint
 
 
-def render_compose(env_file, environment, operations=False):
+def render_compose(env_file, environment, operations=False, jupiter_reports=False, market_follow_up=False):
     command = [
         "compose", "--project-name", PROD_PROJECT, "--env-file", str(env_file),
         "--file", str(COMPOSE_FILE),
     ]
     if operations:
         command.extend(("--file", str(OPERATIONS_FILE)))
+    if jupiter_reports:
+        command.extend(("--file", str(JUPITER_REPORTS_FILE)))
+    if market_follow_up:
+        command.extend(("--file", str(MARKET_FOLLOW_UP_FILE)))
     command.extend(("--profile", "live", "config", "--format", "json"))
     model = json.loads(capture_docker(command, environment))
     # Compose removes service env_file paths from the fully expanded model.
@@ -144,17 +150,24 @@ def model_inputs(model):
     return inputs
 
 
-def input_digest(env_file, operations=False):
+def input_digest(env_file, operations=False, jupiter_reports=False, market_follow_up=False):
     environment = compose_environment()
     env_file = env_file.absolute()
     dotenv = path_input(env_file)
     compose = path_input(COMPOSE_FILE)
-    overlay = path_input(OPERATIONS_FILE) if operations else None
+    overlays = {}
+    if operations:
+        overlays["operations_compose_file"] = OPERATIONS_FILE
+    if jupiter_reports:
+        overlays["jupiter_reports_compose_file"] = JUPITER_REPORTS_FILE
+    if market_follow_up:
+        overlays["market_follow_up_compose_file"] = MARKET_FOLLOW_UP_FILE
+    overlay_inputs = {name: path_input(path) for name, path in overlays.items()}
     endpoint = docker_endpoint(environment)
-    model = render_compose(env_file, environment, operations)
+    model = render_compose(env_file, environment, operations, jupiter_reports, market_follow_up)
     inputs = model_inputs(model)
     if (path_input(env_file) != dotenv or path_input(COMPOSE_FILE) != compose
-            or (operations and path_input(OPERATIONS_FILE) != overlay)):
+            or any(path_input(path) != overlay_inputs[name] for name, path in overlays.items())):
         raise LockError("production Compose sources changed while they were being checked")
     locked_inputs = {
         "docker_endpoint": endpoint,
@@ -163,13 +176,13 @@ def input_digest(env_file, operations=False):
         "compose_model": model,
         "mounted_inputs": inputs,
     }
-    if operations:
-        locked_inputs["operations_compose_file"] = overlay
+    locked_inputs.update(overlay_inputs)
     return hashlib.sha256(canonical(locked_inputs)).hexdigest()
 
 
-def make_lock(env_file, destination, operations=False):
-    manifest = canonical({"schema_version": SCHEMA_VERSION, "inputs_sha256": input_digest(env_file, operations)})
+def make_lock(env_file, destination, operations=False, jupiter_reports=False, market_follow_up=False):
+    digest = input_digest(env_file, operations, jupiter_reports, market_follow_up)
+    manifest = canonical({"schema_version": SCHEMA_VERSION, "inputs_sha256": digest})
     if destination.exists():
         raise LockError("production configuration lock output must be a new file")
     descriptor = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -181,7 +194,7 @@ def make_lock(env_file, destination, operations=False):
     print(hashlib.sha256(manifest).hexdigest())
 
 
-def verify_lock(env_file, manifest_path, expected, operations=False):
+def verify_lock(env_file, manifest_path, expected, operations=False, jupiter_reports=False, market_follow_up=False):
     expected = expected.lower()
     if not SHA256.fullmatch(expected):
         raise LockError("production configuration lock requires an external SHA-256 pin")
@@ -196,7 +209,7 @@ def verify_lock(env_file, manifest_path, expected, operations=False):
         raise LockError("invalid production configuration lock schema")
     if not isinstance(manifest["inputs_sha256"], str) or not SHA256.fullmatch(manifest["inputs_sha256"]) or canonical(manifest) != raw:
         raise LockError("invalid production configuration lock encoding")
-    if not hmac.compare_digest(manifest["inputs_sha256"], input_digest(env_file, operations)):
+    if not hmac.compare_digest(manifest["inputs_sha256"], input_digest(env_file, operations, jupiter_reports, market_follow_up)):
         raise LockError("production configuration inputs changed after approval")
 
 
@@ -212,12 +225,16 @@ def main():
     verify.add_argument("--expected-sha256", required=True)
     for action in (make, verify):
         action.add_argument("--operations", action="store_true", help="include the production operations Compose overlay")
+        action.add_argument("--jupiter-reports", action="store_true", help="include the Jupiter report reader and its file credential")
+        action.add_argument("--market-follow-up", action="store_true", help="include the market follow-up Compose overlay")
     args = parser.parse_args()
+    if args.jupiter_reports and not args.operations:
+        parser.error("--jupiter-reports requires --operations")
     try:
         if args.action == "make":
-            make_lock(args.env_file, args.out, args.operations)
+            make_lock(args.env_file, args.out, args.operations, args.jupiter_reports, args.market_follow_up)
         else:
-            verify_lock(args.env_file, args.lock, args.expected_sha256, args.operations)
+            verify_lock(args.env_file, args.lock, args.expected_sha256, args.operations, args.jupiter_reports, args.market_follow_up)
     except LockError as error:
         print(error, file=sys.stderr)
         return 1

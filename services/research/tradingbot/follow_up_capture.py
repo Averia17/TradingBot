@@ -11,6 +11,7 @@ from threading import BoundedSemaphore
 from typing import Literal
 from zoneinfo import ZoneInfo
 
+from tradingbot.intraday_breakout import capture_intraday_breakout
 from tradingbot.market_capture import capture_market
 from tradingbot.publish_research_market import (
     COMPOSE_WATCHLIST_ORIGIN,
@@ -35,7 +36,7 @@ from tradingbot.snapshots import (
 
 class CaptureRequest(SecurityBinding):
     schema_version: Literal["1.0"]
-    source: Literal["session_close", "sec_earnings"]
+    source: Literal["session_close", "sec_earnings", "intraday_breakout"]
     after: UTCDateTime
     base_archive_sha256: SHA256
 
@@ -64,6 +65,13 @@ def capture_follow_up(
     pin = ArchiveReference.model_validate(settings["data_manifest"])
     if pin.sha256 != request.base_archive_sha256:
         raise ValueError("capture base archive changed")
+    if request.source == "intraday_breakout":
+        if "yahoo-finance" not in entry.record_providers:
+            raise ValueError("Yahoo market data is not approved by the registry")
+        breakout = capture_intraday_breakout(binding.symbol, entry.security_id, request.after)
+        if breakout is None:
+            return None
+        captured = (breakout,)
     original = _Archive.model_validate(read_pinned_json(root, pin))
     if original.schema_version != "0.2" or original.source_mode != "local_archive":
         raise ValueError("capture requires an identity-bound local archive")
@@ -71,7 +79,7 @@ def capture_follow_up(
     if request.source == "session_close":
         if "yahoo-finance" not in entry.record_providers:
             raise ValueError("Yahoo market data is not approved by the registry")
-        _, close = capture_market(binding.symbol, include_calendar=False)
+        _, close = capture_market(binding.symbol, include_calendar=False, include_extended=False)
         if close.payload["session_date"] < request.after.astimezone(ZoneInfo("America/New_York")).date().isoformat():
             return None
         # Preserve the hourly market trade and earnings calendar for the prompt.
@@ -84,7 +92,7 @@ def capture_follow_up(
                 if key in previous.payload:
                     payload[key] = previous.payload[key]
         captured = (close.model_copy(update={"payload": payload}),)
-    else:
+    elif request.source == "sec_earnings":
         if sec_contact is None:
             raise ValueError("SEC capture is not configured")
         captured = collect_follow_up_earnings(
@@ -144,12 +152,30 @@ def capture_server(
             super().setup()
             self.connection.settimeout(4)
 
+        def _authorized(self):
+            auth = self.headers.get("Authorization", "").encode("utf-8")
+            return hmac.compare_digest(auth, f"Bearer {capture_token}".encode("ascii"))
+
+        def do_GET(self):
+            if self.path != "/readyz":
+                self.send_error(404)
+                return
+            if not self._authorized():
+                self.send_error(401)
+                return
+            try:
+                _read_collection(COMPOSE_WATCHLIST_ORIGIN, watchlist_token)
+            except ValueError:
+                self.send_error(503)
+                return
+            self.send_response(204)
+            self.end_headers()
+
         def do_POST(self):
             if self.path != "/v1/follow-up-evidence":
                 self.send_error(404)
                 return
-            auth = self.headers.get("Authorization", "").encode("utf-8")
-            if not hmac.compare_digest(auth, f"Bearer {capture_token}".encode("ascii")):
+            if not self._authorized():
                 self.send_error(401)
                 return
             try:

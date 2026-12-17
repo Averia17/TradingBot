@@ -39,6 +39,6 @@ func (t *Telegram) sendPhoto(ctx context.Context, replyTo int64, filename, capti
 		return err
 	}
 	defer resp.Body.Close()
-	_, err = t.confirmMessageDelivery(resp)
+	_, err = t.confirmMessageDelivery(ctx, resp)
 	return err
 }

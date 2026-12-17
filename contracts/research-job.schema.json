@@ -118,7 +118,7 @@
                 "max_checks": {"type": "integer", "minimum": 1, "maximum": 2147483647},
                 "price_operator": {"enum": ["at_or_above", "at_or_below", null]},
                 "price_usd": {"type": ["string", "null"], "pattern": "^(?:0|[1-9][0-9]{0,11})(?:\\.[0-9]{1,8})?$"},
-                "source": {"enum": ["timer", "jupiter_bid", "session_close", "sec_earnings"]}
+                "source": {"enum": ["timer", "jupiter_bid", "session_close", "sec_earnings", "intraday_breakout"]}
               }
             },
             "parent_decision": {

@@ -7,6 +7,15 @@ import pytest
 pytest_plugins = ("mocks",)
 
 
+@pytest.fixture
+def provider_startup_available(monkeypatch):
+    from tradingbot import worker
+    from tradingbot.adapters import prepared_provider
+
+    monkeypatch.setattr(prepared_provider, "provider_readiness", lambda _: {"provider": "ok"})
+    monkeypatch.setattr(worker, "https_read_status", lambda *_: "http_401")
+
+
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     def refuse(*args, **kwargs):

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
@@ -88,6 +89,7 @@ type researchIntent struct {
 	Evidence     []string      `json:"evidence_ids"`
 	CostBPS      *int          `json:"max_execution_cost_bps"`
 	FollowUp     *FollowUpPlan `json:"follow_up,omitempty"`
+	HoldWatch    *HoldWatch    `json:"hold_watch,omitempty"`
 	ID           string        `json:"decision_id"`
 }
 
@@ -110,8 +112,10 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 	}
 	seen := make(map[string]bool, len(batch.Intents))
 	ids := make(map[string]bool, len(batch.Intents))
+	ranks := map[int]bool{}
 	var intent researchIntent
 	var actionable researchIntent
+	var watchingBreakout bool
 	portfolio := job.Request.StrategyProfile == portfolioStrategy
 	for _, candidate := range batch.Intents {
 		if _, requested := receipt.Result.Reports[candidate.Symbol]; !requested || seen[candidate.Symbol] ||
@@ -119,6 +123,21 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 			candidate.FollowUp != nil && (!portfolio || job.Request.FollowUpObservation != nil ||
 				candidate.Action == "SELL" || !candidate.FollowUp.valid()) {
 			return ResearchPoll{}, ErrResearchResultInvalid
+		}
+		if candidate.FollowUp != nil && candidate.FollowUp.TriggerSource() == IntradayBreakout {
+			if job.NVDAx != 0 || candidate.FollowUp.IntervalSeconds < 60 {
+				return ResearchPoll{}, ErrResearchResultInvalid
+			}
+			watchingBreakout = true
+		}
+		if watch := candidate.HoldWatch; watch != nil {
+			if !portfolio || job.Request.FollowUpObservation != nil || len(candidate.Evidence) == 0 ||
+				watch.Rank < 1 || watch.Rank > 5 || ranks[watch.Rank] ||
+				watch.ExpiresAfterSeconds < 1 || watch.ExpiresAfterSeconds > 3600 ||
+				strings.TrimSpace(watch.Confirmation) == "" || utf8.RuneCountInString(watch.Confirmation) > 240 {
+				return ResearchPoll{}, ErrResearchResultInvalid
+			}
+			ranks[watch.Rank] = true
 		}
 		seen[candidate.Symbol], ids[candidate.ID] = true, true
 		if candidate.Symbol == selected.Symbol {
@@ -132,7 +151,15 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 		}
 	}
 	if actionable.ID != "" {
+		if len(ranks) != 0 || watchingBreakout {
+			return ResearchPoll{}, ErrResearchResultInvalid
+		}
 		intent = actionable
+	}
+	for rank := 1; rank <= len(ranks); rank++ {
+		if !ranks[rank] {
+			return ResearchPoll{}, ErrResearchResultInvalid
+		}
 	}
 	var reviewHours int
 	if intent.Horizon.ReviewHours != nil {
@@ -164,6 +191,7 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 		decision := ResearchDecision{Symbol: candidate.Symbol, ID: candidate.ID, Action: candidate.Action,
 			MinHours: candidate.Horizon.Min, MaxHours: candidate.Horizon.Max,
 			Summary: candidate.Thesis[0], Invalidation: candidate.Invalidation, FollowUp: candidate.FollowUp,
+			HoldWatch:        candidate.HoldWatch,
 			RouteUnavailable: portfolio && job.mintForSymbol(candidate.Symbol) == ""}
 		if expected := strings.TrimSpace(string(candidate.Expected)); expected != "null" {
 			decision.ExpectedReturnPct = expected

@@ -17,13 +17,15 @@ type FollowUpPlan struct {
 	Source          *string `json:"source,omitempty"`
 }
 
+const IntradayBreakout = "intraday_breakout"
+
 func (p FollowUpPlan) valid() bool {
 	if p.DelaySeconds < 1 || p.DelaySeconds > math.MaxInt32 || p.IntervalSeconds < 1 ||
 		p.IntervalSeconds > math.MaxInt32 || p.MaxChecks < 1 || p.MaxChecks > math.MaxInt32 {
 		return false
 	}
 	switch p.TriggerSource() {
-	case "timer", "sec_earnings":
+	case "timer", "sec_earnings", IntradayBreakout:
 		return p.PriceOperator == nil && p.PriceUSD == nil
 	case "jupiter_bid", "session_close":
 		if p.PriceOperator == nil || p.PriceUSD == nil {
@@ -106,7 +108,7 @@ func (o FollowUpObservation) validEvidence(asOf time.Time) bool {
 	}
 	e := o.ArchiveEvent
 	switch o.Trigger.TriggerSource() {
-	case "session_close", "sec_earnings":
+	case "session_close", "sec_earnings", IntradayBreakout:
 		if e == nil || p == nil || !researchIDPattern.MatchString(e.RecordID) || e.Revision < 1 ||
 			!e.OccurredAt.After(p.AsOf) || e.IngestedAt.Before(e.OccurredAt) || e.IngestedAt.After(asOf) {
 			return false
@@ -114,6 +116,11 @@ func (o FollowUpObservation) validEvidence(asOf time.Time) bool {
 		if o.Trigger.TriggerSource() == "session_close" {
 			closePrice, ok := parseResearchAmount(e.PriceUSD)
 			return e.Provider == "yahoo-finance" && ok && o.Trigger.Matches(closePrice)
+		}
+		if o.Trigger.TriggerSource() == IntradayBreakout {
+			stockPrice, ok := parseResearchAmount(e.PriceUSD)
+			return e.Provider == "yahoo-finance" && e.RecordID == "intraday-breakout" && p.Action == "HOLD" &&
+				!e.OccurredAt.Before(asOf.Add(-2*time.Minute)) && ok && stockPrice.Sign() > 0
 		}
 		return e.Provider == "sec-edgar" && e.PriceUSD == ""
 	default:
@@ -157,6 +164,7 @@ func (job ResearchJob) validFollowUp() bool {
 	}
 	asOf := job.Request.Portfolio.AsOf
 	return job.Request.StrategyProfile == portfolioStrategy && len(job.TradableMints) == 1 &&
+		(o.Trigger.TriggerSource() != IntradayBreakout || job.NVDAx == 0) &&
 		researchUUIDPattern.MatchString(o.ParentJobID) && o.ParentJobID != job.ID && o.validEvidence(asOf) &&
 		o.ExpiresAt.After(asOf) && !o.ExpiresAt.After(asOf.Add(followUpObservationMaxAge)) && !job.ValidUntil.After(o.ExpiresAt)
 }

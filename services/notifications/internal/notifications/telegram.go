@@ -23,10 +23,11 @@ const (
 var botTokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
 
 type Telegram struct {
-	client *http.Client
-	botURL string
-	botID  string
-	chatID int64
+	client       *http.Client
+	botURL       string
+	botID        string
+	chatID       int64
+	chatMessages *DeliveryReceipts
 }
 
 func NewTelegram(token, chatID string) (*Telegram, error) {
@@ -45,6 +46,10 @@ func NewTelegram(token, chatID string) (*Telegram, error) {
 	}
 	botID, _, _ := strings.Cut(token, ":")
 	return &Telegram{client: client, botURL: "https://api.telegram.org/bot" + token, botID: botID, chatID: id}, nil
+}
+
+func (t *Telegram) destination() string {
+	return fmt.Sprintf("%s:%d", t.botID, t.chatID)
 }
 
 func (t *Telegram) Send(ctx context.Context, message string) error {
@@ -108,10 +113,10 @@ func (t *Telegram) trySendMessage(ctx context.Context, payload []byte) (time.Dur
 		return 0, err
 	}
 	defer resp.Body.Close()
-	return t.confirmMessageDelivery(resp)
+	return t.confirmMessageDelivery(ctx, resp)
 }
 
-func (t *Telegram) confirmMessageDelivery(resp *http.Response) (time.Duration, error) {
+func (t *Telegram) confirmMessageDelivery(ctx context.Context, resp *http.Response) (time.Duration, error) {
 	body, err := readBoundedBody(resp.Body, maxTelegramResponse)
 	if err != nil {
 		return 0, fmt.Errorf("Telegram response could not be read (HTTP %d)", resp.StatusCode)
@@ -124,6 +129,7 @@ func (t *Telegram) confirmMessageDelivery(resp *http.Response) (time.Duration, e
 		} `json:"parameters"`
 		Result struct {
 			MessageID int64 `json:"message_id"`
+			Date      int64 `json:"date"`
 			Chat      struct {
 				ID   int64  `json:"id"`
 				Type string `json:"type"`
@@ -143,6 +149,9 @@ func (t *Telegram) confirmMessageDelivery(resp *http.Response) (time.Duration, e
 	}
 	if result.Result.MessageID <= 0 || result.Result.Chat.ID != t.chatID || result.Result.Chat.Type != "private" {
 		return 0, errors.New("Telegram response did not confirm a message in the configured private chat")
+	}
+	if t.chatMessages != nil {
+		t.chatMessages.rememberChatMessage(ctx, result.Result.MessageID, result.Result.Date)
 	}
 	return 0, nil
 }

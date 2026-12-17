@@ -16,6 +16,7 @@ import (
 	"tradingbot/trading-api/internal/accounts_http"
 	"tradingbot/trading-api/internal/jobs"
 	"tradingbot/trading-api/internal/jobs_http"
+	"tradingbot/trading-api/internal/local_file"
 	"tradingbot/trading-api/internal/paper_thesis"
 )
 
@@ -42,18 +43,9 @@ func run(ctx context.Context, dsn string, args []string, output io.Writer, looku
 	if flags.NArg() != 0 || *path == "" || *digest == "" || dsn == "" {
 		return errors.New("provide --input, --sha256 and TRADINGBOT_ACCOUNTS_DATABASE_URL")
 	}
-	info, err := os.Stat(*path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > paper_thesis.MaxOutcomeInputBytes {
-		return errors.New("paper thesis outcome input must be a bounded regular file")
-	}
-	file, err := os.Open(*path)
+	raw, err := local_file.ReadBounded(*path, "paper thesis outcome input", paper_thesis.MaxOutcomeInputBytes)
 	if err != nil {
-		return errors.New("open paper thesis outcome input failed")
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, paper_thesis.MaxOutcomeInputBytes+1))
-	if err != nil {
-		return errors.New("read paper thesis outcome input failed")
+		return err
 	}
 	input, err := paper_thesis.ParseOutcomeRequest(raw, *digest)
 	if err != nil {

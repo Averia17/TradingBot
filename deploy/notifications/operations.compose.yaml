@@ -21,7 +21,7 @@ services:
     secrets: [operations_db_password]
     volumes: [operations-data:/var/lib/postgresql/data]
     healthcheck:
-      test: [CMD, pg_isready, -U, operations, -d, operations]
+      test: [CMD-SHELL, 'PGPASSWORD="$$(cat "$$POSTGRES_PASSWORD_FILE")" psql --no-password -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc "SELECT 1"']
       interval: 5s
       timeout: 3s
       retries: 12

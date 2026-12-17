@@ -9,7 +9,73 @@ import (
 	"testing"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"tradingbot/notifications/internal/notifications"
 )
+
+func TestJupiterResearchBriefOpensPaperAndChart(t *testing.T) {
+	brokers, client := connectKafka(t, t.Context(), false)
+	const topic = "tradingbot.operations.alert.v1"
+	const jobID = "9a7e35e4-7fae-40be-9d96-c586cb95bad2"
+	group := "research-brief-" + strings.ToLower(rand.Text())
+	startOffset(t, t.Context(), client, topic, group)
+
+	report := strings.Replace(string(fixture(t, "valid-research-portfolio-report")), `"text": "Рыночные данные NVDA"`,
+		`"text": "Рыночные данные NVDA", "price_chart":{"completed_at":"2026-10-19T20:13:46Z","closes":[["2026-10-16","201.10000000"],["2026-10-19","205.30000000"]]}`, 1)
+	token := strings.Repeat("a", 64)
+	research := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/research/jupiter-reports/"+jobID ||
+			r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-TradingBot-Research-Charts") != "1" ||
+			r.Header.Get("X-TradingBot-Research-Views") != "1" || r.Header.Get("X-TradingBot-Research-Sources") != "1" {
+			t.Errorf("unexpected Jupiter report request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = fmt.Fprint(w, report)
+	})
+	bot, stub := telegramCommands(t)
+	commands, err := notifications.NewPortfolioCommands(bot, "", fmt.Sprint(ownerID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commands.ConfigureJupiterResearch(research.URL, token); err != nil {
+		t.Fatal(err)
+	}
+	ctx := runCommands(t, commands)
+	startConsumerWithDatabase(t, ctx, brokers, topic, group, bot, notificationTestDatabase(t, ctx), true)
+
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte("jupiter-autotrade\nresearch_follow_ups\n"+jobID)))
+	payload := fmt.Appendf(nil, `{"schema_version":"1","source":"jupiter-autotrade","code":"research_follow_ups","reference":%q,"detail":"Краткий анализ TradingAgents\nNVDA · HOLD"}`, jobID)
+	record := &kgo.Record{Topic: topic, Key: []byte(key), Value: payload}
+	if err := client.ProduceSync(ctx, record).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	brief := reply(t, ctx, stub)
+	details := findButton(t, brief, "Детали по бумаге")
+	if !strings.Contains(brief.Text, "NVDA · HOLD") {
+		t.Fatalf("unexpected Jupiter brief %q", brief.Text)
+	}
+	stub.click(1, ownerID, details)
+	stub.click(2, ownerID, findButton(t, reply(t, ctx, stub), "NVDA"))
+	paper := reply(t, ctx, stub)
+	if paper.Edited || !strings.Contains(paper.Text, "Тезис по NVDA") {
+		t.Fatalf("unexpected Jupiter paper %q", paper.Text)
+	}
+	stub.click(3, ownerID, findButton(t, paper, "Новости"))
+	if news := reply(t, ctx, stub); !strings.Contains(news.Text, "Новости по NVDA") {
+		t.Fatalf("unexpected Jupiter news %q", news.Text)
+	}
+	stub.click(4, ownerID, findButton(t, paper, "График"))
+	select {
+	case photo := <-stub.photos:
+		if photo.Filename != "NVDA-price.png" || len(photo.Data) == 0 {
+			t.Fatalf("unexpected Jupiter chart %q", photo.Filename)
+		}
+	case <-ctx.Done():
+		t.Fatal("Jupiter chart was not uploaded")
+	}
+	waitForCommit(t, ctx, client, topic, group, record.Offset+1)
+}
 
 func TestOperationalAlertDelivery(t *testing.T) {
 	for _, tc := range []struct {

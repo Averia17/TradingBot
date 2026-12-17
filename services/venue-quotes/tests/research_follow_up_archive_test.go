@@ -58,7 +58,12 @@ func TestFollowUpArchiveUsesVisibleCloseAndIssuerEarnings(t *testing.T) {
 		map[string]any{"form": "8-K", "items": "5.02", "cik": "0000320193"})
 	earnings := makeRow("filing", "sec-edgar", "sec-earnings-fixture", after.Add(3*time.Minute), after.Add(5*time.Minute),
 		map[string]any{"form": "8-K", "items": "2.02,9.01", "cik": "0000320193"})
-	archive["records"] = append(archive["records"].([]any), closeRow, wrongIssuer, periodic, earnings)
+	minuteEnd := after.Add(2 * time.Minute)
+	minuteIngested := minuteEnd.Add(5 * time.Second)
+	breakout := makeRow("bar", "yahoo-finance", "intraday-breakout", minuteEnd, minuteIngested,
+		map[string]any{"currency": "USD", "event_time_basis": "completed_minute_end", "price_usd": "120.67099762",
+			"previous_30m_high_usd": "120.65000153", "vwap_estimate_usd": "120.60746687"})
+	archive["records"] = append(archive["records"].([]any), closeRow, wrongIssuer, periodic, earnings, breakout)
 	config.DataManifest = pin(config.DataManifest.Ref, archive)
 
 	closeBefore, err := jupiter_autotrade.FindFollowUpArchiveEvent(config, "session_close", after, session.Add(-time.Second))
@@ -76,5 +81,13 @@ func TestFollowUpArchiveUsesVisibleCloseAndIssuerEarnings(t *testing.T) {
 	earningsAfter, err := jupiter_autotrade.FindFollowUpArchiveEvent(config, "sec_earnings", after, after.Add(6*time.Minute))
 	if err != nil || earningsAfter == nil || earningsAfter.RecordID != "sec-earnings-fixture" {
 		t.Fatalf("missing issuer earnings: %+v %v", earningsAfter, err)
+	}
+	beforeBreakout, err := jupiter_autotrade.FindFollowUpArchiveEvent(config, jupiter_autotrade.IntradayBreakout, after, minuteEnd)
+	if err != nil || beforeBreakout != nil {
+		t.Fatalf("unpublished minute triggered research: %+v %v", beforeBreakout, err)
+	}
+	afterBreakout, err := jupiter_autotrade.FindFollowUpArchiveEvent(config, jupiter_autotrade.IntradayBreakout, after, minuteIngested)
+	if err != nil || afterBreakout == nil || afterBreakout.PriceUSD != "120.67099762" || !afterBreakout.OccurredAt.Equal(minuteEnd) {
+		t.Fatalf("missing NVDA minute event: %+v %v", afterBreakout, err)
 	}
 }

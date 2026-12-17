@@ -16,6 +16,7 @@ import (
 	"tradingbot/venue-quotes/internal/jupiter_execution"
 	"tradingbot/venue-quotes/internal/jupiter_signing"
 	"tradingbot/venue-quotes/internal/secret_file"
+	"tradingbot/venue-quotes/internal/solana_balance"
 	"tradingbot/venue-quotes/internal/solana_cdp"
 )
 
@@ -30,6 +31,9 @@ func RunCDPAutoSign(ctx context.Context, input io.Reader, output io.Writer, gete
 	if getenv(jupiter_signing.WalletSeedEnv) != "" || getenv(jupiter_signing.ApprovalSeedEnv) != "" ||
 		getenv(walletKMSEnv) != "" || getenv(approvalKMSEnv) != "" {
 		return errors.New("CDP signer requires an exclusive remote key configuration")
+	}
+	if err := solana_balance.ConfigureXStockRegistry(getenv); err != nil {
+		return err
 	}
 	reader := bufio.NewReader(input)
 	if probe, _ := reader.Peek(len(jupiter_signing.ReadinessRequest)); string(probe) == jupiter_signing.ReadinessRequest {

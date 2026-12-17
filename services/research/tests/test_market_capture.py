@@ -1,5 +1,5 @@
 from copy import deepcopy
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -84,6 +84,46 @@ def test_capture_normalizes_berkshire_class_b_for_yahoo(source):
         assert record.payload["source_url"] == "https://finance.yahoo.com/quote/BRK-B/history/"
 
 
+@pytest.mark.parametrize(
+    ("hour", "minute", "session"),
+    [(14, 29, "pre"), (21, 20, "post")],
+)
+def test_capture_archives_latest_completed_extended_minute(source, monkeypatch, hour, minute, session):
+    history, metadata, calls = source
+    now = NOW.replace(hour=hour, minute=minute)
+    monkeypatch.setitem(globals(), "NOW", now)
+    metadata["regularMarketTime"] = int(now.replace(hour=21, minute=0).timestamp())
+    if session == "pre":
+        metadata["regularMarketTime"] -= 24 * 3600
+    minute_starts = pd.date_range(end=now.replace(second=0), periods=3, freq="min")
+    intraday = pd.DataFrame({"Close": [155.0, 156.25, 999.0]}, index=minute_starts)
+    ticker = market_capture.yf.Ticker("NVDA")
+
+    def history_by_interval(**kwargs):
+        calls.append(kwargs)
+        return intraday.copy() if kwargs["interval"] == "1m" else history.copy()
+
+    monkeypatch.setattr(ticker, "history", history_by_interval)
+    monkeypatch.setattr(market_capture.yf, "Ticker", lambda _: ticker)
+    price, technical = market_capture.capture_market("NVDA")
+
+    assert price.payload["price_usd"] == "150.81"
+    assert price.payload["extended_hours_minute"] == {
+        "session": session, "price_usd": "156.25", "observed_at": now.replace(second=0).isoformat(),
+    }
+    assert calls[-1]["prepost"] and calls[-1]["interval"] == "1m"
+    assert technical.payload["session_date"] == ("2026-11-17" if session == "pre" else "2026-11-18")
+    current = market_capture.current_equity_price(price, now)
+    assert (current["session"], current["price_usd"], current["basis"]) == (session, "156.25", "completed_minute_close")
+    assert market_capture.current_equity_price(price, now + timedelta(minutes=31)) == {
+        "session": "regular" if session == "pre" else "post", "status": "unavailable",
+    }
+
+    intraday.loc[:, "Close"] = float("nan")
+    missing, _ = market_capture.capture_market("NVDA")
+    assert market_capture.current_equity_price(missing, now) == {"session": session, "status": "unavailable"}
+
+
 def test_capture_uses_completed_history_and_exact_source_timestamps(source):
     history, _, calls = source
     history.loc[history.index[-1], ["Open", "High", "Low", "Close"]] = [9999, 10001, 9998, 10000]
@@ -102,6 +142,10 @@ def test_capture_uses_completed_history_and_exact_source_timestamps(source):
     )
     assert price.payload["session"] == "regular"
     assert price.payload["quote_type"] == "regular_market_last_trade"
+    assert market_capture.current_equity_price(price, NOW) == {
+        "session": "regular", "status": "available", "currency": "USD", "basis": "regular_market_last_trade",
+        "price_usd": "150.81", "observed_at": NOW.replace(second=3).isoformat(),
+    }
     assert technical.record_id == "completed-daily-technical"
     assert technical.payload["session_date"] == "2026-11-17"
     assert technical.event_time.date().isoformat() == "2026-11-17"
@@ -219,6 +263,23 @@ def test_capture_refuses_invalid_completed_ohlcv(source):
     history.loc[history.index[-2], "High"] = 0
     with pytest.raises(ValueError, match="OHLCV"):
         market_capture.capture_market("NVDA")
+
+
+def test_capture_uses_prior_session_when_latest_completed_range_is_inconsistent(source, monkeypatch):
+    history, _, _ = source
+    history.loc[history.index[-1], "Low"] = history.loc[history.index[-1], "Open"] + 1
+
+    class AfterClose(FixedClock):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.replace(hour=22).astimezone(tz)
+
+    monkeypatch.setattr(market_capture, "datetime", AfterClose)
+    price, technical = market_capture.capture_market("NVDA")
+    assert price.payload["price_usd"] == "150.81"
+    assert technical.payload["session_date"] == "2026-11-17"
+    assert technical.payload["excluded_daily_session"] == "2026-11-18"
+    assert technical.payload["row_count"] == 229
 
 
 @pytest.mark.parametrize("change", ["future_price", "invalid_price", "currency", "symbol", "empty"])

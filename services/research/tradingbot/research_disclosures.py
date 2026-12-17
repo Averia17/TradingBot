@@ -60,6 +60,7 @@ def collect_disclosures(
     cache.mkdir(exist_ok=True)
     paths: dict[str, Path] = {}
     due: dict[str, RegistryEntry] = {}
+    cached: dict[str, tuple[ArchiveRecord, ...]] = {}
     result: list[ArchiveRecord] = []
     now = datetime.now(UTC)
     for entry in entries:
@@ -70,10 +71,11 @@ def collect_disclosures(
         paths[entry.symbol] = path
         if path.is_file():
             saved = _read_archive(path)
+            cached[entry.symbol] = _bind_disclosures(saved.records, entry)
             refresh = timedelta(minutes=45) if urgent and entry.symbol in urgent else DISCLOSURE_REFRESH
             oldest = now - refresh
-            if saved.records and min(r.ingested_at for r in saved.records) >= oldest:
-                result.extend(_bind_disclosures(saved.records, entry))
+            if min(r.ingested_at for r in saved.records) >= oldest:
+                result.extend(cached[entry.symbol])
                 continue
         due[entry.symbol] = entry
     if not due:
@@ -82,7 +84,7 @@ def collect_disclosures(
     with TemporaryDirectory(dir=cache) as staging:
         stage = Path(staging)
         draft = stage / "capture.json"
-        args = ["--symbols", ",".join(due), "--out", str(draft)]
+        args = ["--symbols", ",".join(due), "--out", str(draft), "--allow-partial"]
         for entry in due.values():
             args.extend(["--issuer", f"{entry.symbol}={entry.sec_cik}"])
         _capture(executable, contact, args, timeout=150)
@@ -93,7 +95,10 @@ def collect_disclosures(
                 raise ValueError("SEC capture returned an unrequested issuer")
             grouped[record.symbol].append(record)
         for symbol, entry in due.items():
-            records = grouped[symbol]
+            records = grouped.get(symbol)
+            if not records:
+                result.extend(cached.get(symbol, ()))
+                continue
             result.extend(_bind_disclosures(records, entry))
             stored = _Archive(schema_version="0.1", source_mode="local_archive", records=tuple(records))
             candidate = stage / paths[symbol].name

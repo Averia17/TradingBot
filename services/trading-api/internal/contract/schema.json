@@ -43,7 +43,8 @@
                 "timer",
                 "jupiter_bid",
                 "session_close",
-                "sec_earnings"
+                "sec_earnings",
+                "intraday_breakout"
               ],
               "type": "string"
             },
@@ -75,6 +76,36 @@
         "price_usd"
       ],
       "title": "FollowUp",
+      "type": "object"
+    },
+    "HoldWatch": {
+      "additionalProperties": false,
+      "properties": {
+        "rank": {
+          "maximum": 5,
+          "minimum": 1,
+          "title": "Rank",
+          "type": "integer"
+        },
+        "expires_after_seconds": {
+          "maximum": 3600,
+          "minimum": 1,
+          "title": "Expires After Seconds",
+          "type": "integer"
+        },
+        "confirmation": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Confirmation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rank",
+        "expires_after_seconds",
+        "confirmation"
+      ],
+      "title": "HoldWatch",
       "type": "object"
     },
     "Horizon": {
@@ -192,6 +223,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/FollowUp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "hold_watch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HoldWatch"
             },
             {
               "type": "null"

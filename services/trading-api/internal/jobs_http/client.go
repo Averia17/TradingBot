@@ -66,11 +66,8 @@ func (c *Client) Now(ctx context.Context) (time.Time, error) {
 }
 
 func (c *Client) Get(ctx context.Context, id string) (jobs.Job, error) {
-	if !uuidPattern.MatchString(id) {
-		return jobs.Job{}, errInvalidRequest
-	}
 	var result jobDocument
-	if _, err := c.request(ctx, http.MethodGet, id, nil, &result); err != nil {
+	if err := c.readJob(ctx, id, "", &result); err != nil {
 		return jobs.Job{}, err
 	}
 	if result.ID != id || result.CreatedAt.IsZero() || !json.Valid(result.Request) {
@@ -80,11 +77,8 @@ func (c *Client) Get(ctx context.Context, id string) (jobs.Job, error) {
 }
 
 func (c *Client) GetResult(ctx context.Context, id string) (jobs.Result, error) {
-	if !uuidPattern.MatchString(id) {
-		return jobs.Result{}, errInvalidRequest
-	}
 	var result resultDocument
-	if _, err := c.request(ctx, http.MethodGet, id+"/result", nil, &result); err != nil {
+	if err := c.readJob(ctx, id, "/result", &result); err != nil {
 		return jobs.Result{}, err
 	}
 	if result.JobID != id || result.Attempt < 1 || result.CompletedAt.IsZero() || !json.Valid(result.Payload) {
@@ -94,11 +88,8 @@ func (c *Client) GetResult(ctx context.Context, id string) (jobs.Result, error) 
 }
 
 func (c *Client) ReadCompletedPaperResearch(ctx context.Context, id string) (jobs.CompletedPaperResearch, error) {
-	if !uuidPattern.MatchString(id) {
-		return jobs.CompletedPaperResearch{}, errInvalidRequest
-	}
 	var doc completedPaperDocument
-	if _, err := c.request(ctx, http.MethodGet, id+"/completed-paper", nil, &doc); err != nil {
+	if err := c.readJob(ctx, id, "/completed-paper", &doc); err != nil {
 		return jobs.CompletedPaperResearch{}, err
 	}
 	if doc.Job.ID != id || doc.Job.Status != "completed" || !json.Valid(doc.Job.Request) ||
@@ -120,17 +111,22 @@ func (c *Client) ReadCompletedPaperResearch(ctx context.Context, id string) (job
 }
 
 func (c *Client) GetPaperDispatch(ctx context.Context, id string) (jobs.PaperDispatchTask, error) {
-	if !uuidPattern.MatchString(id) {
-		return jobs.PaperDispatchTask{}, errInvalidRequest
-	}
 	var result dispatchDocument
-	if _, err := c.request(ctx, http.MethodGet, id+"/dispatch", nil, &result); err != nil {
+	if err := c.readJob(ctx, id, "/dispatch", &result); err != nil {
 		return jobs.PaperDispatchTask{}, err
 	}
 	if result.JobID != id {
 		return jobs.PaperDispatchTask{}, errInvalidResponse
 	}
 	return result.value()
+}
+
+func (c *Client) readJob(ctx context.Context, id, suffix string, target any) error {
+	if !uuidPattern.MatchString(id) {
+		return errInvalidRequest
+	}
+	_, err := c.request(ctx, http.MethodGet, id+suffix, nil, target)
+	return err
 }
 
 func (c *Client) ReadyPaperDispatch(ctx context.Context, account, after string) ([]jobs.PaperDispatchTask, error) {

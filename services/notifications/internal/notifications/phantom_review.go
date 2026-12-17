@@ -1,10 +1,8 @@
 package notifications
 
 import (
-	"context"
 	"errors"
 	"net"
-	"net/http"
 	"net/url"
 	"strings"
 )
@@ -24,24 +22,4 @@ func (c *PortfolioCommands) ConfigurePhantomReview(link string) error {
 	}
 	c.phantomReview = target.String()
 	return nil
-}
-
-func (c *PortfolioCommands) sendTradingScreen(ctx context.Context, messageID int64) error {
-	var rows [][]telegramButton
-	text := "Торговля Jupiter"
-	if c.phantomReview != "" {
-		rows = append(rows, []telegramButton{{Text: "Проверить сделку в Phantom", URL: c.phantomReview, Style: "primary"}})
-		text += "\nУсловия сделки и подпись доступны в браузере с Phantom."
-	}
-	if c.trading != nil {
-		var mode tradingMode
-		err := c.trading.request(ctx, http.MethodGet, "mode", nil, &mode)
-		if err == nil && mode.Revision > 0 {
-			text = tradingModeText(mode)
-		} else {
-			text += "\nРежим торговли сейчас недоступен."
-		}
-		rows = append(rows, []telegramButton{menuButton("Обновить режим", "trade")})
-	}
-	return c.showScreen(ctx, messageID, text, rows)
 }

@@ -14,10 +14,13 @@ import (
 
 type Provider interface {
 	Quote(context.Context, quotes.Request) (quotes.Observation, error)
+	QuoteJupiterZ(context.Context, quotes.Request) (quotes.Observation, error)
 }
 
 const maxConcurrentQuotes = 4
 const roundTripTimeout = 9 * time.Second
+const roundTripPattern = "POST /v1/quotes/round-trip"
+const jupiterZRoundTripPattern = "POST /v1/quotes/round-trip/jupiterz"
 
 func Handler(provider Provider) *http.ServeMux {
 	mux := http.NewServeMux()
@@ -52,10 +55,14 @@ func Handler(provider Provider) *http.ServeMux {
 			writeError(w, http.StatusServiceUnavailable, "quote_service_busy")
 			return
 		}
-		if r.Pattern == "POST /v1/quotes/round-trip" {
+		if r.Pattern == roundTripPattern || r.Pattern == jupiterZRoundTripPattern {
+			quote := provider.Quote
+			if r.Pattern == jupiterZRoundTripPattern {
+				quote = provider.QuoteJupiterZ
+			}
 			ctx, cancel := context.WithTimeout(r.Context(), roundTripTimeout)
 			defer cancel()
-			observation, err := quotes.RoundTrip(ctx, request, provider.Quote)
+			observation, err := quotes.RoundTrip(ctx, request, quote)
 			writeProviderResponse(w, observation, err)
 			return
 		}
@@ -63,7 +70,8 @@ func Handler(provider Provider) *http.ServeMux {
 		writeProviderResponse(w, observation, err)
 	}
 	mux.HandleFunc("POST /v1/quotes", handleQuote)
-	mux.HandleFunc("POST /v1/quotes/round-trip", handleQuote)
+	mux.HandleFunc(roundTripPattern, handleQuote)
+	mux.HandleFunc(jupiterZRoundTripPattern, handleQuote)
 	return mux
 }
 

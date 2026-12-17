@@ -185,10 +185,11 @@ func autotradeHealth(ctx context.Context, getenv func(string) string, accountDSN
 		{"submission_db", func() string { return checkCode(pingDatabase(ctx, executionDSN), "database_unavailable") }},
 		{"trading_api_auth", func() string {
 			token, err := secret_file.Value(getenv, researchTokenEnv)
-			source, configError := jupiter_autotrade.NewResearchSource(config.ResearchURL, token)
+			source, configError := configuredResearchSource(config, getenv, token)
 			if configErr != nil || err != nil || configError != nil {
 				return "invalid_configuration"
 			}
+			defer source.CloseIdleConnections()
 			return checkCode(source.CheckAccess(ctx), "authenticated_read_failed")
 		}},
 		{"solana_rpc", func() string {

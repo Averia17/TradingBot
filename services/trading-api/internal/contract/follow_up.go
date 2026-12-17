@@ -23,7 +23,7 @@ func (p FollowUpPlan) Valid() bool {
 		return false
 	}
 	switch p.triggerSource() {
-	case "timer", "sec_earnings":
+	case "timer", "sec_earnings", "intraday_breakout":
 		return p.Operator == nil && p.PriceUSD == nil
 	case "jupiter_bid", "session_close":
 		return p.Operator != nil && p.PriceUSD != nil &&
@@ -41,6 +41,10 @@ func (p FollowUpPlan) triggerSource() string {
 		return "jupiter_bid"
 	}
 	return "timer"
+}
+
+func (p FollowUpPlan) IsIntradayBreakout() bool {
+	return p.triggerSource() == "intraday_breakout"
 }
 
 type FollowUpObservation struct {
@@ -94,7 +98,7 @@ func (o FollowUpObservation) Valid(asOf time.Time) bool {
 	}
 	e := o.ArchiveEvent
 	switch o.Trigger.triggerSource() {
-	case "session_close", "sec_earnings":
+	case "session_close", "sec_earnings", "intraday_breakout":
 		if e == nil || p == nil || !followUpRecordID.MatchString(e.RecordID) || e.Revision < 1 ||
 			!e.OccurredAt.After(p.AsOf) || e.IngestedAt.Before(e.OccurredAt) || e.IngestedAt.After(asOf) {
 			return false
@@ -106,6 +110,9 @@ func (o FollowUpObservation) Valid(asOf time.Time) bool {
 		if e.Provider != "yahoo-finance" || price == nil {
 			return false
 		}
+		if o.Trigger.triggerSource() == "intraday_breakout" {
+			return p.Action == "HOLD" && e.RecordID == "intraday-breakout" && !e.OccurredAt.Before(asOf.Add(-2*time.Minute))
+		}
 	default:
 		if e != nil {
 			return false
@@ -116,6 +123,10 @@ func (o FollowUpObservation) Valid(asOf time.Time) bool {
 	}
 	order := price.Cmp(positiveFollowUpPrice(*o.Trigger.PriceUSD))
 	return (*o.Trigger.Operator == "at_or_above" && order >= 0) || (*o.Trigger.Operator == "at_or_below" && order <= 0)
+}
+
+func (o FollowUpObservation) RequiresFlatPortfolio() bool {
+	return o.Trigger.triggerSource() == "intraday_breakout"
 }
 
 func positiveFollowUpPrice(raw string) *big.Rat {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tradingbot/trading-api/internal/accounts"
+	"tradingbot/trading-api/internal/local_file"
 	"tradingbot/trading-api/internal/paper_nav"
 )
 
@@ -50,7 +51,7 @@ func run(ctx context.Context, dsn string, args []string, output io.Writer) error
 	if (*verifyPath == "") != (*reportDigest == "") {
 		return errors.New("provide --verify-report and --report-sha256 together")
 	}
-	raw, err := readBounded(*path, "input", paper_nav.MaxInputBytes)
+	raw, err := local_file.ReadBounded(*path, "paper NAV input", paper_nav.MaxInputBytes)
 	if err != nil {
 		return err
 	}
@@ -60,7 +61,7 @@ func run(ctx context.Context, dsn string, args []string, output io.Writer) error
 	}
 	var archived []byte
 	if *verifyPath != "" {
-		raw, err := readBounded(*verifyPath, "report", paper_nav.MaxReportBytes)
+		raw, err := local_file.ReadBounded(*verifyPath, "paper NAV report", paper_nav.MaxReportBytes)
 		if err != nil {
 			return err
 		}
@@ -90,21 +91,4 @@ func run(ctx context.Context, dsn string, args []string, output io.Writer) error
 		return errIncomplete
 	}
 	return nil
-}
-
-func readBounded(path, kind string, maxSize int64) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxSize {
-		return nil, errors.New("paper NAV " + kind + " must be a bounded regular file")
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, errors.New("open paper NAV " + kind + " failed")
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, maxSize+1))
-	if err != nil {
-		return nil, errors.New("read paper NAV " + kind + " failed")
-	}
-	return raw, nil
 }

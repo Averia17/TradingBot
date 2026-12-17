@@ -1,0 +1,22 @@
+[
+  {"symbol":"AAPL","mint":"XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp"},
+  {"symbol":"AMZN","mint":"Xs3eBt7uRfJX8QUs4suhyU8p2M6DoUDrJyWBa8LLZsg"},
+  {"symbol":"ANT"},
+  {"symbol":"AVGO","mint":"XsgSaSvNSqLTtFuyWPBhK9196Xb9Bbdyjj4fH3cPJGo"},
+  {"symbol":"CRCL"},
+  {"symbol":"GLD"},
+  {"symbol":"GME"},
+  {"symbol":"GOOGL","mint":"XsCPL9dNWBMvFtTmwcCA5v3xWPSMEBCszbQdiLLq6aN"},
+  {"symbol":"META","mint":"Xsa62P5mvPszXL1krVUnU5ar38bBSVcWAB6fmPCo5Zu"},
+  {"symbol":"MSFT","mint":"XspzcW1PRtgf6Wj92HCiZdjzKCyFekVD8P5Ueh3dRMX"},
+  {"symbol":"MU","mint":"XsQLZycSZ7QnBBdBXQaTbQdiUcbRqjNJgyBGAMzhHav"},
+  {"symbol":"NFLX","mint":"XsEH7wWfJJu2ZT3UCFeVfALnVA6CP5ur7Ee11KmzVpL"},
+  {"symbol":"NVDA","mint":"Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh"},
+  {"symbol":"ORCL","mint":"XsjFwUPiLofddX5cWFHW35GCbXcSu1BCUGfxoQAQjeL"},
+  {"symbol":"PG"},
+  {"symbol":"PLTR"},
+  {"symbol":"SPCX"},
+  {"symbol":"SPY"},
+  {"symbol":"TSLA","mint":"XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB"},
+  {"symbol":"TSM","mint":"XsafvsGtzFqqHgTnA3aPC83EAMkacU5mcGtcSayhpVV"}
+]

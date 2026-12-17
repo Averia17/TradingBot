@@ -57,6 +57,7 @@ func TestXStockIssuerIdentity(t *testing.T) {
 		{"berkshire", "BRK.Bx", "Xs6B6zawENwAbWVi7w92rjazLuAr5Az59qgWKcNb45x", true},
 		{"asml", "ASMLx", "XshuHQ6o6SVpUNawvnnTMxsZ4tacZsNgVCLorv7TkFq", true},
 		{"tsm", "TSMx", "XsafvsGtzFqqHgTnA3aPC83EAMkacU5mcGtcSayhpVV", true},
+		{"registry_only", "TESTx", "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi", true},
 		{"abbvie_excluded", "ABBVx", "XswbinNKyPmzTa5CskMbCPvMW6G5CMnZXZEeQSSQoie", false},
 		{"ticker_mint_mismatch", "TSLAx", "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp", false},
 		{"unsupported_mint", "AAPLx", usdtMint, false},

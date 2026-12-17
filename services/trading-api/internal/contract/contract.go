@@ -51,7 +51,14 @@ type Intent struct {
 	Evidence     []string      `json:"evidence_ids"`
 	CostBPS      int           `json:"max_execution_cost_bps"`
 	FollowUp     *FollowUpPlan `json:"follow_up,omitempty"`
+	HoldWatch    *HoldWatch    `json:"hold_watch,omitempty"`
 	ID           string        `json:"decision_id"`
+}
+
+type HoldWatch struct {
+	Rank                int    `json:"rank"`
+	ExpiresAfterSeconds int    `json:"expires_after_seconds"`
+	Confirmation        string `json:"confirmation"`
 }
 type Batch struct {
 	Version    string            `json:"schema_version"`
@@ -256,9 +263,22 @@ func (b Batch) CheckFreshness(now time.Time, maxAge time.Duration) error {
 
 func (b Batch) checkDecisions() error {
 	symbols, ids := map[string]bool{}, map[string]bool{}
+	ranks := map[int]bool{}
+	var changed, watchesBreakout bool
 	for _, i := range b.Intents {
-		if i.FollowUp != nil && (i.Action == "SELL" || !i.FollowUp.Valid()) {
-			return errors.New("invalid follow-up plan")
+		changed = changed || i.Action != "HOLD"
+		if i.FollowUp != nil {
+			early := i.FollowUp.IsIntradayBreakout()
+			if i.Action == "SELL" || !i.FollowUp.Valid() || early && i.FollowUp.IntervalSeconds < 60 {
+				return errors.New("invalid follow-up plan")
+			}
+			watchesBreakout = watchesBreakout || early
+		}
+		if watch := i.HoldWatch; watch != nil {
+			if ranks[watch.Rank] || strings.TrimSpace(watch.Confirmation) == "" || len(i.Evidence) == 0 {
+				return errors.New("invalid HOLD candidate")
+			}
+			ranks[watch.Rank] = true
 		}
 		decisionID := strings.ToLower(i.ID)
 		if symbols[i.Symbol] || ids[decisionID] {
@@ -282,6 +302,14 @@ func (b Batch) checkDecisions() error {
 			if _, ok := b.Evidence[ref]; !ok {
 				return errors.New("unknown evidence")
 			}
+		}
+	}
+	if changed && (len(ranks) != 0 || watchesBreakout) {
+		return errors.New("HOLD candidates and intraday breakout checks require a portfolio HOLD")
+	}
+	for rank := 1; rank <= len(ranks); rank++ {
+		if !ranks[rank] {
+			return errors.New("HOLD candidate ranks must be consecutive")
 		}
 	}
 	return nil

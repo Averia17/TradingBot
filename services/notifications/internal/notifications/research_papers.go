@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const researchPapersPerPage = 12
+const (
+	researchPapersPerPage = 12
+	researchPickerLabel   = "Детали по бумаге"
+)
 
 var errResearchReportStale = errors.New("saved report is no longer available")
 
@@ -20,15 +23,26 @@ func researchReportButton(label, key, view, page string) telegramButton {
 }
 
 func researchPickerButton(key string) telegramButton {
-	return researchReportButton("По бумаге", key, "list", "0")
+	button := researchReportButton(researchPickerLabel, key, "list", "0")
+	button.Style = "primary"
+	return button
+}
+
+func jupiterResearchJobID(key string) (string, bool) {
+	jobID, found := strings.CutPrefix(key, jupiterResearchKeyPrefix)
+	return jobID, found && researchUUID.MatchString(jobID)
 }
 
 func (c *PortfolioCommands) handleResearchNavigation(ctx context.Context, id, data string, messageID int64) error {
 	parts := strings.Split(data, ":")
-	if (len(parts) != 3 && len(parts) != 4) || (!researchKey.MatchString(parts[1]) && !researchUUID.MatchString(parts[1])) {
+	if len(parts) != 3 && len(parts) != 4 {
 		return c.answerCallback(ctx, id, "Кнопка устарела. Откройте /start.")
 	}
 	key, view := parts[1], ""
+	_, jupiter := jupiterResearchJobID(key)
+	if !jupiter && !researchKey.MatchString(key) && !researchUUID.MatchString(key) {
+		return c.answerCallback(ctx, id, "Кнопка устарела. Откройте /start.")
+	}
 	if len(parts) == 4 {
 		view = parts[2]
 	}
@@ -43,7 +57,7 @@ func (c *PortfolioCommands) handleResearchNavigation(ctx context.Context, id, da
 	var page int
 	pageValue := parts[len(parts)-1]
 	chart := paper >= 0 && pageValue == "chart"
-	if paper >= 0 && pageValue == "open" {
+	if pageValue == "open" && (paper >= 0 || (jupiter && view == "list")) {
 		messageID = 0
 	} else if !chart {
 		var err error
@@ -65,6 +79,12 @@ func (c *PortfolioCommands) handleResearchNavigation(ctx context.Context, id, da
 			slog.Warn("TradingAgents report navigation unavailable", "error", err)
 			messageID = 0 // Leave the original buttons available for retry.
 		}
+		if jupiter {
+			if errors.Is(err, errResearchReportStale) {
+				message = "Сохранённый отчёт Jupiter по этому заданию недоступен."
+			}
+			return c.showScreen(ctx, 0, message, nil)
+		}
 		return c.showScreen(ctx, messageID, message, [][]telegramButton{{researchOpenButton()}})
 	}
 	switch {
@@ -85,6 +105,19 @@ func (c *PortfolioCommands) handleResearchNavigation(ctx context.Context, id, da
 func (c *PortfolioCommands) loadResearch(ctx context.Context, key string) (cachedResearch, error) {
 	if cached := c.findResearch(key); cached.key != "" {
 		return cached, nil
+	}
+	if jobID, ok := jupiterResearchJobID(key); ok {
+		if c.jupiterResearch == nil {
+			return cachedResearch{}, errResearchReportStale
+		}
+		report, _, err := c.jupiterResearch.fetchReport(ctx, jobID)
+		if err != nil {
+			return cachedResearch{}, err
+		}
+		if report.Status != "ready" {
+			return cachedResearch{}, errResearchReportStale
+		}
+		return c.cacheResearch(report, key), nil
 	}
 	if researchUUID.MatchString(key) {
 		if !c.refreshEnabled() {
@@ -129,7 +162,6 @@ func (c *PortfolioCommands) sendResearchPicker(ctx context.Context, messageID in
 		text += fmt.Sprintf("\nСтраница %d из %d", page+1, pages)
 		rows = append(rows, researchPaperNavigation(report.key, "list", page, pages))
 	}
-	text += "\n\nБумага из последнего отчёта — /research_report NVDA"
 	rows = append(rows, []telegramButton{{Text: "К краткому анализу", CallbackData: "research:" + report.key + ":0"}})
 	return c.showScreen(ctx, messageID, text, rows)
 }

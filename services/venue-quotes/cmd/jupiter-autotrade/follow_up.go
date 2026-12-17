@@ -2,9 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"math/big"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/jupiter_autotrade"
@@ -14,7 +19,47 @@ import (
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
+const earlyShadowUSDCRawEnv = "TRADINGBOT_JUPITER_EARLY_HOLD_SHADOW_USDC_RAW"
+
+func writeFollowUpShadow(ctx context.Context, getenv func(string) string, output io.Writer, jobID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	config, err := readConfig(getenv(configEnv), "")
+	if err != nil {
+		return err
+	}
+	dsn, err := secret_file.DatabaseURL(getenv, accountDBEnv)
+	if err != nil {
+		return err
+	}
+	journal, err := jupiter_autotrade.OpenPostgres(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer journal.Close()
+	observation, err := journal.FollowUpShadowQuotes(ctx, config.Owner, jobID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errors.New("no early HOLD shadow quotes for this research job")
+	}
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(output).Encode(observation)
+}
+
+func earlyShadowAmount(getenv func(string) string) (string, error) {
+	amount, err := jupiter_autotrade.ShadowProbeAmount(getenv(earlyShadowUSDCRawEnv))
+	if err != nil || (amount != "" && getenv(followUpCaptureURLEnv) == "") {
+		return "", errors.New("early HOLD observation requires a valid shadow amount and market capture origin")
+	}
+	return amount, nil
+}
+
 func serveResearchFollowUps(ctx context.Context, getenv func(string) string, accountDSN string) error {
+	earlyAmount, err := earlyShadowAmount(getenv)
+	if err != nil {
+		return err
+	}
 	policy, err := jupiter_signer_runtime.ReadOwnerPolicy(getenv)
 	if err != nil {
 		return err
@@ -56,7 +101,7 @@ func serveResearchFollowUps(ctx context.Context, getenv func(string) string, acc
 	if err != nil {
 		return err
 	}
-	source, err := jupiter_autotrade.NewResearchSource(config.ResearchURL, token)
+	source, err := configuredResearchSource(config, getenv, token)
 	if err != nil {
 		return err
 	}
@@ -70,6 +115,9 @@ func serveResearchFollowUps(ctx context.Context, getenv func(string) string, acc
 	}
 	if capture != nil {
 		defer capture.client.CloseIdleConnections()
+		if err := capture.checkAccess(ctx); err != nil {
+			slog.Warn("follow-up market capture preflight failed", "error", err)
+		}
 	}
 	publish, publishErr := loadOperationReporter(getenv)
 	notify := func(ctx context.Context, jobID, brief string) error {
@@ -102,7 +150,7 @@ func serveResearchFollowUps(ctx context.Context, getenv func(string) string, acc
 		return source.Start(ctx, job)
 	}
 	return journal.RunResearchFollowUps(ctx, prepare, start, notify, jupiter_autotrade.FollowUpResultObserver{
-		Read: source.FollowUpResult, Market: market,
+		Read: source.FollowUpResult, Market: market, EarlyShadowUSDC: earlyAmount,
 	})
 }
 
@@ -124,13 +172,18 @@ func prepareSingleSymbolResearch(ctx context.Context, config settings, task jupi
 	}
 	var event *jupiter_autotrade.FollowUpArchiveEvent
 	switch source := task.Plan.TriggerSource(); source {
-	case "session_close", "sec_earnings":
+	case "session_close", "sec_earnings", jupiter_autotrade.IntradayBreakout:
 		if task.Parent == nil {
 			return nil, jupiter_autotrade.ErrFollowUpObsolete
 		}
 		now := time.Now().UTC()
-		event, err = jupiter_autotrade.FindFollowUpArchiveEvent(research, source, task.Parent.AsOf, now)
-		if err == nil && event == nil && (source == "sec_earnings" || jupiter_autotrade.RegularCloseSince(task.Parent.AsOf, now)) {
+		if source == jupiter_autotrade.IntradayBreakout && !jupiter_autotrade.RegularEquitySessionOpen(now) {
+			return nil, jupiter_autotrade.ErrFollowUpObsolete
+		}
+		if source != jupiter_autotrade.IntradayBreakout {
+			event, err = jupiter_autotrade.FindFollowUpArchiveEvent(research, source, task.Parent.AsOf, now)
+		}
+		if err == nil && event == nil && (source != "session_close" || jupiter_autotrade.RegularCloseSince(task.Parent.AsOf, now)) {
 			pin, refreshErr := capture.refresh(ctx, task, research.DataManifest)
 			if refreshErr != nil {
 				return nil, refreshErr
@@ -188,7 +241,8 @@ func prepareSingleSymbolResearch(ctx context.Context, config settings, task jupi
 	if err != nil {
 		return nil, err
 	}
-	if (wallet.NVDAx != 0 && wallet.AssetMint != task.Mint) || (task.RequireHeld && wallet.NVDAx == 0) {
+	if (wallet.NVDAx != 0 && (wallet.AssetMint != task.Mint || task.Plan.TriggerSource() == jupiter_autotrade.IntradayBreakout)) ||
+		(task.RequireHeld && wallet.NVDAx == 0) {
 		return nil, jupiter_autotrade.ErrFollowUpObsolete
 	}
 	wallet.SnapshotSHA256 = wallet.AssetSnapshotSHA256(task.Mint)

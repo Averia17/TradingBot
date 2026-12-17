@@ -1,0 +1,10 @@
+services:
+  notifications:
+    environment:
+      TRADINGBOT_TELEGRAM_JUPITER_REPORT_URL: http://prod-trading-api:8080
+      TRADINGBOT_TELEGRAM_JUPITER_REPORT_TOKEN_FILE: /run/secrets/jupiter_research_report_token
+    secrets: [jupiter_research_report_token]
+
+secrets:
+  jupiter_research_report_token:
+    file: ${TRADINGBOT_JUPITER_RESEARCH_REPORT_SECRET_FILE:?set the path to the Jupiter report reader token}

@@ -33,6 +33,9 @@ func main() {
 }
 
 func start(ctx context.Context, args []string, getenv func(string) string) error {
+	if err := solana_balance.ConfigureXStockRegistry(getenv); err != nil {
+		return err
+	}
 	if len(args) == 0 {
 		return run(ctx, getenv, false, false)
 	}

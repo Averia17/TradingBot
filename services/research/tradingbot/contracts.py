@@ -1,6 +1,7 @@
 """Financial contracts. All intents in this milestone are research-only."""
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, Inexact, localcontext
@@ -148,7 +149,7 @@ class FollowUp(Contract):
     interval_seconds: Annotated[int, Field(ge=1, le=2_147_483_647, strict=True)]
     max_checks: Annotated[int, Field(ge=1, le=2_147_483_647, strict=True)]
     price_operator: Literal["at_or_above", "at_or_below"] | None
-    source: Literal["timer", "jupiter_bid", "session_close", "sec_earnings"] | None = Field(
+    source: Literal["timer", "jupiter_bid", "session_close", "sec_earnings", "intraday_breakout"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
     price_usd: Annotated[
@@ -178,6 +179,12 @@ class FollowUp(Contract):
         return self.source or ("jupiter_bid" if self.price_usd is not None else "timer")
 
 
+class HoldWatch(Contract):
+    rank: Annotated[int, Field(ge=1, le=5, strict=True)]
+    expires_after_seconds: Annotated[int, Field(ge=1, le=3600, strict=True)]
+    confirmation: Annotated[NonEmpty, Field(max_length=240)]
+
+
 class IntentProposal(Contract):
     symbol: Symbol
     action: Literal["BUY", "SELL", "HOLD", "ADD", "REDUCE"]
@@ -194,6 +201,7 @@ class IntentProposal(Contract):
     evidence_ids: tuple[NonEmpty, ...]
     max_execution_cost_bps: Annotated[int, Field(ge=0, le=1000, strict=True)]
     follow_up: FollowUp | None = Field(default=None, exclude_if=lambda value: value is None)
+    hold_watch: HoldWatch | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def action_amount(self) -> Self:
@@ -220,13 +228,14 @@ class _ProviderHorizon(Horizon):
 
 
 class _ProviderFollowUp(FollowUp):
-    source: Literal["timer", "jupiter_bid", "session_close", "sec_earnings"] | None
+    source: Literal["timer", "jupiter_bid", "session_close", "sec_earnings", "intraday_breakout"] | None
 
 
 class _ProviderHold(IntentProposal):
     action: Literal["HOLD"]
     horizon: _ProviderHorizon
     follow_up: _ProviderFollowUp | None
+    hold_watch: HoldWatch | None
 
 
 class _ProviderTrade(IntentProposal):
@@ -236,6 +245,7 @@ class _ProviderTrade(IntentProposal):
     horizon: _ProviderHorizon
     evidence_ids: Annotated[tuple[NonEmpty, ...], Field(min_length=1)]
     follow_up: _ProviderFollowUp | None
+    hold_watch: None
 
 
 class _ProviderIntentProposals(Contract):
@@ -245,6 +255,18 @@ class _ProviderIntentProposals(Contract):
 
 class TradeIntent(IntentProposal):
     decision_id: UUID
+
+
+def validate_hold_watch(intents: Sequence[IntentProposal]) -> None:
+    ranked = [intent for intent in intents if intent.hold_watch is not None]
+    ranks = sorted(intent.hold_watch.rank for intent in ranked)
+    if ranks and (ranks != list(range(1, len(ranks) + 1)) or any(intent.action != "HOLD" for intent in intents)):
+        raise ValueError("hold_watch requires a portfolio HOLD and consecutive ranks starting at 1")
+    if any(not intent.evidence_ids or not intent.hold_watch.confirmation.strip() for intent in ranked):
+        raise ValueError("a HOLD candidate requires a confirmation and cited evidence")
+    if any(intent.follow_up is not None and intent.follow_up.trigger_source == "intraday_breakout"
+           for intent in intents) and any(intent.action != "HOLD" for intent in intents):
+        raise ValueError("an intraday breakout check requires a portfolio HOLD")
 
 
 class DecisionBatch(Contract):
@@ -273,6 +295,7 @@ class DecisionBatch(Contract):
             raise ValueError("duplicate symbols")
         if len({i.decision_id for i in self.intents}) != len(self.intents):
             raise ValueError("duplicate decision IDs")
+        validate_hold_watch(self.intents)
         for intent in self.intents:
             if intent.action != "HOLD" and not intent.evidence_ids:
                 raise ValueError("non-HOLD requires evidence")

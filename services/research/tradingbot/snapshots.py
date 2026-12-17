@@ -1,6 +1,5 @@
 """Validate a local archive and select observations available at a specified time."""
 
-import argparse
 import hashlib
 import json
 import re
@@ -16,7 +15,6 @@ from pydantic import (
     Field,
     JsonValue,
     TypeAdapter,
-    ValidationError,
     WithJsonSchema,
     field_validator,
     model_validator,
@@ -278,19 +276,6 @@ def load_snapshot(
     )
 
 
-def load_universe(
-    root: Path,
-    manifest: ArchiveReference | dict,
-    as_of: datetime,
-    provider: str,
-    *,
-    security_ids: Iterable[str] | None = None,
-) -> PointInTimeUniverse:
-    """Resolve effective listing status using only revisions received by cutoff."""
-    snapshot = load_snapshot(root, manifest, as_of, visibility="locally_ingested")
-    return _project_universe(snapshot, provider, security_ids)
-
-
 def _project_universe(
     snapshot: PointInTimeSnapshot,
     provider: str,
@@ -333,50 +318,3 @@ def _project_universe(
         provider=provider,
         entries=tuple(entries),
     )
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--ref", required=True, help="Relative file under the archive root")
-    parser.add_argument("--sha256", required=True, help="Expected SHA-256 of exact file bytes")
-    parser.add_argument("--as-of", type=_utc, required=True, help="ISO timestamp with timezone")
-    parser.add_argument("--visibility", choices=("source_published", "locally_ingested"))
-    parser.add_argument("--symbol", action="append", help="Limit to a symbol; repeat as needed")
-    parser.add_argument("--universe-provider", help="Project the locally known listing roster")
-    parser.add_argument("--security-id", action="append", help="Limit roster by stable ID")
-    args = parser.parse_args()
-    if args.security_id and not args.universe_provider:
-        parser.error("--security-id requires --universe-provider")
-    if args.universe_provider and (args.symbol or args.visibility == "source_published"):
-        parser.error("universe projections use security IDs and local receipt")
-    reference = {"ref": args.ref, "sha256": args.sha256}
-    try:
-        if args.universe_provider:
-            universe = load_universe(
-                args.root,
-                reference,
-                args.as_of,
-                args.universe_provider,
-                security_ids=args.security_id,
-            )
-            payload = universe.model_dump(mode="json")
-        else:
-            snapshot = load_snapshot(
-                args.root,
-                reference,
-                args.as_of,
-                symbols=args.symbol,
-                visibility=args.visibility or "source_published",
-            )
-            payload = snapshot.model_dump(mode="json") | {"snapshot_sha256": snapshot.sha256}
-    except ValidationError:
-        parser.exit(2, "archive rejected: invalid archive or manifest schema\n")
-    except (OSError, ValueError, RecursionError) as exc:
-        parser.exit(2, f"archive rejected: {exc}\n")
-    print(json.dumps(payload, indent=2, sort_keys=True))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

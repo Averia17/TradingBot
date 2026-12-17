@@ -112,6 +112,20 @@ func mockQuote(t *testing.T, input, output, amount, out, minimum string) http.Ha
 	}
 }
 
+func mockJupiterZQuote(t *testing.T, input, output, amount, out, router string) http.HandlerFunc {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if r.Method != http.MethodGet || r.URL.Path != "/swap/v2/order" || len(query) != 4 ||
+			query.Get("inputMint") != input || query.Get("outputMint") != output || query.Get("amount") != amount ||
+			query.Get("excludeRouters") != "metis,dflow,okx" || r.Header.Get("x-api-key") != fixtureAPIKey {
+			t.Errorf("unexpected JupiterZ quote request %s %s", r.Method, r.URL.RequestURI())
+		}
+		body := strings.Replace(quoteResult(input, output, amount, out, out), `"router":"metis"`, `"router":"`+router+`"`, 1)
+		fmt.Fprint(w, body)
+	}
+}
+
 func mockPreparedSwap(t *testing.T, input, output string, gasless bool) http.HandlerFunc {
 	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {

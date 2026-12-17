@@ -115,7 +115,7 @@ func (c *collector) capture(ctx context.Context, symbol, cik string, asOf time.T
 	if err != nil {
 		return nil, err
 	}
-	var earnings, periodic *filing
+	var earnings, periodic, reference *filing
 	for i := range filings {
 		item := &filings[i]
 		if earnings == nil && item.form == "8-K" && hasItem(item.items, "2.02") && item.accepted.After(c.earningsAfter) {
@@ -124,11 +124,14 @@ func (c *collector) capture(ctx context.Context, symbol, cik string, asOf time.T
 		if periodic == nil && (item.form == "10-Q" || item.form == "10-K") {
 			periodic = item
 		}
+		if reference == nil && (item.form == "424B4" || item.form == "N-30D") {
+			reference = item
+		}
 	}
 	if !c.earningsAfter.IsZero() && earnings == nil {
 		return nil, nil
 	}
-	if earnings == nil && periodic == nil {
+	if earnings == nil && periodic == nil && reference == nil {
 		return nil, errors.New("SEC recent filings contain no available earnings or periodic report")
 	}
 	var records []record
@@ -166,6 +169,22 @@ func (c *collector) capture(ctx context.Context, symbol, cik string, asOf time.T
 			payload["summary"] = "These figures belong to the periodic filing and stated period. A newer earnings announcement does not update them."
 		}
 		records = append(records, c.makeRecord("filing", "sec-statements-"+periodic.accession, symbol, *periodic, payload))
+	} else if reference != nil {
+		payload := c.filingPayload(symbol, cik, *reference, endpoint, raw)
+		section := "consolidated statements of operations"
+		description := "IPO prospectus with reported financial statements"
+		if reference.form == "N-30D" {
+			section = "statement of assets and liabilities"
+			description = "shareholder report with fund financial statements"
+		}
+		payload["headline"] = symbol + " SEC " + reference.form + " " + description
+		c.attachReference(ctx, payload, c.documentURL(cik, *reference), section)
+		records = append(records, c.makeRecord("filing", "sec-reference-"+reference.accession, symbol, *reference, payload))
+		if reference.form == "N-30D" {
+			notice := c.filingPayload(symbol, cik, *reference, endpoint, raw)
+			notice["headline"] = symbol + " published its SEC shareholder report"
+			records = append(records, c.makeRecord("news", "sec-report-notice-"+reference.accession, symbol, *reference, notice))
+		}
 	}
 	for _, item := range filings {
 		if len(records) >= 7 {
@@ -200,7 +219,11 @@ func selectFilings(recent recentFilings, asOf time.Time) ([]filing, error) {
 			return nil, errors.New("SEC filing accession or acceptance timestamp is invalid")
 		}
 		seen[accession] = true
-		if recent.Forms[i] != "8-K" && recent.Forms[i] != "10-Q" && recent.Forms[i] != "10-K" {
+		if !slices.Contains([]string{"8-K", "10-Q", "10-K", "424B4", "N-30D"}, recent.Forms[i]) {
+			continue
+		}
+		// Legacy shareholder reports may have no primary document in submissions.
+		if recent.Forms[i] == "N-30D" && recent.Documents[i] == "" {
 			continue
 		}
 		if !documentPattern.MatchString(recent.Documents[i]) {
@@ -239,6 +262,28 @@ func (c *collector) documentURL(cik string, item filing) string {
 
 func (c *collector) makeRecord(kind, id, symbol string, item filing, payload map[string]any) record {
 	return record{kind, "sec-edgar", id, symbol, 1, item.accepted, item.available, c.now().UTC(), payload}
+}
+
+func (c *collector) attachReference(ctx context.Context, payload map[string]any, documentURL, section string) {
+	raw, err := c.get(ctx, documentURL)
+	if err != nil {
+		payload["document_status"], payload["document_error"] = "unavailable", err.Error()
+		return
+	}
+	payload["filing_document_sha256"] = digest(raw)
+	text := plainFilingText(raw)
+	location := regexp.MustCompile("(?i)" + regexp.QuoteMeta(section)).FindStringIndex(text)
+	if location == nil {
+		payload["document_status"] = "section_not_found"
+		return
+	}
+	excerpt := []rune(text[location[0]:])
+	payload["document_excerpt"] = string(excerpt[:min(len(excerpt), 6000)])
+	payload["document_status"] = "captured_excerpt"
+}
+
+func plainFilingText(raw []byte) string {
+	return strings.Join(strings.Fields(html.UnescapeString(markup.ReplaceAllString(activeHTML.ReplaceAllString(string(raw), " "), " "))), " ")
 }
 
 func (c *collector) attachRelease(ctx context.Context, payload map[string]any, cik string, item filing) {
@@ -293,7 +338,7 @@ func (c *collector) attachRelease(ctx context.Context, payload map[string]any, c
 		return
 	}
 	payload["exhibit_sha256"] = digest(exhibit)
-	text := []rune(strings.Join(strings.Fields(html.UnescapeString(markup.ReplaceAllString(activeHTML.ReplaceAllString(string(exhibit), " "), " "))), " "))
+	text := []rune(plainFilingText(exhibit))
 	payload["release_excerpt_truncated"] = len(text) > 16000
 	if len(text) > 16000 {
 		text = text[:16000]

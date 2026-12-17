@@ -72,12 +72,16 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
-    networks: [jobs-store, workers, reservation-store, submission-store, jupiter-egress]
+    networks:
+      jobs-store: {}
+      workers: {}
+      jupiter-control:
+        aliases: [jupiter-research-api]
     read_only: true
     restart: always
 
   research-worker:
-    image: tradingbot-prod/research:local
+    image: ${TRADINGBOT_PROD_RESEARCH_IMAGE:-tradingbot-prod/research:local}
     build: ../services/research
     labels:
       tradingbot.deployment: ${TRADINGBOT_PROD_DEPLOYMENT_ID:-manual}
@@ -178,7 +182,12 @@ services:
       TRADINGBOT_JUPITER_MANUAL_CONFIRMATION: ${TRADINGBOT_PROD_JUPITER_MANUAL_CONFIRMATION:-false}
       TRADINGBOT_JUPITER_AUTOTRADE_ENABLED: ${TRADINGBOT_PROD_JUPITER_AUTOTRADE_ENABLED:-true}
       TRADINGBOT_JUPITER_WALLET: ${TRADINGBOT_PROD_WALLET:?}
+      TRADINGBOT_RESEARCH_ARCHIVE_DIR: /archive
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_REF:?}
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_SHA256:?}
     secrets: [reservation_db_password, reservation_token, jupiter_trade_control_token]
+    volumes:
+      - *research-archive
     depends_on:
       jupiter-journal-migrate:
         condition: service_completed_successfully
@@ -206,6 +215,10 @@ services:
       TRADINGBOT_JUPITER_AUTOTRADE_ENABLED: ${TRADINGBOT_PROD_JUPITER_AUTOTRADE_ENABLED:-true}
       TRADINGBOT_JUPITER_MANUAL_CONFIRMATION: ${TRADINGBOT_PROD_JUPITER_MANUAL_CONFIRMATION:-false}
       TRADINGBOT_JUPITER_AUTOTRADE_CONFIG: /run/tradingbot/settings.json
+      TRADINGBOT_JUPITER_INTERNAL_RESEARCH_URL: http://jupiter-research-api:8080
+      TRADINGBOT_RESEARCH_ARCHIVE_DIR: /archive
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_REF: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_REF:?}
+      TRADINGBOT_RESEARCH_IDENTITY_REGISTRY_SHA256: ${TRADINGBOT_PROD_IDENTITY_REGISTRY_SHA256:?}
       TRADINGBOT_JUPITER_API_KEY_FILE: /run/secrets/jupiter_api_key
       TRADINGBOT_SOLANA_RPC_URL_FILE: /run/secrets/solana_rpc_url
       TRADINGBOT_JUPITER_WALLET: ${TRADINGBOT_PROD_WALLET:?}
@@ -219,14 +232,13 @@ services:
     depends_on:
       trading-api:
         condition: service_healthy
-        restart: true
       research-worker:
         condition: service_started
       jupiter-reservation-bridge:
         condition: service_healthy
       jupiter-journal-migrate:
         condition: service_completed_successfully
-    network_mode: service:trading-api
+    networks: [jupiter-control, reservation-store, submission-store, jupiter-egress]
     healthcheck:
       test: [CMD, /jupiter-autotrade, --health]
       start_period: 60s
@@ -295,5 +307,7 @@ networks:
   submission-store:
     internal: true
   provider-egress:
+  jupiter-control:
+    internal: true
   jupiter-egress:
   reservation-ingress:

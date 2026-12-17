@@ -70,18 +70,6 @@ print(json.dumps({
 PY
 SH
 
-FROM ${PYTHON_IMAGE} AS research-runtime
-WORKDIR /opt/tradingbot
-ENV PATH=/opt/tradingbot/.venv/bin:$PATH HOME=/tmp PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0
-COPY --from=research-build /opt/tradingbot /opt/tradingbot
-COPY --from=node /usr/local/bin/node /usr/local/bin/node
-RUN for checkout in /opt/tradingbot/vendor/trading-agents-worker-*; do git config --system --add safe.directory "$checkout"; done \
-    && install -d -o 65532 -g 65532 -m 0700 /opt/provider-home/.tradingagents
-USER 65532:65532
-ENTRYPOINT ["tradingbot"]
-CMD ["worker"]
-
 FROM ${PAPER_PYTHON_IMAGE} AS paper-build
 WORKDIR /opt/tradingbot
 ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
@@ -101,4 +89,14 @@ USER 65532:65532
 ENTRYPOINT ["python", "-m", "tradingbot.entry_cycles"]
 CMD ["--help"]
 
-FROM research-runtime AS research
+FROM ${PYTHON_IMAGE} AS research
+WORKDIR /opt/tradingbot
+ENV PATH=/opt/tradingbot/.venv/bin:$PATH HOME=/tmp PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0
+COPY --from=research-build /opt/tradingbot /opt/tradingbot
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+RUN for checkout in /opt/tradingbot/vendor/trading-agents-worker-*; do git config --system --add safe.directory "$checkout"; done \
+    && install -d -o 65532 -g 65532 -m 0700 /opt/provider-home/.tradingagents
+USER 65532:65532
+ENTRYPOINT ["tradingbot"]
+CMD ["worker"]

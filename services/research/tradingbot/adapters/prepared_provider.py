@@ -85,12 +85,18 @@ class FollowUpArchiveEvent(Contract):
     price_usd: Money | None = None
 
 
+class FollowUpTrigger(FollowUp):
+    source: Literal["timer", "jupiter_bid", "session_close", "sec_earnings", "intraday_breakout"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+
 class FollowUpObservation(Contract):
     parent_job_id: UUID
     expires_at: AwareDatetime
     observed_at: AwareDatetime
     observed_price_usd: Money
-    trigger: FollowUp
+    trigger: FollowUpTrigger
     parent_decision: FollowUpParent | None = None
     archive_event: FollowUpArchiveEvent | None = None
 
@@ -120,11 +126,11 @@ class PreparedProviderJob(IdentityResearchJob):
             raise ValueError("follow-up thesis is newer than the portfolio snapshot")
         kind = observation.trigger.trigger_source
         price, threshold = observation.observed_price_usd, observation.trigger.price_usd
-        if kind in {"session_close", "sec_earnings"}:
+        if kind in {"session_close", "sec_earnings", "intraday_breakout"}:
             if (
                 event is None or parent is None
                 or not parent.as_of < event.occurred_at <= event.ingested_at <= self.portfolio.as_of
-                or kind == "session_close" and (
+                or kind in {"session_close", "intraday_breakout"} and (
                     event.provider != "yahoo-finance" or event.price_usd is None or event.price_usd <= 0
                 )
                 or kind == "sec_earnings" and (event.provider != "sec-edgar" or event.price_usd is not None)
@@ -134,6 +140,11 @@ class PreparedProviderJob(IdentityResearchJob):
                 price = event.price_usd
         elif event is not None:
             raise ValueError("unexpected archive event for a quote or timer trigger")
+        if kind == "intraday_breakout" and (
+            parent.action != "HOLD" or self.portfolio.positions or event.record_id != "intraday-breakout"
+            or event.occurred_at < self.portfolio.as_of - timedelta(minutes=2)
+        ):
+            raise ValueError("intraday breakout requires a fresh completed minute and a flat HOLD")
         if threshold is not None and (
             (observation.trigger.price_operator == "at_or_above" and price < threshold)
             or (observation.trigger.price_operator == "at_or_below" and price > threshold)
@@ -403,6 +414,11 @@ def analyze_prepared_provider(
                 if (row.kind != "filing" or row.payload.get("form") != "8-K" or not isinstance(items, list)
                     or "2.02" not in items or row.event_time != event.occurred_at):
                     raise ValueError("follow-up event is not an SEC earnings release")
+            elif observation.trigger.trigger_source == "intraday_breakout":
+                if (row.kind != "bar" or row.event_time != event.occurred_at
+                    or row.payload.get("currency") != "USD" or row.payload.get("event_time_basis") != "completed_minute_end"
+                    or row.payload.get("price_usd") != event.model_dump(mode="json")["price_usd"]):
+                    raise ValueError("follow-up breakout disagrees with the archive")
             elif (row.kind != "bar" or row.record_id != "completed-daily-technical"
                   or row.payload.get("currency") != "USD" or row.payload.get("event_time_basis") != "daily_bar_label"
                   or row.payload.get("session_date") != event.occurred_at.astimezone(
@@ -446,13 +462,13 @@ def analyze_prepared_provider(
         raise ResearchFailure(ResearchFailureCode.RUNTIME_UNAVAILABLE) from exc
     with tracing_context(enabled=False):
         fingerprint = {
-            "analysis_mode": job.analysis_mode, "config": config, "decision_presentation": "ru-brief-v1",
+            "analysis_mode": job.analysis_mode, "config": config, "decision_presentation": "ru-brief-v2",
             "market_context": MARKET_CONTEXT_VERSION,
         }
         if job.strategy_profile is not None:
             fingerprint["strategy_profile"] = job.strategy_profile
         if job.strategy_profile == JUPITER_PORTFOLIO_PROFILE:
-            fingerprint["follow_up"] = "observation-v1" if job.follow_up_observation else "plan-v1"
+            fingerprint["follow_up"] = "observation-v1" if job.follow_up_observation else "model-hold-v3"
         if job.add_only_cash_reserve_bps is not None:
             fingerprint["add_only_cash_reserve_bps"] = job.add_only_cash_reserve_bps
         config_hash = hashlib.sha256(json.dumps(

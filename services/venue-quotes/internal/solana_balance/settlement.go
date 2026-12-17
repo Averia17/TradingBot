@@ -64,9 +64,9 @@ func validSettlementHash(value string) bool {
 
 func (expect SettlementExpectation) validXStockPair() bool {
 	if expect.InputMint == settlementNativeUSDC && expect.InputDecimals == 6 {
-		return xStockSymbol(expect.OutputMint) != "" && expect.OutputDecimals == xStockDecimals
+		return IsXStockMint(expect.OutputMint) && expect.OutputDecimals == xStockDecimals
 	}
-	return xStockSymbol(expect.InputMint) != "" && expect.InputDecimals == xStockDecimals &&
+	return IsXStockMint(expect.InputMint) && expect.InputDecimals == xStockDecimals &&
 		expect.OutputMint == settlementNativeUSDC && expect.OutputDecimals == 6
 }
 
@@ -412,7 +412,7 @@ func settlementATA(owner solana.PublicKey, account, mint, program string) (solan
 }
 
 func (expect SettlementExpectation) tokenProgram(mint string) string {
-	if expect.LoadedAddresses != nil && xStockSymbol(mint) != "" {
+	if expect.LoadedAddresses != nil && IsXStockMint(mint) {
 		return token2022Program
 	}
 	return tokenProgram

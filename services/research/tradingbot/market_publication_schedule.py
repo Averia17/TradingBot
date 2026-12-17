@@ -8,14 +8,20 @@ from pathlib import Path
 from threading import Thread
 
 from tradingbot.follow_up_capture import capture_server
-from tradingbot.publish_research_market import COMPOSE_WATCHLIST_ORIGIN, _read_collection_token
+from tradingbot.publish_research_market import (
+    COMPOSE_WATCHLIST_ORIGIN,
+    MarketCollectionUnavailable,
+    _read_collection,
+    _read_collection_token,
+)
 
 INTERVAL_SECONDS = 3600
 PUBLISH_OFFSET_SECONDS = 55 * 60
 CAPTURE_TIMEOUT_SECONDS = 900
+WATCHLIST_RETRY_SECONDS = 2
 
 
-def _publish(arguments: list[str]) -> bool:
+def _publish(arguments: list[str]) -> None:
     try:
         result = subprocess.run(
             [sys.executable, "-m", "tradingbot.publish_research_market", *arguments],
@@ -24,9 +30,8 @@ def _publish(arguments: list[str]) -> bool:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"Market publication failed ({type(exc).__name__})", file=sys.stderr)
-        return False
+        return
     print(f"Market publication exited with status {result.returncode}", file=sys.stderr)
-    return result.returncode == 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,17 +41,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sec-contact-file", type=Path)
     parser.add_argument("--follow-up-port", type=int)
     parser.add_argument("--follow-up-token-file", type=Path)
-    parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
     archive = args.archive_root.resolve()
     if bool(args.follow_up_port) != bool(args.follow_up_token_file):
         parser.error("--follow-up-port and --follow-up-token-file must be configured together")
-    if args.follow_up_port and args.once:
-        parser.error("--once cannot serve follow-up capture")
+    token = _read_collection_token(args.watchlist_token_file)
+    waiting = False
+    while True:
+        try:
+            _read_collection(COMPOSE_WATCHLIST_ORIGIN, token)
+            break
+        except MarketCollectionUnavailable as exc:
+            if not waiting:
+                print(f"Waiting for the market watchlist: {exc}", file=sys.stderr)
+                waiting = True
+            time.sleep(WATCHLIST_RETRY_SECONDS)
     if args.follow_up_port:
         server = capture_server(
             ("0.0.0.0", args.follow_up_port), archive,
-            _read_collection_token(args.watchlist_token_file), _read_collection_token(args.follow_up_token_file),
+            token, _read_collection_token(args.follow_up_token_file),
             args.sec_contact_file,
         )
         Thread(target=server.serve_forever, daemon=True).start()
@@ -62,9 +75,7 @@ def main(argv: list[str] | None = None) -> int:
         "--watchlist-token-file", str(args.watchlist_token_file), *disclosures,
     ]
     while True:
-        ok = _publish(collection)
-        if args.once:
-            return int(not ok)
+        _publish(collection)
         delay = (PUBLISH_OFFSET_SECONDS - time.time()) % INTERVAL_SECONDS
         time.sleep(delay or INTERVAL_SECONDS)
 

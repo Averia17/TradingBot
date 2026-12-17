@@ -34,7 +34,7 @@ services:
       POSTGRES_USER: research_control
       POSTGRES_HOST_AUTH_METHOD: trust
     healthcheck:
-      test: [CMD, pg_isready, -h, 127.0.0.1, -U, research_control, -d, tradingbot]
+      test: [CMD-SHELL, 'psql --no-password -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atqc "SELECT 1"']
       interval: 2s
       timeout: 3s
       retries: 20
@@ -48,11 +48,6 @@ services:
       POSTGRES_DB: accounts
       POSTGRES_USER: accounts
       POSTGRES_HOST_AUTH_METHOD: trust
-    healthcheck:
-      test: [CMD, pg_isready, -h, 127.0.0.1, -U, accounts, -d, accounts]
-      interval: 2s
-      timeout: 3s
-      retries: 20
     networks: [accounts-storage]
     volumes:
       - accounts-data:/var/lib/postgresql/data

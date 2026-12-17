@@ -77,6 +77,14 @@ type orderResponse struct {
 }
 
 func (client *Client) Quote(ctx context.Context, request quotes.Request) (quotes.Observation, error) {
+	return client.quote(ctx, request, false)
+}
+
+func (client *Client) QuoteJupiterZ(ctx context.Context, request quotes.Request) (quotes.Observation, error) {
+	return client.quote(ctx, request, true)
+}
+
+func (client *Client) quote(ctx context.Context, request quotes.Request, jupiterZOnly bool) (quotes.Observation, error) {
 	if err := request.Validate(); err != nil {
 		return quotes.Observation{}, err
 	}
@@ -85,10 +93,16 @@ func (client *Client) Quote(ctx context.Context, request quotes.Request) (quotes
 		"outputMint": {request.OutputMint},
 		"amount":     {request.InAmount},
 	}
+	if jupiterZOnly {
+		params.Set("excludeRouters", "metis,dflow,okx")
+	}
 	var order orderResponse
 	requestedAt, observedAt, err := client.fetchJSON(ctx, orderPath, params, &order)
 	if err != nil {
 		return quotes.Observation{}, err
+	}
+	if jupiterZOnly && order.Router != "jupiterz" {
+		return quotes.Observation{}, quotes.ErrUnavailable
 	}
 	return order.observation(request, requestedAt, observedAt)
 }
