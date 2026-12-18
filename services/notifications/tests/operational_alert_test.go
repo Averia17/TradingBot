@@ -46,6 +46,11 @@ func TestJupiterResearchBriefOpensPaperAndChart(t *testing.T) {
 		notifications.ConsumerOptions{JupiterReports: true, JupiterPrimary: true, HideJupiterBriefs: true})
 
 	produceJupiterResearchStarted(t, client)
+	started := reply(t, ctx, stub)
+	if !strings.HasPrefix(started.Text, "Начался анализ TradingAgents по портфелю Jupiter.") ||
+		!strings.Contains(started.Text, jobID) {
+		t.Fatalf("unexpected Jupiter start notification: %q", started.Text)
+	}
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte("jupiter-autotrade\nresearch_follow_ups\n"+jobID)))
 	payload := fmt.Appendf(nil, `{"schema_version":"1","source":"jupiter-autotrade","code":"research_follow_ups","reference":%q,"detail":"Краткий анализ TradingAgents\nСтарт — 19.10 20:07:03 UTC\n🟢 AAPL · BUY\nHOLD (1) — NVDA"}`, jobID)
 	record := &kgo.Record{Topic: topic, Key: []byte(key), Value: payload}
