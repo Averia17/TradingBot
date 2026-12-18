@@ -5,6 +5,68 @@ const RESPONSES = "https://api.openai.com/v1/responses";
 const AUTH_KEYS = "https://auth.openai.com/.well-known/jwks.json";
 const AUTH_REFRESH = "https://auth.openai.com/api/accounts/oauth/token";
 const MAX_REPLY_BYTES = 1024 * 1024;
+const MAX_ERROR_BYTES = 16 * 1024;
+const ERROR_CODES = new Set([
+    "content_policy_violation", "context_length_exceeded", "credit_balance_exhausted",
+    "insufficient_quota", "invalid_api_key", "invalid_json_schema", "invalid_request_error",
+    "invalid_type", "invalid_value", "missing_required_parameter", "model_not_found",
+    "organization_spend_limit_exceeded", "rate_limit_exceeded", "server_error", "slow_down",
+    "unknown_parameter", "unsupported_parameter", "unsupported_value",
+]);
+const ERROR_TYPES = new Set(["invalid_request_error", "rate_limit_error", "server_error"]);
+const ERROR_PARAMETERS = new Set([
+    "input", "instructions", "max_output_tokens", "model", "reasoning", "reasoning.effort",
+    "response_format", "response_format.json_schema", "service_tier", "store", "stream",
+    "temperature", "text", "text.format", "text.format.name", "text.format.schema",
+    "tools", "top_p",
+]);
+
+async function providerError(response) {
+    const details = {};
+    const id = response.headers.get("x-request-id") ?? "";
+    if (/^(?:req_[0-9a-f]{24,64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i.test(id)) {
+        details.request_id = id;
+    }
+    let reader;
+    try {
+        // Inspect only a bounded copy. The pinned client still receives its original response.
+        reader = response.clone().body?.getReader();
+        if (!reader) return details;
+        const bytes = new Uint8Array(MAX_ERROR_BYTES);
+        let length = 0;
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (length + value.byteLength > bytes.length) return details;
+            bytes.set(value, length);
+            length += value.byteLength;
+        }
+        const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
+        const error = data?.error ?? data?.detail ?? data;
+        if (ERROR_CODES.has(error?.code)) details.code = error.code;
+        if (ERROR_TYPES.has(error?.type)) details.type = error.type;
+        if (ERROR_PARAMETERS.has(error?.param)) details.parameter = error.param;
+        const message = typeof error === "string" ? error : error?.message;
+        if (!details.code && typeof message === "string") {
+            if (message.startsWith("Invalid schema for response_format ")) {
+                details.code = "invalid_json_schema";
+            }
+            const unsupported = /^Unsupported (parameter|value): ['"]([^'"]+)['"](?:[.:\s]|$)/.exec(message);
+            if (unsupported) {
+                details.code = unsupported[1] === "parameter" ? "unsupported_parameter" : "unsupported_value";
+                if (!details.parameter && unsupported[1] === "parameter" && ERROR_PARAMETERS.has(unsupported[2])) {
+                    details.parameter = unsupported[2];
+                }
+            }
+        }
+    } catch {
+        // Some gateways omit JSON; the HTTP status and any request ID still identify the failure.
+    } finally {
+        // Awaiting cancellation of a clone can wait for the other branch to be consumed.
+        if (reader) void reader.cancel().catch(() => {});
+    }
+    return details;
+}
 
 async function fetchSigningKeys(input, options) {
     // The public key endpoint can briefly refuse reads. Refresh tokens rotate and model requests may be billable.
@@ -34,17 +96,19 @@ await runBridge(async (request, callParent, source) => {
     let dispatchRequested = false;
     let dispatched = false;
     let modelStatus = null;
+    let modelError = null;
     let authFailure = null;
     let networkFailure = false;
     const fail = (code, status = null) => new BridgeFailure(code, dispatched, status);
+    const modelFailure = (code) => new BridgeFailure(code, dispatched, modelStatus, modelError);
     const streamFailure = (kind) => {
-        if (timeout.aborted) return fail("provider_timeout");
+        if (timeout.aborted && modelStatus === null) return fail("provider_timeout");
         if (authFailure) return fail(authFailure.code, authFailure.status);
-        if (modelStatus === 401 || modelStatus === 403) return fail("provider_auth_rejected", modelStatus);
-        if (kind === "context") return fail("provider_context_limit", modelStatus);
-        if (kind === "rate_limited" || modelStatus === 429) return fail("provider_rate_limit", modelStatus);
-        if (modelStatus === 404) return fail("provider_model_unavailable", modelStatus);
-        if (modelStatus !== null) return fail("provider_http_error", modelStatus);
+        if (modelStatus === 401 || modelStatus === 403) return modelFailure("provider_auth_rejected");
+        if (kind === "context") return modelFailure("provider_context_limit");
+        if (kind === "rate_limited" || modelStatus === 429) return modelFailure("provider_rate_limit");
+        if (modelStatus === 404) return modelFailure("provider_model_unavailable");
+        if (modelStatus !== null) return modelFailure("provider_http_error");
         if (networkFailure) return fail("provider_network_error");
         if (kind === "auth") {
             return fail(dispatched ? "provider_auth_rejected" : "chatgpt_sign_in_required");
@@ -79,8 +143,10 @@ await runBridge(async (request, callParent, source) => {
             throw error;
         }
         if (!response.ok && response.status >= 400 && response.status <= 599) {
-            if (modelRequest) modelStatus = response.status;
-            else authFailure = {
+            if (modelRequest) {
+                modelStatus = response.status;
+                modelError = await providerError(response);
+            } else authFailure = {
                 code: refresh && [400, 401, 403].includes(response.status)
                     ? "chatgpt_refresh_rejected" : "chatgpt_auth_unavailable",
                 status: response.status,

@@ -395,7 +395,8 @@ def test_provider_completion_http_success(control_server):
     ("denial", "strategy_profile", "adjusted_history"),
     [(None, None, False), (None, None, True), (None, "swing_3d_v1", False),
      (None, "swing_3d_early_entry_v1", False), ("auth_unavailable", None, False), ("permit", None, False),
-     ("budget", None, False), ("usage", None, False), ("synthetic", None, False)],
+     ("budget", None, False), ("usage", None, False), ("synthetic", None, False),
+     ("bad_request", None, False)],
 )
 def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_and_usage(
     tmp_path, monkeypatch, control_server, caplog, denial, strategy_profile, adjusted_history,
@@ -417,6 +418,7 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
     }
     events, results = [], []
     permit = None
+    failure_reports = []
 
     def observe_request(prompt):
         assert events == ["claim", "heartbeat", "authorize-call"]
@@ -453,6 +455,11 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
             assert instrument_risk == {"status": "adjusted_history_unavailable"}
             assert risk["benchmark"]["status"] == "adjusted_history_unavailable"
             assert risk["earnings_calendar"]["TSLA"] == {"status": "unavailable"}
+        if denial == "bad_request":
+            raise prepared_provider.WorkerDiagnostic(
+                "provider_http_error", True, 400,
+                provider_error={"code": "invalid_json_schema", "parameter": "text.format.schema"},
+            )
 
     class RussianBriefProvider(MockProvider):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
@@ -484,6 +491,7 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
                 "research_call_usage": True,
                 "research_job_schema_versions": ["0.3"],
                 "research_result_schema_versions": ["0.4"],
+                "research_attempt_reporting": denial == "bad_request",
             }
         payload = json.loads(body)
         route = endpoint.split("/")[-1]
@@ -497,9 +505,9 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
                 "worker_id": "provider-test", "claim_id": payload["claim_id"],
                 "identity_registry_sha256": registry["sha256"],
                 "analysis_mode": "prepared_provider",
-            }
+            } | ({"attempt_reporting": "v1"} if denial == "bad_request" else {})
             lease["claim_id"] = payload["claim_id"]
-            lease["attempt"] = claim_count + 1
+            lease["attempt"] = 5 if denial == "bad_request" else claim_count + 1
             return 200, lease | {"request": request}
         assert payload["lease_token"] == lease_token
         if route == "heartbeat":
@@ -509,19 +517,25 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
                 return 409, {}
             if denial == "budget":
                 return 422, {"error": "budget_exhausted"}
-            permit = {"job_id": request["job_id"], "attempt": 1, "call_id": payload["call_id"]}
+            permit = {"job_id": request["job_id"], "attempt": lease["attempt"], "call_id": payload["call_id"]}
             return 201, permit
         if route == "record-call":
             assert payload["call_usage_schema_version"] == "0.2"
             call = payload["call"]
             assert call["run_id"] == permit["call_id"]
-            assert (call["provider"], call["model"], call["role"], call["status"]) == (
-                "chatgpt", "gpt-5.4", "portfolio_allocator", "completed",
+            assert (call["provider"], call["model"], call["role"]) == (
+                "chatgpt", "gpt-5.4", "portfolio_allocator",
             )
-            assert (call["input_tokens"], call["output_tokens"]) == (80, 240)
+            if denial == "bad_request":
+                assert (call["status"], call["input_tokens"], call["output_tokens"]) == ("failed", None, None)
+            else:
+                assert (call["status"], call["input_tokens"], call["output_tokens"]) == ("completed", 80, 240)
             if denial == "usage":
                 return 409, {}
             return 201, permit | {"recorded_at": datetime.now(UTC).isoformat()}
+        if route == "fail-attempt":
+            failure_reports.append(payload)
+            return (503 if len(failure_reports) == 1 else 204), None
         assert route == "complete"
         result = {key: val for key, val in payload.items() if key not in {"worker_id", "lease_token"}}
         results.append(result)
@@ -545,6 +559,16 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
             identity_registry=registry, provider_config=CONFIG, poll_interval=0.001,
         )
     expected = ["claim", "heartbeat"]
+    if denial == "bad_request":
+        assert events == expected + ["authorize-call", "model", "record-call", "fail-attempt", "fail-attempt"]
+        assert failure_reports == [{
+            "worker_id": "provider-test", "lease_token": lease_token, "code": "provider_bad_request_invalid_json_schema",
+        }] * 2
+        assert "attempt=5" in caplog.text
+        assert "http_status=400 code=provider_bad_request_invalid_json_schema" in caplog.text
+        assert "provider_parameter=text.format.schema" in caplog.text
+        assert not alerts and not results
+        return
     if denial == "auth_unavailable":
         assert events == expected * 2
         assert not results
@@ -634,6 +658,11 @@ def test_opt_in_worker_publishes_real_model_boundary_only_after_durable_permit_a
         ("chatgpt", "refresh_network", False, False, False, "BUY"),
         ("chatgpt", "model_network", False, False, False, "BUY"),
         ("openai", "model_429", False, False, False, "BUY"),
+        ("chatgpt", "model_400_schema", False, False, True, "BUY"),
+        ("chatgpt", "model_400_unsupported_parameter", False, False, True, "BUY"),
+        ("openai", "model_400_non_json", False, False, False, "BUY"),
+        ("openai", "model_400_unknown", False, False, False, "BUY"),
+        ("chatgpt", "model_400_oversized", False, False, True, "BUY"),
         ("openai", "invalid_json", False, False, False, "BUY"),
         ("chatgpt", None, True, False, True, "BUY"),
         ("chatgpt", None, False, False, True, "HOLD"),
@@ -811,6 +840,21 @@ globalThis.fetch = async (input, init) => {{
     if (failure === "model_429") return Response.json({{
         error: {{ message: {json.dumps(credential)}, code: "rate_limit_exceeded" }},
     }}, {{ status: 429 }});
+    if (failure === "model_400_schema") return Response.json({{
+        error: {{ message: {json.dumps(credential)}, code: "invalid_json_schema",
+            type: "invalid_request_error", param: "text.format.schema" }},
+    }}, {{ status: 400, headers: {{ "x-request-id": "req_abcdef0123456789abcdef0123456789" }} }});
+    if (failure === "model_400_unknown") return Response.json({{
+        error: {{ message: {json.dumps(credential)}, code: {json.dumps(credential)},
+            type: {json.dumps(credential)}, param: "input.fixture_secret" }},
+    }}, {{ status: 400, headers: {{ "x-request-id": {json.dumps(credential)} }} }});
+    if (failure === "model_400_unsupported_parameter") return Response.json({{
+        detail: "Unsupported parameter: 'temperature'. " + {json.dumps(credential)},
+    }}, {{ status: 400 }});
+    if (failure === "model_400_non_json") return new Response({json.dumps(credential)}, {{ status: 400 }});
+    if (failure === "model_400_oversized") return Response.json({{
+        error: {{ message: "x".repeat(20000), code: "invalid_json_schema" }},
+    }}, {{ status: 400, headers: {{ "x-request-id": "req_abcdef0123456789abcdef0123456789" }} }});
     return new Response({json.dumps(sse)}, {{ headers: {{ "Content-Type": "text/event-stream" }} }});
 }};
 """.strip(), encoding="utf-8")
@@ -879,6 +923,11 @@ globalThis.fetch = async (input, init) => {{
             "refresh_network": ("chatgpt_auth_unavailable", None),
             "model_network": ("provider_network_error", None),
             "model_429": ("provider_rate_limit", 429),
+            "model_400_schema": ("provider_http_error", 400),
+            "model_400_unsupported_parameter": ("provider_http_error", 400),
+            "model_400_non_json": ("provider_http_error", 400),
+            "model_400_unknown": ("provider_http_error", 400),
+            "model_400_oversized": ("provider_http_error", 400),
             "invalid_json": ("provider_invalid_json", None),
             "null_forecast": ("provider_invalid_schema", None),
         }[failure]
@@ -889,6 +938,19 @@ globalThis.fetch = async (input, init) => {{
         assert isinstance(diagnostic, prepared_provider.WorkerDiagnostic)
         assert diagnostic.http_status == status
         assert diagnostic.model_dispatched == (not renew_before_dispatch)
+        if failure == "model_400_schema":
+            assert diagnostic.provider_error == {
+                "code": "invalid_json_schema", "type": "invalid_request_error",
+                "parameter": "text.format.schema", "request_id": "req_abcdef0123456789abcdef0123456789",
+            }
+        elif failure == "model_400_unsupported_parameter":
+            assert diagnostic.provider_error == {"code": "unsupported_parameter", "parameter": "temperature"}
+        elif failure in {"model_400_unknown", "model_400_non_json"}:
+            assert diagnostic.provider_error == {}
+        elif failure == "model_400_oversized":
+            assert diagnostic.provider_error == {"request_id": "req_abcdef0123456789abcdef0123456789"}
+        elif failure == "model_429":
+            assert diagnostic.provider_error == {"code": "rate_limit_exceeded"}
         if renew_before_dispatch:
             assert not events
             expected = ["keys"] * 3 if failure == "keys_403" else ["keys", "refresh"]

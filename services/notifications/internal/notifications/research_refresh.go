@@ -239,6 +239,9 @@ func (c *PortfolioCommands) sendRefreshJob(ctx context.Context, messageID int64,
 		if job.StopReason == "research_attempts_exhausted" {
 			message = "Анализ TradingAgents завершился ошибкой. Все попытки исчерпаны без подтверждённого результата."
 		}
+		if job.StopReason == "research_provider_bad_request" {
+			message = "Провайдер отклонил запрос TradingAgents (HTTP 400). Задание завершено."
+		}
 		return c.sendResearchProblem(ctx, messageID, message+"\nНайдите уведомление об ошибке по ID задания.\n\nЗадание — "+job.ID)
 	case "expired":
 		message := "Истёк срок выполнения анализа TradingAgents."

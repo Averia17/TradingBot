@@ -22,16 +22,18 @@ import (
 
 func TestPortfolioAutotradeUsesModelDecision(t *testing.T) {
 	for _, scenario := range []struct {
-		name string
-		nvda string
-		aapl string
-		want string
-		held string
+		name   string
+		nvda   string
+		aapl   string
+		want   string
+		held   string
+		manual bool
 	}{
-		{"model_buys_non_anchor_asset", "HOLD", "BUY", "pending", "0"},
-		{"model_keeps_cash", "HOLD", "HOLD", "hold", "0"},
-		{"multiple_orders_rejected", "BUY", "BUY", "research_unavailable", "0"},
-		{"model_schedules_held_position_review", "HOLD", "HOLD", "hold", "500"},
+		{"model_buys_non_anchor_asset", "HOLD", "BUY", "pending", "0", false},
+		{"model_buy_creates_manual_review", "HOLD", "BUY", "awaiting_approval", "0", true},
+		{"model_keeps_cash", "HOLD", "HOLD", "hold", "0", false},
+		{"multiple_orders_rejected", "BUY", "BUY", "research_unavailable", "0", false},
+		{"model_schedules_held_position_review", "HOLD", "HOLD", "hold", "500", false},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -68,9 +70,10 @@ func TestPortfolioAutotradeUsesModelDecision(t *testing.T) {
 			if wallet.NVDAx != 0 {
 				mark = "100"
 			}
+			snapshotAt := now.Add(-4 * time.Second)
 			job, err := jupiter_autotrade.BuildResearchJob(config, jupiter_autotrade.ResearchSnapshot{
-				Owner: wallet.Owner, SnapshotSHA256: wallet.SnapshotSHA256, Slot: slot, AsOf: now,
-				MarkObservedAt: now, USDC: wallet.USDC, USDCUSD: "1", MarkUSD: mark, NVDAx: wallet.NVDAx,
+				Owner: wallet.Owner, SnapshotSHA256: wallet.SnapshotSHA256, Slot: slot, AsOf: snapshotAt,
+				MarkObservedAt: snapshotAt, USDC: wallet.USDC, USDCUSD: "1", MarkUSD: mark, NVDAx: wallet.NVDAx,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -90,11 +93,25 @@ func TestPortfolioAutotradeUsesModelDecision(t *testing.T) {
 			}
 			t.Cleanup(journal.Close)
 			executor := &portfolioChoiceExecutor{}
+			var tradeExecutor jupiter_autotrade.TradeExecutor = executor
+			var control *jupiter_autotrade.Control
+			var manualExecutor *controlledExecutor
+			if scenario.manual {
+				control, err = journal.OpenControl(ctx, wallet.Owner, jupiter_autotrade.TradeMode{Manual: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, quote := controlQuote(wallet.Owner)
+				quote.AssetMint, quote.OutputMint = shadowAppleMint, shadowAppleMint
+				manualExecutor = &controlledExecutor{quote: quote}
+				tradeExecutor = manualExecutor
+			}
 			reads := 0
 			readWallet := func(context.Context) (jupiter_autotrade.Wallet, error) {
 				snapshot.ObservedAt = time.Now().UTC()
 				return jupiter_autotrade.PortfolioWallet(snapshot, mints)
 			}
+			var captured jupiter_autotrade.ResearchPoll
 			evaluate := func(ctx context.Context, _ time.Time, _ jupiter_autotrade.Wallet) (jupiter_autotrade.Signal, error) {
 				reads++
 				if err := source.Start(ctx, job); err != nil {
@@ -107,11 +124,17 @@ func TestPortfolioAutotradeUsesModelDecision(t *testing.T) {
 				if poll.Signal == nil {
 					return jupiter_autotrade.Signal{}, errors.New("missing signal")
 				}
+				captured = poll
 				return *poll.Signal, nil
 			}
-			runner, err := jupiter_autotrade.NewRunner(wallet.Owner, readWallet, evaluate, journal, executor)
+			runner, err := jupiter_autotrade.NewRunner(wallet.Owner, readWallet, evaluate, journal, tradeExecutor)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if control != nil {
+				if err := runner.EnableControl(control); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var settlement *jupiter_execution.Postgres
 			if wallet.NVDAx > 0 {
@@ -134,6 +157,9 @@ func TestPortfolioAutotradeUsesModelDecision(t *testing.T) {
 			if !pending && executor.trade.AssetMint != "" {
 				t.Fatalf("unexpected order: %+v", executor.trade)
 			}
+			if scenario.manual {
+				assertModelBuyWaitingForConfirmation(t, ctx, control, manualExecutor, journal, job, captured, status, now.Add(-2*time.Second))
+			}
 			if settlement != nil {
 				restarted, err := jupiter_autotrade.NewRunner(wallet.Owner, readWallet, evaluate, journal, executor)
 				if err != nil {
@@ -146,6 +172,68 @@ func TestPortfolioAutotradeUsesModelDecision(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func assertModelBuyWaitingForConfirmation(t *testing.T, ctx context.Context, control *jupiter_autotrade.Control,
+	executor *controlledExecutor, journal *jupiter_autotrade.Postgres, job jupiter_autotrade.ResearchJob,
+	result jupiter_autotrade.ResearchPoll, status string, startedAt time.Time) {
+	t.Helper()
+	token := strings.Repeat("a", 64)
+	handler, err := jupiter_autotrade.NewControlHandler(control, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+jupiter_autotrade.ControlPath+"reviews", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	response, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var wire struct {
+		Review *jupiter_autotrade.ReviewNotice `json:"review"`
+	}
+	if response.StatusCode != http.StatusOK || json.NewDecoder(response.Body).Decode(&wire) != nil ||
+		wire.Review == nil || wire.Review.Symbol != "AAPLx" || wire.Review.InAmount != result.Signal.RawAmount ||
+		wire.Review.InAmount != "12345678" || wire.Review.OutAmount == "" || executor.staged != 1 || executor.sent != 0 {
+		t.Fatalf("missing exact owner confirmation for the model's BUY: %+v, executor %+v", wire.Review, executor)
+	}
+	if err := journal.ScheduleResearchFollowUps(ctx, job, result, jupiter_autotrade.ResearchNoticeOptions{TradeStatus: status}); err != nil {
+		t.Fatal(err)
+	}
+	briefs := make(chan string, 1)
+	worker, cancel := context.WithTimeout(ctx, 10*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		done <- journal.RunResearchFollowUps(worker, nil, nil, func(_ context.Context, id, text string) error {
+			if id != job.ID {
+				t.Errorf("notice came from a different job: %s", id)
+			}
+			briefs <- text
+			return nil
+		})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+	select {
+	case brief := <-briefs:
+		if !strings.Contains(brief, "🟢 AAPL · BUY\nЖдёт подтверждения · 12.345678 USDC") ||
+			!strings.Contains(brief, "Старт — "+startedAt.UTC().Format("02.01 15:04:05")+" UTC") ||
+			!strings.Contains(brief, "Горизонт — 20–96 ч") {
+			t.Fatalf("summary disagrees with the owner's card: %q", brief)
+		}
+	case <-worker.Done():
+		t.Fatal("summary of the staged BUY was not published")
 	}
 }
 
@@ -243,9 +331,11 @@ func portfolioChoiceAPIWithModel(t *testing.T, job jupiter_autotrade.ResearchJob
 			fallthrough
 		case "/v1/research/jobs/" + job.ID:
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"job_id": job.ID, "status": "completed", "created_at": now, "request": job.Request,
+				"job_id": job.ID, "status": "completed", "created_at": job.Request.Portfolio.AsOf, "request": job.Request,
 			})
 		case "/v1/research/jobs/" + job.ID + "/result":
+			startedAt := job.Request.Portfolio.AsOf.Add(now.Sub(job.Request.Portfolio.AsOf) / 2)
+			w.Header().Set("X-TradingBot-Research-Started-At", startedAt.UTC().Format(time.RFC3339Nano))
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"job_id": job.ID, "status": "completed", "attempt": 1, "completed_at": now,
 				"result": map[string]any{

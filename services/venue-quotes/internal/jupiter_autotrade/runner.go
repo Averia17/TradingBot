@@ -326,6 +326,8 @@ func rejectionCode(err error) string {
 		return "signing_budget_exhausted"
 	case errors.Is(err, jupiter_verify.ErrExecutionFeeLimit):
 		return "execution_fee_limit"
+	case errors.Is(err, jupiter_verify.ErrXStockMintStateChanged):
+		return "mint_state_changed"
 	case errors.Is(err, ErrExecutionCostLimit):
 		return "execution_cost_limit"
 	case errors.Is(err, ErrExecutionCostUnavailable):

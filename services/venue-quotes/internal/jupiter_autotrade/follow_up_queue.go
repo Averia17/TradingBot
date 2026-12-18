@@ -13,6 +13,7 @@ import (
 	"github.com/goware/pgqueue"
 	"github.com/jackc/pgx/v5"
 
+	"tradingbot/venue-quotes/internal/quotes"
 	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
@@ -67,9 +68,14 @@ var researchNoticeJob = pgqueue.JobSpec[researchNotice]{
 	HashFn: func(n researchNotice) *string { return &n.JobID },
 }
 
-// ScheduleResearchFollowUps commits the queue entries and their notification
-// together. Only the regular portfolio result can create a follow-up.
-func (store *Postgres) ScheduleResearchFollowUps(ctx context.Context, job ResearchJob, result ResearchPoll, watchEarly ...bool) error {
+type ResearchNoticeOptions struct {
+	WatchEarly  bool
+	TradeStatus string
+}
+
+// ScheduleResearchFollowUps commits the checks and the recap of the same
+// portfolio result, including whether the scheduler staged its proposal.
+func (store *Postgres) ScheduleResearchFollowUps(ctx context.Context, job ResearchJob, result ResearchPoll, options ResearchNoticeOptions) error {
 	if job.Request.StrategyProfile != portfolioStrategy || job.Request.FollowUpObservation != nil ||
 		result.Status != "completed" || result.CompletedAt.IsZero() {
 		return nil
@@ -82,7 +88,7 @@ func (store *Postgres) ScheduleResearchFollowUps(ctx context.Context, job Resear
 		return err
 	}
 	defer rollbackFollowUp(tx, ctx)
-	early := len(watchEarly) != 0 && watchEarly[0] && job.NVDAx == 0 && result.Action == "HOLD"
+	early := options.WatchEarly && job.NVDAx == 0 && result.Action == "HOLD"
 	var queued, outsideWindow, watched []string
 	for _, decision := range result.Decisions {
 		plan := decision.FollowUp
@@ -118,7 +124,8 @@ func (store *Postgres) ScheduleResearchFollowUps(ctx context.Context, job Resear
 			break
 		}
 	}
-	notice := researchNotice{job.ID, formatResearchNotice(result, queued, outsideWindow, watched, expires)}
+	available, _ := solana_balance.UnreservedAmount(job.USDC, job.ReservedUSDC)
+	notice := researchNotice{job.ID, formatResearchNotice(job, result, queued, outsideWindow, watched, expires, available, options.TradeStatus)}
 	if _, err := pgqueue.EnqueueTx(ctx, store.queue, tx, researchNoticeJob, notice, pgqueue.WithIgnoreDuplicates()); err != nil {
 		return err
 	}
@@ -166,78 +173,164 @@ var noticeActionPresentation = map[string]struct {
 	"HOLD": {2, ""},
 }
 
-func formatResearchNotice(result ResearchPoll, queued, outsideWindow, watched []string, expires time.Time) string {
-	footer := "\n\nДополнительных проверок в этом окне нет."
+func formatResearchNotice(job ResearchJob, result ResearchPoll, queued, outsideWindow, watched []string, expires time.Time, available uint64, status string) string {
+	const maxDetailBytes = 3500
+	const noticeTime = "02.01 15:04:05 UTC"
+	var footer string
+	if len(queued) == 0 && len(watched) == 0 {
+		footer = "\nДополнительных проверок в этом окне нет."
+	}
 	if len(queued) != 0 {
-		footer = "\n\nПоставлены задачи дополнительной проверки — " + strings.Join(queued, ", ")
+		footer = "\nПоставлены задачи дополнительной проверки — " + researchNoticeSymbols(queued, 180)
 	}
 	if len(outsideWindow) != 0 {
-		footer += "\nЗа пределами окна проверки — " + strings.Join(outsideWindow, ", ")
+		footer += "\nЗа пределами окна проверки — " + researchNoticeSymbols(outsideWindow, 180)
 	}
 	if len(watched) != 0 {
-		footer += "\nМинутное наблюдение HOLD — " + strings.Join(watched, ", ")
+		footer += "\nМинутное наблюдение HOLD — " + researchNoticeSymbols(watched, 180)
 	}
-	if result.Action == "HOLD" {
-		footer = "\n\nПо этому анализу заявок нет." + footer
-	}
-	// The operations outbox accepts at most 3500 bytes of detail.
-	bodyLimit := 3500 - len(footer)
+	footer = "\n" + footer
+	bodyLimit := maxDetailBytes - len(footer)
 	var brief strings.Builder
-	brief.WriteString("Краткий анализ\n")
-	var candidates []ResearchDecision
-	for _, decision := range result.Decisions {
-		if decision.HoldWatch != nil {
-			candidates = append(candidates, decision)
-		}
+	fmt.Fprintf(&brief, "Краткий анализ\n\nПортфель Jupiter · бумаг в анализе %d", len(result.Decisions))
+	if !result.StartedAt.IsZero() {
+		fmt.Fprintf(&brief, "\nСтарт — %s", result.StartedAt.UTC().Format(noticeTime))
 	}
-	slices.SortFunc(candidates, func(a, b ResearchDecision) int { return a.HoldWatch.Rank - b.HoldWatch.Rank })
-	var ranking strings.Builder
-	if len(candidates) != 0 {
-		ranking.WriteString("\n\nКандидаты TradingAgents при HOLD")
-		for _, candidate := range candidates {
-			watch := candidate.HoldWatch
-			deadline := earlierResearchTime(expires, result.CompletedAt.Add(time.Duration(watch.ExpiresAfterSeconds)*time.Second))
-			fmt.Fprintf(&ranking, "\n%d. %s · до %s UTC", watch.Rank, candidate.Symbol, deadline.UTC().Format("15:04"))
-			switch {
-			case candidate.RouteUnavailable:
-				ranking.WriteString(" · нет маршрута Jupiter")
-			case slices.Contains(watched, candidate.Symbol):
-				ranking.WriteString(" · проверка по минуткам")
-			}
-			ranking.WriteString("\n   Подтверждение — " + followUpText(safeResearchSummary(watch.Confirmation), 144))
-			if len(candidate.Invalidation) != 0 {
-				condition := safeResearchSummary(candidate.Invalidation[0])
-				ranking.WriteString("\n   Отмена идеи — " + followUpText(condition, 105))
-			}
-		}
-	}
+	fmt.Fprintf(&brief, "\nЗавершён — %s", result.CompletedAt.UTC().Format(noticeTime))
+	fmt.Fprintf(&brief, "\nСнимок — %s · Свободно — %s USDC", job.Request.Portfolio.AsOf.UTC().Format(noticeTime), settlementDecimal(available, 6))
+
 	decisions := slices.Clone(result.Decisions)
 	slices.SortStableFunc(decisions, func(a, b ResearchDecision) int {
 		return noticeActionPresentation[a.Action].priority - noticeActionPresentation[b.Action].priority
 	})
+	var holds []string
+	var candidates []ResearchDecision
 	for _, decision := range decisions {
-		summary := safeResearchSummary(decision.Summary)
-		line := fmt.Sprintf("\n%s%s · %s", noticeActionPresentation[decision.Action].marker, decision.Symbol, decision.Action)
-		if decision.RouteUnavailable && decision.Action != "HOLD" {
-			line += " · заявка не создана: нет разрешённого маршрута Jupiter"
+		if decision.HoldWatch != nil {
+			candidates = append(candidates, decision)
 		}
-		if summary != "" {
-			if decision.Action == "HOLD" {
-				if len(decisions) <= 12 {
-					line += " — " + followUpText(summary, 145)
-				}
-			} else {
-				line += "\n" + followUpText(summary, 280) + "\n"
-			}
+		if decision.Action == "HOLD" {
+			holds = append(holds, decision.Symbol)
+			continue
 		}
-		if brief.Len()+len(line)+ranking.Len() > bodyLimit {
+		var line strings.Builder
+		fmt.Fprintf(&line, "\n\n%s%s · %s\n%s", noticeActionPresentation[decision.Action].marker,
+			decision.Symbol, decision.Action, researchTradeNote(decision, result.Signal, status))
+		if decision.NotionalUSD != "" {
+			fmt.Fprintf(&line, "\nРазмер по анализу — %s USD", decision.NotionalUSD)
+		}
+		if decision.MinHours > 0 {
+			fmt.Fprintf(&line, "\nГоризонт — %d–%d ч", decision.MinHours, decision.MaxHours)
+		}
+		if summary := safeResearchSummary(decision.Summary); summary != "" {
+			line.WriteString("\nПричина — " + researchNoticeText(summary, 340))
+		}
+		if len(decision.Invalidation) != 0 {
+			line.WriteString("\nОтмена идеи — " + researchNoticeText(safeResearchSummary(decision.Invalidation[0]), 190))
+		}
+		if brief.Len()+line.Len() <= bodyLimit {
+			brief.WriteString(line.String())
+		}
+	}
+	if result.Action == "HOLD" {
+		brief.WriteString("\n\nПо этому анализу заявок нет.")
+	}
+	slices.SortFunc(candidates, func(a, b ResearchDecision) int { return a.HoldWatch.Rank - b.HoldWatch.Rank })
+	const rankingTitle = "\n\nКандидаты TradingAgents при HOLD"
+	for i, candidate := range candidates {
+		var entry strings.Builder
+		if i == 0 {
+			entry.WriteString(rankingTitle)
+		}
+		watch := candidate.HoldWatch
+		deadline := earlierResearchTime(expires, result.CompletedAt.Add(time.Duration(watch.ExpiresAfterSeconds)*time.Second))
+		fmt.Fprintf(&entry, "\n%d. %s · до %s UTC", watch.Rank, candidate.Symbol, deadline.UTC().Format("02.01 15:04"))
+		switch {
+		case candidate.RouteUnavailable:
+			entry.WriteString(" · нет маршрута Jupiter")
+		case slices.Contains(watched, candidate.Symbol):
+			entry.WriteString(" · проверка по минуткам")
+		}
+		entry.WriteString("\n   Подтверждение — " + researchNoticeText(safeResearchSummary(watch.Confirmation), 210))
+		if len(candidate.Invalidation) != 0 {
+			entry.WriteString("\n   Отмена идеи — " + researchNoticeText(safeResearchSummary(candidate.Invalidation[0]), 140))
+		}
+		// Reserve room for the HOLD count and an abbreviated ticker list.
+		if brief.Len()+entry.Len() > bodyLimit-95 {
+			fmt.Fprintf(&brief, "\nЕщё кандидатов — %d", len(candidates)-i)
 			break
 		}
-		brief.WriteString(line)
+		brief.WriteString(entry.String())
 	}
-	brief.WriteString(ranking.String())
+	if len(holds) != 0 {
+		label := fmt.Sprintf("\n\nHOLD (%d) — ", len(holds))
+		brief.WriteString(label + researchNoticeSymbols(holds, min(500, bodyLimit-brief.Len()-len(label))))
+	}
 	brief.WriteString(footer)
 	return brief.String()
+}
+
+func researchNoticeText(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	short := strings.TrimSuffix(followUpText(value, limit), "…")
+	if split := strings.LastIndexByte(short, ' '); split >= len(short)*3/4 {
+		short = short[:split]
+	}
+	return strings.TrimRight(short, " ,.;:") + "…"
+}
+
+func researchNoticeSymbols(symbols []string, limit int) string {
+	list := strings.Join(symbols, ", ")
+	if len(list) <= limit {
+		return list
+	}
+	size := 0
+	for i, symbol := range symbols {
+		if i != 0 {
+			size += 2
+		}
+		size += len(symbol)
+		if size+len(fmt.Sprintf(" · ещё %d", len(symbols)-i-1)) > limit {
+			if i == 0 {
+				return "…"
+			}
+			return strings.Join(symbols[:i], ", ") + fmt.Sprintf(" · ещё %d", len(symbols)-i)
+		}
+	}
+	return list
+}
+
+func researchTradeNote(decision ResearchDecision, signal *Signal, status string) string {
+	if decision.RouteUnavailable {
+		return "Заявка не создана · нет разрешённого маршрута Jupiter"
+	}
+	if signal == nil || signal.ID != decision.ID {
+		return "Заявка не создана"
+	}
+	switch status {
+	case "awaiting_approval":
+		note := "Ждёт подтверждения"
+		if amount, ok := quotes.PositiveAmount(signal.RawAmount); ok && (signal.Side == "BUY" || signal.Side == "ADD") {
+			note += " · " + settlementDecimal(amount, 6) + " USDC"
+		}
+		return note
+	case "settled":
+		return "Исполнено"
+	case "pending", "already_claimed":
+		return "Ожидается сверка исполнения"
+	case "wallet_changed":
+		return "Заявка не создана · кошелёк или актуальность решения изменились"
+	case "candidate_rejected", "research_rejected":
+		return "Заявка отклонена проверкой"
+	case "review_unconfirmed":
+		return "Создание заявки не подтверждено"
+	case "review_unavailable", "mode_changed":
+		return "Заявка недоступна · проверьте режим торговли и открытое предложение"
+	default:
+		return "Заявка не создана"
+	}
 }
 
 type followUpHandler struct {

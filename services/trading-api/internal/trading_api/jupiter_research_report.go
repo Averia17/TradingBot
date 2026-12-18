@@ -17,6 +17,7 @@ const JupiterResearchReportPath = "/v1/research/jupiter-reports/"
 type jupiterResearchReportStore interface {
 	Get(context.Context, string) (jobs.Job, error)
 	GetResult(context.Context, string) (jobs.Result, error)
+	PreviousJupiterPortfolioResearch(context.Context, string, string) (*jobs.CompletedResearch, error)
 }
 
 // NewJupiterResearchReportHandler exposes archived Jupiter research to the report reader.
@@ -75,7 +76,11 @@ func serveJupiterResearchReport(ctx context.Context, w http.ResponseWriter, id, 
 	if err != nil {
 		return err
 	}
-	report, err := renderResearchJobReport(job, request, result, time.Time{}, "Снимок портфеля Jupiter", "", views)
+	if views.details {
+		previous, err := store.PreviousJupiterPortfolioResearch(ctx, registry, id)
+		views.usePrevious(id, previous, err)
+	}
+	report, err := renderResearchJobReport(job, request, result, time.Time{}, "Снимок портфеля Jupiter", "", views, true)
 	if err != nil {
 		return err
 	}

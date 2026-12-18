@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -74,6 +75,7 @@ func TestOrcaWhirlpoolEmptyTickMustBelongToSwapSequence(t *testing.T) {
 type orcaSigningFixture struct {
 	pool solana_balance.OrcaWhirlpool
 	alt  solana.PublicKeySlice
+	mint *solana_balance.Client
 }
 
 func (fixture orcaSigningFixture) ResolveLookupTables(_ context.Context, message solana.Message) (solana_balance.LookupTableResolution, error) {
@@ -95,9 +97,13 @@ func (fixture orcaSigningFixture) OrcaWhirlpool(_ context.Context, pool, mint st
 	return fixture.pool, nil
 }
 
-func (orcaSigningFixture) XStockTransferPolicy(context.Context, string) (solana_balance.XStockTransferPolicy, error) {
+func (fixture orcaSigningFixture) XStockTransferPolicy(ctx context.Context, mint string) (solana_balance.XStockTransferPolicy, error) {
+	if fixture.mint != nil {
+		return fixture.mint.XStockTransferPolicy(ctx, mint)
+	}
 	return solana_balance.XStockTransferPolicy{MintDataSHA256: strings.Repeat("1", 64),
-		Permissions: solana_balance.XStockMintPermissions{DefaultAccountState: "initialized"}}, nil
+		TransferConfigHash: strings.Repeat("2", 64),
+		Permissions:        solana_balance.XStockMintPermissions{DefaultAccountState: "initialized"}}, nil
 }
 
 func (orcaSigningFixture) FeeForMessage(context.Context, string) (uint64, error) { return 5000, nil }
@@ -134,6 +140,95 @@ func TestOrcaWhirlpoolSigningExactRoute(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestXStockBuySigningAfterMintSupplyChange(t *testing.T) {
+	prepared, fixture := orcaPreparedFixture(t, "BUY", 0, false)
+	readMint := func(data []byte) *solana_balance.Client {
+		t.Helper()
+		rpc := mockRPC(t, func(_ *http.Request, method string, params []json.RawMessage) string {
+			if method != "getAccountInfo" || len(params) != 2 || string(params[0]) != fmt.Sprintf("%q", orcaFixtureMint) {
+				t.Errorf("unexpected mint read: %s %s", method, params)
+				return ""
+			}
+			return fmt.Sprintf(`{"context":{"slot":40},"value":{"data":[%q,"base64"],"owner":%q,"lamports":1,"executable":false}}`,
+				base64.StdEncoding.EncodeToString(data), token2022)
+		})
+		client, err := solana_balance.New(rpc.URL, fixtureOwner, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.CloseIdleConnections)
+		return client
+	}
+	initial := orcaXStockMintData(1_000_000, 1, false)
+	fixture.mint = readMint(initial)
+	draft, err := jupiter_verify.InspectXStockBuildRoute(t.Context(), fixture, prepared,
+		jupiter.BuildRoute{Pool: (solana.PublicKey{61}).String(), Venue: jupiter.OrcaWhirlpoolVenue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft.ExpiresAt = time.Now().Add(time.Minute)
+	fixture.mint = readMint(orcaXStockMintData(2_000_000, 1, false))
+	if _, err := jupiter_verify.VerifyForSigning(t.Context(), fixture, prepared, draft); err != nil {
+		t.Fatalf("supply change blocked BUY: %v", err)
+	}
+	for _, changed := range [][]byte{
+		orcaXStockMintData(2_000_000, 2, false),
+		orcaXStockMintData(2_000_000, 1, true),
+	} {
+		fixture.mint = readMint(changed)
+		if _, err := jupiter_verify.VerifyForSigning(t.Context(), fixture, prepared, draft); !errors.Is(err, jupiter_verify.ErrXStockMintStateChanged) {
+			t.Fatalf("changed mint configuration should stop BUY: %v", err)
+		}
+	}
+	originalHash := sha256.Sum256(initial)
+	draft.NVDAxCLMM.MintDataHashMode = ""
+	draft.NVDAxCLMM.MintDataSHA256 = fmt.Sprintf("%x", originalHash)
+	fixture.mint = readMint(initial)
+	if _, err := jupiter_verify.VerifyForSigning(t.Context(), fixture, prepared, draft); err != nil {
+		t.Fatalf("legacy profile should still verify matching mint bytes: %v", err)
+	}
+	fixture.mint = readMint(orcaXStockMintData(2_000_000, 1, false))
+	if _, err := jupiter_verify.VerifyForSigning(t.Context(), fixture, prepared, draft); !errors.Is(err, jupiter_verify.ErrXStockMintStateChanged) {
+		t.Fatalf("legacy profile must reject changed bytes: %v", err)
+	}
+}
+
+func orcaXStockMintData(supply uint64, scale float64, paused bool) []byte {
+	raw := make([]byte, 166)
+	binary.LittleEndian.PutUint64(raw[36:44], supply)
+	raw[44], raw[45], raw[165] = 8, 1, 1
+	extension := func(id uint16, value []byte) {
+		raw = binary.LittleEndian.AppendUint16(raw, id)
+		raw = binary.LittleEndian.AppendUint16(raw, uint16(len(value)))
+		raw = append(raw, value...)
+	}
+	mint := key(orcaFixtureMint)
+	pointer := make([]byte, 64)
+	copy(pointer[32:], mint[:])
+	metadata := append([]byte{}, pointer...)
+	for _, value := range []string{"Fixture", solana_balance.XStockSymbol(orcaFixtureMint), ""} {
+		metadata = binary.LittleEndian.AppendUint32(metadata, uint32(len(value)))
+		metadata = append(metadata, value...)
+	}
+	metadata = binary.LittleEndian.AppendUint32(metadata, 0)
+	scaled := make([]byte, 56)
+	binary.LittleEndian.PutUint64(scaled[32:], math.Float64bits(scale))
+	binary.LittleEndian.PutUint64(scaled[48:], math.Float64bits(scale))
+	pause := make([]byte, 33)
+	if paused {
+		pause[32] = 1
+	}
+	extension(4, make([]byte, 65))
+	extension(6, []byte{1})
+	extension(12, make([]byte, 32))
+	extension(14, make([]byte, 64))
+	extension(18, pointer)
+	extension(19, metadata)
+	extension(25, scaled)
+	extension(26, pause)
+	return raw
 }
 
 func orcaPreparedFixture(t *testing.T, side string, direction byte, wrongVault bool) (jupiter.PreparedSwap, orcaSigningFixture) {

@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	policyPathEnv      = "TRADINGBOT_JUPITER_OWNER_POLICY_PATH"
+	PolicyPathEnv      = "TRADINGBOT_JUPITER_OWNER_POLICY_PATH"
 	policySignatureEnv = "TRADINGBOT_JUPITER_OWNER_POLICY_SIGNATURE_B64"
 	policyPublicKeyEnv = "TRADINGBOT_JUPITER_OWNER_POLICY_PUBLIC_KEY"
 	reservationURLEnv  = "TRADINGBOT_JUPITER_RESERVATION_URL"
@@ -99,7 +99,7 @@ func ReadOwnerPolicy(getenv func(string) string) (jupiter_signing.OwnerPolicy, e
 	if err != nil {
 		return jupiter_signing.OwnerPolicy{}, errors.New("missing or invalid owner policy public key")
 	}
-	path := getenv(policyPathEnv)
+	path := getenv(PolicyPathEnv)
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxPolicySize {
 		return jupiter_signing.OwnerPolicy{}, errors.New("missing or invalid owner policy file")

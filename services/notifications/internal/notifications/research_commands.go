@@ -340,12 +340,19 @@ func (c *PortfolioCommands) sendResearchPage(ctx context.Context, messageID int6
 		rows = append(rows, nav)
 	}
 	heading := "Сохранённый отчёт TradingAgents"
-	if _, ok := jupiterResearchJobID(report.key); ok {
+	_, jupiter := jupiterResearchJobID(report.key)
+	if jupiter {
 		heading = "Сохранённый анализ TradingAgents · Jupiter"
 	} else if researchUUID.MatchString(report.key) {
 		heading = "Анализ TradingAgents завершён\nРекомендации PAPER. По этому отчёту заявки не создаются."
 	} else {
+		if c.jupiterPrimary {
+			heading += " · PAPER"
+		}
 		rows = append(rows, []telegramButton{{Text: "Обновить отчёт", CallbackData: researchOpenCallback}})
+	}
+	if c.jupiterPrimary && !jupiter && content.Title == researchBriefTitle {
+		content.Text = strings.NewReplacer("🟢 ", "", "🔴 ", "").Replace(content.Text)
 	}
 	text := fmt.Sprintf("%s\nПоследний портфельный снимок: %s\nСтраница %d из %d\n\n%s\n\n%s",
 		heading, timestamp(report.asOf), page+1, len(report.pages), content.Title, content.Text)

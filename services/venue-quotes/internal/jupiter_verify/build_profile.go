@@ -10,6 +10,7 @@ import (
 
 	"tradingbot/venue-quotes/internal/jupiter"
 	"tradingbot/venue-quotes/internal/quotes"
+	"tradingbot/venue-quotes/internal/solana_balance"
 )
 
 // InspectXStockBuildRoute verifies a current unsigned Build for the selected
@@ -52,7 +53,8 @@ func InspectXStockBuildRoute(ctx context.Context, chain xStockSigningChain, prep
 		InstructionAccounts:      slices.Clone(message.Instructions[2].Accounts), ExecutionTransport: jupiter.SolanaRPCTransport,
 		ExpiresAt: time.Now().UTC().Add(time.Minute),
 		NVDAxCLMM: &NVDAxCLMMProfile{
-			RouteInstructionFormat: NVDAxRouteV2Format, MessageLayoutSHA256: layout, MintDataSHA256: mint.MintDataSHA256,
+			RouteInstructionFormat: NVDAxRouteV2Format, MessageLayoutSHA256: layout,
+			MintDataSHA256: mint.TransferConfigHash, MintDataHashMode: solana_balance.XStockTransferConfigV1,
 			Pool: route.Pool, Venue: route.Venue,
 			ComputeBudgetCaps: ComputeBudgetCaps{
 				MaximumUnits: budget.Units, MaximumMicroLamportsPerUnit: budget.MicroLamportsPerUnit,

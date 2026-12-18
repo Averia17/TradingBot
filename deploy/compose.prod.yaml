@@ -51,9 +51,10 @@ services:
     networks: [jobs-store]
 
   trading-api:
-    image: tradingbot-prod/trading-api:local
+    image: ${TRADINGBOT_PROD_TRADING_API_IMAGE:-tradingbot-prod/trading-api:local}
     build:
       context: ../services/trading-api
+      target: trading-api-prod
       args: *go-args
     command: [--listen, '0.0.0.0:8080']
     environment:
@@ -167,7 +168,7 @@ services:
     networks: [reservation-store, submission-store]
 
   jupiter-reservation-bridge:
-    image: tradingbot-prod/jupiter-reservation-bridge:local
+    image: ${TRADINGBOT_PROD_JUPITER_RESERVATION_BRIDGE_IMAGE:-tradingbot-prod/jupiter-reservation-bridge:local}
     build:
       context: ../services/venue-quotes
       target: jupiter-reservation-bridge

@@ -128,6 +128,8 @@ var ResearchProviderJob = compile(researchJobSchema, "#/$defs/ProviderJobRequest
 	schemaResource{"https://tradingbot.local/portfolio.schema.json", portfolioSchema})
 var ResearchIdentityJobs = compile(researchJobSchema, "#/$defs/IdentityJobs",
 	schemaResource{"https://tradingbot.local/portfolio.schema.json", portfolioSchema})
+var ResearchAttemptFailureRequest = compile(researchJobSchema, "#/$defs/FailAttemptRequest",
+	schemaResource{"https://tradingbot.local/portfolio.schema.json", portfolioSchema})
 
 var PaperAccountCreate = compile(paperSchema, "#/$defs/CreateAccount")
 var PaperReserve = compile(paperSchema, "#/$defs/Reserve")

@@ -43,17 +43,21 @@ func TestJupiterResearchBriefOpensPaperAndChart(t *testing.T) {
 	}
 	ctx := runCommands(t, commands)
 	startConsumerWithDatabase(t, ctx, brokers, topic, group, bot, notificationTestDatabase(t, ctx),
-		notifications.ConsumerOptions{JupiterReports: true})
+		notifications.ConsumerOptions{JupiterReports: true, JupiterPrimary: true, HideJupiterBriefs: true})
 
+	produceJupiterResearchStarted(t, client)
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte("jupiter-autotrade\nresearch_follow_ups\n"+jobID)))
-	payload := fmt.Appendf(nil, `{"schema_version":"1","source":"jupiter-autotrade","code":"research_follow_ups","reference":%q,"detail":"Краткий анализ TradingAgents\nNVDA · HOLD"}`, jobID)
+	payload := fmt.Appendf(nil, `{"schema_version":"1","source":"jupiter-autotrade","code":"research_follow_ups","reference":%q,"detail":"Краткий анализ TradingAgents\nСтарт — 19.10 20:07:03 UTC\n🟢 AAPL · BUY\nHOLD (1) — NVDA"}`, jobID)
 	record := &kgo.Record{Topic: topic, Key: []byte(key), Value: payload}
 	if err := client.ProduceSync(ctx, record).FirstErr(); err != nil {
 		t.Fatal(err)
 	}
 	brief := reply(t, ctx, stub)
-	details := findButton(t, brief, "Детали по бумаге")
-	if !strings.Contains(brief.Text, "NVDA · HOLD") {
+	details := findButton(t, brief, "По бумаге")
+	_ = findButton(t, brief, "Что изменилось")
+	_ = findButton(t, brief, "Полный отчёт")
+	_ = findButton(t, brief, "В меню")
+	if !strings.Contains(brief.Text, "Старт — 19.10 20:07:03 UTC") || !strings.Contains(brief.Text, "🟢 AAPL · BUY") {
 		t.Fatalf("unexpected Jupiter brief %q", brief.Text)
 	}
 	stub.click(1, ownerID, details)
@@ -87,6 +91,7 @@ func TestOperationalAlertDelivery(t *testing.T) {
 		reason    string
 	}{
 		{"execution_fee_limit", "jupiter-autotrade", "execution_fee_limit", "slot-20261206T1500Z", "Комиссия превышает лимит политики владельца."},
+		{"mint_state_changed", "jupiter-autotrade", "mint_state_changed", "slot-20261206T1500Z", "состояние токена отличается от подписанного профиля."},
 		{"job_budget_exhausted", "trading-api", "research_job_budget_exhausted", "job-1", "Исчерпан лимит вызовов модели для этого задания."},
 		{"daily_budget_exhausted", "trading-api", "research_daily_budget_exhausted", "job-2", "Исчерпан общий лимит вызовов модели на сутки UTC."},
 		{"daily_limit_missing", "trading-api", "research_daily_limit_missing", "job-3", "На сутки UTC не задан лимит вызовов модели. Вызов заблокирован."},
@@ -95,6 +100,10 @@ func TestOperationalAlertDelivery(t *testing.T) {
 		{"provider_credentials", "research-worker", "research_attempt_failed_chatgpt_refresh_rejected", "job-6", "Выполните tradingbot provider-login"},
 		{"provider_connectivity", "research-worker", "provider_network_error", "9a7e35e4-7fae-40be-9d96-c586cb95bad2", "Статус запроса у провайдера неизвестен."},
 		{"model_rate_limit", "research-worker", "provider_rate_limit", "9a7e35e4-7fae-40be-9d96-c586cb95bad2:2", "Проверьте лимиты и остаток квоты в аккаунте провайдера"},
+		{"first_lease_expired", "trading-api", "research_lease_expired", "9a7e35e4-7fae-40be-9d96-c586cb95bad2:1", "Срок аренды попытки истёк"},
+		{"fourth_attempt", "research-worker", "provider_network_error", "9a7e35e4-7fae-40be-9d96-c586cb95bad2:4", "Статус запроса у провайдера неизвестен."},
+		{"fifth_attempt", "research-worker", "provider_bad_request", "9a7e35e4-7fae-40be-9d96-c586cb95bad2:5", "Провайдер отклонил запрос к модели (HTTP 400)."},
+		{"provider_schema_rejected", "research-worker", "provider_bad_request_invalid_json_schema", "9a7e35e4-7fae-40be-9d96-c586cb95bad2:1", "Провайдер отклонил JSON-схему структурированного ответа (HTTP 400)."},
 		{"result_unconfirmed", "research-worker", "research_complete_unconfirmed", "job-8", "Результат мог сохраниться."},
 		{"claim_unavailable", "research-worker", "claim_unavailable", "20261213T1630Z", "Проверьте Trading API и его PostgreSQL через /readyz."},
 		{"paper_cash", "accounts", "paper_insufficient_cash", "job-9", "Accounts не смог зарезервировать деньги PAPER на покупку и комиссию."},
@@ -109,7 +118,7 @@ func TestOperationalAlertDelivery(t *testing.T) {
 	}
 }
 
-func TestCombinedChatSkipsOnlyJupiterHourlyBrief(t *testing.T) {
+func TestCombinedChatSkipsJupiterHourlyNotifications(t *testing.T) {
 	ctx := t.Context()
 	brokers, client := connectKafka(t, ctx, false)
 	group := "combined-research-" + strings.ToLower(rand.Text())
@@ -117,6 +126,7 @@ func TestCombinedChatSkipsOnlyJupiterHourlyBrief(t *testing.T) {
 	bot, stub := telegramCommands(t)
 	startConsumerWithDatabase(t, ctx, brokers, notifications.AlertTopic, group, bot, notificationTestDatabase(t, ctx),
 		notifications.ConsumerOptions{HideJupiterBriefs: true})
+	produceJupiterResearchStarted(t, client)
 	var last *kgo.Record
 	for index, detail := range []string{
 		"Краткий анализ TradingAgents\nКандидаты TradingAgents при HOLD",
@@ -137,6 +147,35 @@ func TestCombinedChatSkipsOnlyJupiterHourlyBrief(t *testing.T) {
 	waitForCommit(t, ctx, client, notifications.AlertTopic, group, last.Offset+1)
 }
 
+func TestJupiterPrimaryDeliversResearchStart(t *testing.T) {
+	ctx := t.Context()
+	brokers, client := connectKafka(t, ctx, false)
+	group := "jupiter-research-start-" + strings.ToLower(rand.Text())
+	startOffset(t, ctx, client, notifications.AlertTopic, group)
+	bot, stub := telegramCommands(t)
+	startConsumerWithDatabase(t, ctx, brokers, notifications.AlertTopic, group, bot, notificationTestDatabase(t, ctx),
+		notifications.ConsumerOptions{JupiterPrimary: true, HideJupiterBriefs: true, JupiterReports: true})
+	record := produceJupiterResearchStarted(t, client)
+	message := reply(t, ctx, stub)
+	if !strings.Contains(message.Text, "Начался анализ TradingAgents по портфелю Jupiter") ||
+		!strings.Contains(message.Text, "Задание — 9a7e35e4-7fae-40be-9d96-c586cb95bad2") {
+		t.Fatalf("unexpected start message: %q", message.Text)
+	}
+	waitForCommit(t, ctx, client, notifications.AlertTopic, group, record.Offset+1)
+}
+
+func produceJupiterResearchStarted(t *testing.T, client *kgo.Client) *kgo.Record {
+	t.Helper()
+	const jobID = "9a7e35e4-7fae-40be-9d96-c586cb95bad2"
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte("trading-api\njupiter_research_started\n"+jobID)))
+	payload := fmt.Appendf(nil, `{"schema_version":"1","source":"trading-api","code":"jupiter_research_started","reference":%q}`, jobID)
+	record := &kgo.Record{Topic: notifications.AlertTopic, Key: []byte(key), Value: payload}
+	if err := client.ProduceSync(t.Context(), record).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	return record
+}
+
 func checkOperationalAlertDelivery(t *testing.T, source, code, reference, reason string) {
 	t.Helper()
 	ctx := t.Context()
@@ -151,7 +190,7 @@ func checkOperationalAlertDelivery(t *testing.T, source, code, reference, reason
 		event = fmt.Appendf(event[:len(event)-1], `,"detail":%q}`, reason)
 		fields = []string{reason}
 	}
-	if jobID, attempt, found := strings.Cut(reference, ":"); source == "research-worker" && found {
+	if jobID, attempt, found := strings.Cut(reference, ":"); found && (source == "research-worker" || code == "research_lease_expired") {
 		fields = append(fields, "Задание — "+jobID, "Попытка — "+attempt)
 	} else if code == "provider_network_error" {
 		fields = append(fields, "Задание — "+reference)

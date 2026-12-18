@@ -46,6 +46,9 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 	if len(args) == 1 && args[0] == "--watchlist-access" {
 		return writeWatchlistAccess(getenv, os.Stdout)
 	}
+	if len(args) == 1 && args[0] == "--prepare-mint-policy" {
+		return writeMintPolicyDraft(ctx, getenv, os.Stdout)
+	}
 	if len(args) == 2 && args[0] == "--follow-up-shadow" {
 		return writeFollowUpShadow(ctx, getenv, os.Stdout, args[1])
 	}
@@ -160,7 +163,7 @@ func run(ctx context.Context, args []string, getenv func(string) string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --watchlist-access | --follow-up-shadow JOB_ID | --shadow-observations [BEFORE_UTC] | --shadow-summary [BEFORE_UTC] | --execution-audit [BEFORE_UTC] | --inspect-build-route [--exact-price] BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool]")
+	return errors.New("usage: jupiter-autotrade --serve | --health | --serve-signer-health | --tick | --check | --migrate | --reconcile | --research-portfolio | --watchlist-access | --prepare-mint-policy | --follow-up-shadow JOB_ID | --shadow-observations [BEFORE_UTC] | --shadow-summary [BEFORE_UTC] | --execution-audit [BEFORE_UTC] | --inspect-build-route [--exact-price] BUY|SELL RAW_AMOUNT ASSET_MINT POOL [MAX_ACCOUNTS] [orca_whirlpool]")
 }
 
 func tickOnce(ctx context.Context, getenv func(string) string, accountDSN, executionDSN string, checkOnly bool, report alertReporter) error {
@@ -374,16 +377,17 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 	if err != nil {
 		return err
 	}
-	scheduleFollowUps := func(ctx context.Context, job jupiter_autotrade.ResearchJob, result jupiter_autotrade.ResearchPoll) error {
-		return journal.ScheduleResearchFollowUps(ctx, job, result,
-			earlyAmount != "" && jupiter_autotrade.RegularEquitySessionOpen(result.CompletedAt))
+	var completedJob jupiter_autotrade.ResearchJob
+	var completedResult jupiter_autotrade.ResearchPoll
+	captureResult := func(job jupiter_autotrade.ResearchJob, result jupiter_autotrade.ResearchPoll) {
+		completedJob, completedResult = job, result
 	}
 	evaluateWallet := func(ctx context.Context, slot time.Time, wallet jupiter_autotrade.Wallet) (jupiter_autotrade.Signal, error) {
 		research, err := portfolioResearchConfig(config, wallet)
 		if err != nil {
 			return jupiter_autotrade.Signal{}, err
 		}
-		return evaluate(source, market, accounts, research, observe, scheduleFollowUps)(ctx, slot, wallet)
+		return evaluate(source, market, accounts, research, observe, captureResult)(ctx, slot, wallet)
 	}
 	runner, err := jupiter_autotrade.NewRunner(policy.Owner(), readWallet, evaluateWallet, journal, executor)
 	if err != nil {
@@ -405,6 +409,21 @@ func scheduled(ctx context.Context, getenv func(string) string, accountDSN, exec
 		return err
 	}
 	status, err := runner.Tick(ctx, slot)
+	if completedJob.ID != "" {
+		noticeStatus := status
+		if err != nil && status == "awaiting_approval" {
+			noticeStatus = "review_unconfirmed"
+		}
+		write, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		scheduleErr := journal.ScheduleResearchFollowUps(write, completedJob, completedResult, jupiter_autotrade.ResearchNoticeOptions{
+			WatchEarly:  earlyAmount != "" && jupiter_autotrade.RegularEquitySessionOpen(completedResult.CompletedAt),
+			TradeStatus: noticeStatus,
+		})
+		cancel()
+		if scheduleErr != nil {
+			slog.Error("cannot schedule Jupiter research follow-ups or brief", "job_id", completedJob.ID, "error", scheduleErr)
+		}
+	}
 	slog.Info("scheduled Jupiter trading occurrence", "utc_slot", slot, "status", status)
 	if err != nil && status != "pending" || status == "unfunded_or_uninitialized" || status == "action_unsupported" {
 		report(ctx, status, alertSlot(slot))

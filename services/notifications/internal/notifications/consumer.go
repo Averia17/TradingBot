@@ -15,6 +15,7 @@ import (
 
 type ConsumerOptions struct {
 	JupiterReports    bool
+	JupiterPrimary    bool
 	HideJupiterBriefs bool
 }
 
@@ -45,7 +46,19 @@ func (t *Telegram) Consume(ctx context.Context, brokers []string, topic, group s
 
 	slog.Info("polling Kafka for notifications", "topic", topic, "group", group)
 	for ctx.Err() == nil {
-		if err := pollAndDeliver(ctx, kafka, receipts, options.HideJupiterBriefs, func(ctx context.Context, message notificationMessage) error {
+		if err := pollAndDeliver(ctx, kafka, receipts, options.HideJupiterBriefs && !options.JupiterPrimary, func(ctx context.Context, message notificationMessage) error {
+			if options.JupiterPrimary && message.jupiterBrief {
+				var rows [][]telegramButton
+				if options.JupiterReports && message.jupiterJobID != "" {
+					key := jupiterResearchKeyPrefix + message.jupiterJobID
+					rows = append(rows, []telegramButton{
+						researchReportButton("По бумаге", key, "list", "open"),
+						researchReportButton("Что изменилось", key, "changes", "open"),
+					}, []telegramButton{{Text: "Полный отчёт", CallbackData: "research:" + key + ":1", Style: "primary"}})
+				}
+				rows = append(rows, []telegramButton{menuButton("В меню", "help")})
+				return t.showScreen(ctx, 0, message.text, rows)
+			}
 			if options.JupiterReports && message.jupiterJobID != "" {
 				button := researchReportButton(researchPickerLabel, jupiterResearchKeyPrefix+message.jupiterJobID, "list", "open")
 				button.Style = "primary"
@@ -95,7 +108,7 @@ func deliverRecord(ctx context.Context, receipts *DeliveryReceipts, record *kgo.
 	if string(record.Key) != id {
 		return rejectRecord(ctx, receipts, record, "event_key_mismatch")
 	}
-	if hideJupiterBriefs && message.jupiterBrief {
+	if hideJupiterBriefs && (message.jupiterBrief || message.jupiterStart) {
 		return nil
 	}
 	delivered, err := receipts.deliver(ctx, record.Topic, id, record.Value, func(ctx context.Context) error {
@@ -124,6 +137,7 @@ type notificationMessage struct {
 	text         string
 	jupiterJobID string
 	jupiterBrief bool
+	jupiterStart bool
 }
 
 func decodeMessage(record *kgo.Record) (string, notificationMessage, error) {

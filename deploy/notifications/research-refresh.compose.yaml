@@ -12,6 +12,7 @@ services:
     environment:
       TRADINGBOT_TELEGRAM_RESEARCH_REFRESH_TOKEN_FILE: /run/secrets/research_refresh_token
       TRADINGBOT_TELEGRAM_HIDE_JUPITER_BRIEFS: ${TRADINGBOT_TELEGRAM_HIDE_JUPITER_BRIEFS:-true}
+      TRADINGBOT_TELEGRAM_PORTFOLIO_SOURCE: ${TRADINGBOT_TELEGRAM_PORTFOLIO_SOURCE:-paper}
     secrets:
       - research_refresh_token
     depends_on:

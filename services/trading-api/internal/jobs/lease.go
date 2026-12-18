@@ -16,6 +16,7 @@ const (
 	maxAttemptDuration         = 15 * time.Minute
 	maxProviderAttemptDuration = 30 * time.Minute
 	maxAttempts                = 3
+	maxReportedAttempts        = 5
 	maxClaimCandidates         = 16
 	offlineAnalysisMode        = "offline"
 	ProviderAnalysisMode       = "prepared_provider"
@@ -46,7 +47,7 @@ type claimScope struct {
 // Claim creates one attempt or replays the same still-active claim. A claim ID
 // that found no work is unbound until an attempt is committed.
 func (s *Store) Claim(ctx context.Context, workerID, claimID string, maxSnapshotAge time.Duration) (Lease, error) {
-	return s.claim(ctx, workerID, claimID, maxSnapshotAge, claimScope{mode: offlineAnalysisMode})
+	return s.claim(ctx, workerID, claimID, maxSnapshotAge, claimScope{mode: offlineAnalysisMode}, false)
 }
 
 // ClaimWithIdentityRegistry selects jobs whose immutable registry digest
@@ -55,17 +56,17 @@ func (s *Store) ClaimWithIdentityRegistry(ctx context.Context, workerID, claimID
 	if !registryDigest.MatchString(registrySHA) {
 		return Lease{}, errors.New("invalid research claim registry digest")
 	}
-	return s.claim(ctx, workerID, claimID, maxSnapshotAge, claimScope{registrySHA, offlineAnalysisMode})
+	return s.claim(ctx, workerID, claimID, maxSnapshotAge, claimScope{registrySHA, offlineAnalysisMode}, false)
 }
 
-func (s *Store) ClaimPreparedProvider(ctx context.Context, workerID, claimID string, maxSnapshotAge time.Duration, registrySHA string) (Lease, error) {
+func (s *Store) ClaimPreparedProvider(ctx context.Context, workerID, claimID string, maxSnapshotAge time.Duration, registrySHA string, reportAttempts bool) (Lease, error) {
 	if !registryDigest.MatchString(registrySHA) {
 		return Lease{}, errors.New("invalid research claim registry digest")
 	}
-	return s.claim(ctx, workerID, claimID, maxSnapshotAge, claimScope{registrySHA, ProviderAnalysisMode})
+	return s.claim(ctx, workerID, claimID, maxSnapshotAge, claimScope{registrySHA, ProviderAnalysisMode}, reportAttempts)
 }
 
-func (s *Store) claim(ctx context.Context, workerID, claimID string, maxSnapshotAge time.Duration, scope claimScope) (Lease, error) {
+func (s *Store) claim(ctx context.Context, workerID, claimID string, maxSnapshotAge time.Duration, scope claimScope, reportAttempts bool) (Lease, error) {
 	if maxSnapshotAge <= 0 {
 		return Lease{}, errors.New("invalid research snapshot age limit")
 	}
@@ -79,11 +80,11 @@ func (s *Store) claim(ctx context.Context, workerID, claimID string, maxSnapshot
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 737292))`, claimID); err != nil {
 		return Lease{}, fmt.Errorf("lock research claim identity: %w", err)
 	}
-	if lease, err := replayClaim(ctx, tx, workerID, claimID, maxSnapshotAge, scope); !errors.Is(err, pgx.ErrNoRows) {
+	if lease, err := replayClaim(ctx, tx, workerID, claimID, maxSnapshotAge, scope, reportAttempts); !errors.Is(err, pgx.ErrNoRows) {
 		return lease, err
 	}
 	for range maxClaimCandidates {
-		lease, err := claimNext(ctx, tx, workerID, claimID, maxSnapshotAge, scope)
+		lease, err := claimNext(ctx, tx, workerID, claimID, maxSnapshotAge, scope, reportAttempts)
 		if errors.Is(err, pgx.ErrNoRows) {
 			break
 		}
@@ -91,6 +92,11 @@ func (s *Store) claim(ctx context.Context, workerID, claimID string, maxSnapshot
 			return Lease{}, err
 		}
 		if lease.Token != "" {
+			if lease.Attempt == 1 && scope.mode == ProviderAnalysisMode {
+				if err := s.enqueueJupiterResearchStart(ctx, tx, lease.Job); err != nil {
+					return Lease{}, err
+				}
+			}
 			if err := tx.Commit(ctx); err != nil {
 				return Lease{}, fmt.Errorf("commit research claim: %w", err)
 			}
@@ -103,12 +109,13 @@ func (s *Store) claim(ctx context.Context, workerID, claimID string, maxSnapshot
 	return Lease{}, ErrNoJob
 }
 
-func replayClaim(ctx context.Context, tx pgx.Tx, workerID, claimID string, maxSnapshotAge time.Duration, scope claimScope) (Lease, error) {
+func replayClaim(ctx context.Context, tx pgx.Tx, workerID, claimID string, maxSnapshotAge time.Duration, scope claimScope, reportAttempts bool) (Lease, error) {
 	job := lockedJob{tx: tx}
 	var prior claimScope
-	err := tx.QueryRow(ctx, `SELECT j.id::text, j.status, j.attempt_count, a.identity_registry_sha256, j.analysis_mode
+	var priorReporting bool
+	err := tx.QueryRow(ctx, `SELECT j.id::text, j.status, j.attempt_count, a.identity_registry_sha256, j.analysis_mode, j.attempt_reporting
 		FROM research_job_attempts a JOIN research_jobs j ON a.job_id = j.id
-		WHERE a.claim_id = $1 FOR UPDATE OF j`, claimID).Scan(&job.id, &job.status, &job.attempt, &prior.registrySHA, &prior.mode)
+		WHERE a.claim_id = $1 FOR UPDATE OF j`, claimID).Scan(&job.id, &job.status, &job.attempt, &prior.registrySHA, &prior.mode, &priorReporting)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Lease{}, pgx.ErrNoRows
 	}
@@ -119,7 +126,7 @@ func replayClaim(ctx context.Context, tx pgx.Tx, workerID, claimID string, maxSn
 	if err != nil {
 		return Lease{}, err
 	}
-	if lease.ClaimID != claimID || lease.WorkerID != workerID || prior != scope {
+	if lease.ClaimID != claimID || lease.WorkerID != workerID || prior != scope || priorReporting != reportAttempts {
 		return Lease{}, ErrLeaseConflict
 	}
 	inputs, err := readJobInputs(ctx, tx, job.id)
@@ -133,24 +140,25 @@ func replayClaim(ctx context.Context, tx pgx.Tx, workerID, claimID string, maxSn
 	return lease, nil
 }
 
-func claimNext(ctx context.Context, tx pgx.Tx, workerID, claimID string, maxSnapshotAge time.Duration, scope claimScope) (Lease, error) {
+func claimNext(ctx context.Context, tx pgx.Tx, workerID, claimID string, maxSnapshotAge time.Duration, scope claimScope, reportAttempts bool) (Lease, error) {
 	job := lockedJob{tx: tx}
 	err := tx.QueryRow(ctx, `SELECT j.id::text, j.status, j.attempt_count FROM research_jobs j
 		LEFT JOIN research_job_attempts a ON a.job_id = j.id AND a.attempt = j.attempt_count
 		WHERE j.identity_registry_sha256 = $1 AND j.analysis_mode = $2
+			AND ($3 OR NOT j.attempt_reporting)
 			AND (j.status = 'queued' OR (j.status = 'leased' AND a.expires_at <= statement_timestamp()))
 			AND NOT EXISTS (SELECT 1 FROM research_portfolio_dispatch d WHERE d.job_id = j.id AND d.received_at IS NULL)
-		ORDER BY j.created_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`, scope.registrySHA, scope.mode).Scan(&job.id, &job.status, &job.attempt)
+		ORDER BY j.created_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`, scope.registrySHA, scope.mode, reportAttempts).Scan(&job.id, &job.status, &job.attempt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Lease{}, pgx.ErrNoRows
 	}
 	if err != nil {
 		return Lease{}, fmt.Errorf("select research job for claim: %w", err)
 	}
-	return job.claim(ctx, workerID, claimID, maxSnapshotAge, scope.registrySHA)
+	return job.claim(ctx, workerID, claimID, maxSnapshotAge, scope.registrySHA, reportAttempts)
 }
 
-func (j lockedJob) claim(ctx context.Context, workerID, claimID string, maxSnapshotAge time.Duration, registrySHA string) (Lease, error) {
+func (j lockedJob) claim(ctx context.Context, workerID, claimID string, maxSnapshotAge time.Duration, registrySHA string, reportAttempts bool) (Lease, error) {
 	// A heartbeat may commit between the candidate query's statement snapshot
 	// and the job row lock. Re-read the attempt after locking the owning job.
 	if j.status == "leased" {
@@ -158,8 +166,17 @@ func (j lockedJob) claim(ctx context.Context, workerID, claimID string, maxSnaps
 		if !errors.Is(err, ErrLeaseConflict) {
 			return Lease{}, err
 		}
+		if reportAttempts {
+			if err := j.recordExpiredAttempt(ctx); err != nil {
+				return Lease{}, err
+			}
+		}
 	}
-	if j.attempt >= maxAttempts {
+	limit := maxAttempts
+	if reportAttempts {
+		limit = maxReportedAttempts
+	}
+	if j.attempt >= limit {
 		return Lease{}, j.setStatus(ctx, "failed", stopAttemptsExhausted)
 	}
 	inputs, err := readJobInputs(ctx, j.tx, j.id)
@@ -197,9 +214,9 @@ func (j lockedJob) claim(ctx context.Context, workerID, claimID string, maxSnaps
 			(job_id, attempt, worker_id, claim_id, lease_token, started_at, expires_at, deadline, identity_registry_sha256)
 			VALUES ($1, $2, $3, $4, gen_random_uuid(), $5, $6, $7, $8) RETURNING lease_token
 		)
-		UPDATE research_jobs SET status = 'leased', attempt_count = $2 WHERE id = $1
+		UPDATE research_jobs SET status = 'leased', attempt_count = $2, attempt_reporting = $9 WHERE id = $1
 		RETURNING (SELECT lease_token::text FROM new_attempt)`,
-		j.id, lease.Attempt, workerID, claimID, now, lease.ExpiresAt, lease.Deadline, registrySHA).Scan(&lease.Token)
+		j.id, lease.Attempt, workerID, claimID, now, lease.ExpiresAt, lease.Deadline, registrySHA, reportAttempts).Scan(&lease.Token)
 	if err != nil {
 		return Lease{}, fmt.Errorf("record current research attempt: %w", err)
 	}
@@ -259,7 +276,7 @@ func (s *Store) Heartbeat(ctx context.Context, jobID, workerID, token string) (L
 		UPDATE research_job_attempts a
 		SET expires_at = LEAST(measured.now + make_interval(secs => $5::integer), a.deadline)
 		FROM measured WHERE a.job_id = $1 AND a.attempt = $2 AND a.worker_id = $3
-			AND a.lease_token::text = $4 AND measured.now < a.expires_at
+			AND a.lease_token::text = $4 AND a.failure_code IS NULL AND measured.now < a.expires_at
 		RETURNING a.claim_id::text, a.expires_at, a.deadline`, job.id, job.attempt, workerID, token, int(leaseTTL/time.Second)).
 		Scan(&lease.ClaimID, &lease.ExpiresAt, &lease.Deadline)
 	if errors.Is(err, pgx.ErrNoRows) {

@@ -37,9 +37,36 @@ COPY --from=sec-capture-build /research-sec-capture /usr/local/bin/research-sec-
 USER 65532:65532
 ENTRYPOINT ["python", "-m", "tradingbot.market_publication_schedule"]
 
-FROM research-python AS research-build
+FROM ${PAPER_PYTHON_IMAGE} AS paper-build
+WORKDIR /opt/tradingbot
+ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
+COPY --from=uv /uv /usr/local/bin/uv
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --only-group paper
+
+FROM ${PAPER_PYTHON_IMAGE} AS paper-entry
+WORKDIR /opt/tradingbot
+ENV PATH=/opt/tradingbot/.venv/bin:$PATH PYTHONPATH=/opt/tradingbot \
+    HOME=/tmp PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN install -d -o 65532 -g 65532 -m 0700 /journal
+COPY --from=trading-api-image /usr/local/bin/paper /usr/local/bin/paper
+COPY --from=paper-build /opt/tradingbot/.venv ./.venv
+COPY tradingbot ./tradingbot
+USER 65532:65532
+ENTRYPOINT ["python", "-m", "tradingbot.entry_cycles"]
+CMD ["--help"]
+
+FROM ${PYTHON_IMAGE} AS research
+WORKDIR /opt/tradingbot
+ENV PATH=/opt/tradingbot/.venv/bin:$PATH HOME=/tmp PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0
 COPY --from=research-worker-engine /usr/local/bin/node /usr/local/bin/node
 COPY --from=research-worker-engine /opt/tradingbot/vendor/ ./vendor/
+RUN for checkout in /opt/tradingbot/vendor/trading-agents-worker-*; do git config --system --add safe.directory "$checkout"; done \
+    && install -d -o 65532 -g 65532 -m 0700 /opt/provider-home/.tradingagents
+COPY --from=research-python /opt/tradingbot/.venv ./.venv
+COPY pyproject.toml uv.lock ./
+COPY tradingbot ./tradingbot
 RUN <<'SH'
 set -eu
 .venv/bin/python - <<'PY' > release-manifest.json
@@ -69,34 +96,6 @@ print(json.dumps({
 }, sort_keys=True))
 PY
 SH
-
-FROM ${PAPER_PYTHON_IMAGE} AS paper-build
-WORKDIR /opt/tradingbot
-ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
-COPY --from=uv /uv /usr/local/bin/uv
-COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --only-group paper
-
-FROM ${PAPER_PYTHON_IMAGE} AS paper-entry
-WORKDIR /opt/tradingbot
-ENV PATH=/opt/tradingbot/.venv/bin:$PATH PYTHONPATH=/opt/tradingbot \
-    HOME=/tmp PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-RUN install -d -o 65532 -g 65532 -m 0700 /journal
-COPY --from=trading-api-image /usr/local/bin/paper /usr/local/bin/paper
-COPY --from=paper-build /opt/tradingbot/.venv ./.venv
-COPY tradingbot ./tradingbot
-USER 65532:65532
-ENTRYPOINT ["python", "-m", "tradingbot.entry_cycles"]
-CMD ["--help"]
-
-FROM ${PYTHON_IMAGE} AS research
-WORKDIR /opt/tradingbot
-ENV PATH=/opt/tradingbot/.venv/bin:$PATH HOME=/tmp PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0
-COPY --from=research-build /opt/tradingbot /opt/tradingbot
-COPY --from=node /usr/local/bin/node /usr/local/bin/node
-RUN for checkout in /opt/tradingbot/vendor/trading-agents-worker-*; do git config --system --add safe.directory "$checkout"; done \
-    && install -d -o 65532 -g 65532 -m 0700 /opt/provider-home/.tradingagents
 USER 65532:65532
 ENTRYPOINT ["tradingbot"]
 CMD ["worker"]

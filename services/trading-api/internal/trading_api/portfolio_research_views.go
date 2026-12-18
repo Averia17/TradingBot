@@ -40,6 +40,10 @@ func (v *portfolioReportViews) loadPrevious(ctx context.Context, history portfol
 		return
 	}
 	receipt, err := history.PreviousPortfolioResearch(ctx, account, registry, id)
+	v.usePrevious(id, receipt, err)
+}
+
+func (v *portfolioReportViews) usePrevious(id string, receipt *jobs.CompletedResearch, err error) {
 	if err == nil && receipt == nil {
 		return
 	}

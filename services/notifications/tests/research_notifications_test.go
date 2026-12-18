@@ -6,7 +6,53 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"tradingbot/notifications/internal/notifications"
 )
+
+func TestJupiterPrimaryAcknowledgesPaperAndLabelsItsArchive(t *testing.T) {
+	dsn := researchNotificationTestDatabase(t)
+	const jobID = "9a7e35e4-7fae-40be-9d96-c586cb95bad2"
+	var acknowledged atomic.Bool
+	research := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/research/portfolio-refresh/notifications":
+			if acknowledged.Load() {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			fmt.Fprintf(w, `{"schema_version":"1.0","event_id":1,"status":"completed","job_id":%q}`, jobID)
+		case "POST /v1/research/portfolio-refresh/notifications/1/ack":
+			acknowledged.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case "GET /v1/research/portfolio-report":
+			payload := strings.Replace(string(fixture(t, "valid-research-portfolio-report")), "AAPL · BUY", "🟢 AAPL · BUY", 1)
+			fmt.Fprint(w, payload)
+		default:
+			t.Errorf("unexpected PAPER request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	bot, stub := telegramCommands(t)
+	commands, err := notifications.NewPortfolioCommands(bot, "", fmt.Sprint(ownerID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commands.ConfigureResearch(research.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := commands.ConfigureResearchRefresh(strings.Repeat("a", 64), openTestDeliveryReceipts(t, t.Context(), dsn, bot)); err != nil {
+		t.Fatal(err)
+	}
+	commands.UseJupiterPortfolio()
+	ctx := runCommands(t, commands)
+	waitFor(t, ctx, acknowledged.Load)
+	stub.command(1, ownerID, "/research_report")
+	message := reply(t, ctx, stub).Text
+	if !strings.Contains(message, "· PAPER") || !strings.Contains(message, "AAPL · BUY") || strings.Contains(message, "🟢") {
+		t.Fatalf("PAPER report could be mistaken for an actionable trade: %q", message)
+	}
+}
 
 func TestScheduledResearchNotificationAckRetryAfterRestart(t *testing.T) {
 	dsn := researchNotificationTestDatabase(t)

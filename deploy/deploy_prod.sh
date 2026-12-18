@@ -11,6 +11,15 @@ fail() {
     exit 1
 }
 
+timed() {
+    stage=$1
+    shift
+    started=$(date +%s)
+    printf 'Production: %s\n' "$stage"
+    "$@"
+    printf 'Production: %s completed in %ss\n' "$stage" "$(( $(date +%s) - started ))"
+}
+
 mode=deploy
 env_file=
 config_lock=
@@ -178,7 +187,7 @@ check_config_lock() {
 }
 
 if [ "$verify_lock" = true ]; then
-    check_config_lock
+    timed 'Verify approved configuration' check_config_lock
 else
     active_compose config --quiet >/dev/null 2>&1 || fail 'Invalid Compose production configuration.'
 fi
@@ -187,22 +196,32 @@ fi
 lock_path=${TMPDIR:-/tmp}/tradingbot-prod.deploy.lock.d
 mkdir "$lock_path" || fail "Could not acquire the production deployment lock: $lock_path"
 deploy_lock=$lock_path
-active_compose pull --ignore-buildable --policy missing
+timed 'Pull missing service images' active_compose pull --ignore-buildable --policy missing
 if [ "$mode" = --build-only ]; then
-    compose --profile live build
+    timed 'Build application images' compose --profile live build
     exit 0
 fi
-active_compose build
-check_config_lock
-if [ "$enable_live" = false ]; then
-    executor=$(compose --profile live ps --all --quiet jupiter-autotrade)
-    if [ -n "$executor" ]; then
+timed 'Build application images' active_compose build
+timed 'Recheck approved configuration' check_config_lock
+
+# Reload mounted inputs on approval changes. Compose also detects image changes.
+TRADINGBOT_PROD_DEPLOYMENT_ID=$(printf '%s' "$expected_config_lock" | tr '[:upper:]' '[:lower:]')
+export TRADINGBOT_PROD_DEPLOYMENT_ID
+
+executor=$(compose --profile live ps --all --quiet jupiter-autotrade)
+if [ -n "$executor" ]; then
+    if [ "$enable_live" = false ]; then
         docker update --restart no "$executor" >/dev/null
+        timed 'Stop the previous Jupiter executor' compose --profile live stop jupiter-autotrade
+    else
+        restart_policy=$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' "$executor")
+        if [ "$restart_policy" = no ]; then
+            # A non-live deploy disables restart outside the Compose model.
+            timed 'Prepare the re-enabled Jupiter executor' active_compose up --no-start --no-deps \
+                --force-recreate --no-build --pull never jupiter-autotrade
+        fi
     fi
-    compose --profile live stop jupiter-autotrade
 fi
 
-TRADINGBOT_PROD_DEPLOYMENT_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-export TRADINGBOT_PROD_DEPLOYMENT_ID
-active_compose up --detach --no-build --pull never --remove-orphans --wait --wait-timeout 240
+timed 'Apply changes and wait for readiness' active_compose up --detach --no-build --pull never --remove-orphans --wait --wait-timeout 240
 active_compose ps

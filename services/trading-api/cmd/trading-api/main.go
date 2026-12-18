@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -167,6 +168,27 @@ func run(ctx context.Context, address string, maxResearchAge time.Duration, allo
 		MaxHeaderBytes:    8 * 1024,
 	}
 	slog.Info("trading API listening", "address", listener.Addr())
+	if store != nil {
+		reportWorker := operation_alert.Delivery("research-worker")
+		reportAPI := operation_alert.Delivery("trading-api")
+		if reportWorker != nil && reportAPI != nil {
+			alertCtx, cancel := context.WithCancel(ctx)
+			var alerts sync.WaitGroup
+			defer func() {
+				cancel()
+				alerts.Wait()
+			}()
+			alerts.Go(func() {
+				store.RunAttemptAlerts(alertCtx, func(ctx context.Context, code, reference string) bool {
+					if code == jobs.LeaseExpiredCode {
+						return reportAPI(ctx, code, reference)
+					}
+					return reportWorker(ctx, code, reference)
+				})
+			})
+			alerts.Go(func() { store.RunJupiterResearchStarts(alertCtx, reportAPI) })
+		}
+	}
 	if runPortfolioResearch != nil {
 		researchCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})

@@ -110,7 +110,7 @@ func (access researchAccess) roleCredential(method, suffix string) *[sha256.Size
 	}
 	if method == http.MethodPost {
 		switch operation {
-		case "heartbeat", "authorize-call", "record-call", "complete":
+		case "heartbeat", "authorize-call", "record-call", "complete", "fail-attempt":
 			return &access.worker
 		}
 	}

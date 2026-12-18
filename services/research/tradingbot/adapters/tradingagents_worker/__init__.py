@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from functools import cache
@@ -15,6 +16,12 @@ from time import monotonic
 _BRIDGE_DIR = Path(__file__).resolve().parent
 _FRAME_BYTES = 8 * 1024**2
 _CHECK_INTERVAL = 0.1
+_PROVIDER_ERROR_FIELDS = {
+    "code": re.compile(r"[a-z][a-z0-9_]{0,47}"),
+    "type": re.compile(r"[a-z][a-z0-9_]{0,47}"),
+    "parameter": re.compile(r"[a-z][a-z0-9_.]{0,47}"),
+    "request_id": re.compile(r"(?:req_[0-9a-f]{24,64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", re.I),
+}
 
 
 class WorkerEngineError(RuntimeError):
@@ -50,10 +57,12 @@ class WorkerDiagnostic(WorkerEngineError):
 
     def __init__(
         self, code: str, model_dispatched: bool | None = None, http_status: int | None = None,
+        *, provider_error: dict[str, str] | None = None,
     ):
         self.code = code
         self.model_dispatched = model_dispatched
         self.http_status = http_status
+        self.provider_error = provider_error or {}
         status = f" (HTTP {http_status})" if http_status is not None else ""
         super().__init__(f"{code}: {self.messages[code]}{status}")
 
@@ -62,14 +71,23 @@ class WorkerDiagnostic(WorkerEngineError):
         code = frame.get("code")
         dispatched = frame.get("model_dispatched")
         status = frame.get("http_status")
+        fields = {"type", "code", "model_dispatched", "http_status"}
+        provider_error = frame.get("provider_error", {})
         if (
-            frame.keys() != {"type", "code", "model_dispatched", "http_status"}
+            frame.keys() not in (fields, fields | {"provider_error"})
             or not isinstance(code, str) or code not in cls.messages
             or type(dispatched) is not bool
             or status is not None and (type(status) is not int or not 400 <= status <= 599)
+            or not isinstance(provider_error, dict)
+            or provider_error and (not dispatched or status is None)
+            or any(
+                field not in _PROVIDER_ERROR_FIELDS or not isinstance(value, str)
+                or not _PROVIDER_ERROR_FIELDS[field].fullmatch(value)
+                for field, value in provider_error.items()
+            )
         ):
             raise WorkerEngineError("Invalid TradingAgents worker diagnostic frame")
-        return cls(code, dispatched, status)
+        return cls(code, dispatched, status, provider_error=provider_error)
 
 
 @cache

@@ -37,6 +37,7 @@ type PortfolioCommands struct {
 	researchMu      sync.Mutex
 	researchReports [3]cachedResearch
 	jupiterResearch *researchClient
+	jupiterPrimary  bool
 }
 
 type cachedPortfolio struct {

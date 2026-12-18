@@ -222,7 +222,7 @@ func (e *Execution) prepareReservation(ctx context.Context, trade Trade, approve
 	route.InputAmount, route.MinimumOutputAmount = trade.RawAmount, floor
 	verified, err = jupiter_verify.VerifyForSigning(ctx, e.chain, prepared, route)
 	if err != nil {
-		if errors.Is(err, jupiter_verify.ErrExecutionFeeLimit) {
+		if errors.Is(err, jupiter_verify.ErrExecutionFeeLimit) || errors.Is(err, jupiter_verify.ErrXStockMintStateChanged) {
 			return request, reservation, verified, 0, fmt.Errorf("%w: %w", ErrTradeRejected, err)
 		}
 		return rejected("independent transaction preflight rejected the quote")

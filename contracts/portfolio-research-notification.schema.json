@@ -11,7 +11,7 @@
     "job_id": {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"},
     "status": {"enum": ["leased", "completed", "failed", "expired"]},
     "details": {"$ref": "#/$defs/AnalysisDetails"},
-    "stop_reason": {"enum": ["research_attempts_exhausted", "research_snapshot_expired"]}
+    "stop_reason": {"enum": ["research_attempts_exhausted", "research_provider_bad_request", "research_snapshot_expired"]}
   },
   "dependentSchemas": {
     "details": {"properties": {"status": {"const": "leased"}}},
@@ -20,7 +20,7 @@
   "$defs": {
     "TerminalReason": {
       "oneOf": [
-        {"properties": {"status": {"const": "failed"}, "stop_reason": {"const": "research_attempts_exhausted"}}},
+        {"properties": {"status": {"const": "failed"}, "stop_reason": {"enum": ["research_attempts_exhausted", "research_provider_bad_request"]}}},
         {"properties": {"status": {"const": "expired"}, "stop_reason": {"const": "research_snapshot_expired"}}}
       ]
     },

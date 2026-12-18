@@ -63,15 +63,16 @@ func (s *Store) RecordCallUsage(ctx context.Context, input RecordResearchCallUsa
 		existingAt           *time.Time
 		stored, storedDigest []byte
 		mode                 string
+		attemptFailed        bool
 	)
 	err = job.tx.QueryRow(ctx, `SELECT p.attempt, a.worker_id, a.lease_token::text, a.expires_at,
-		u.recorded_at, u.payload, u.payload_sha256, j.analysis_mode
+		u.recorded_at, u.payload, u.payload_sha256, j.analysis_mode, a.failure_code IS NOT NULL
 		FROM research_call_permits p
 		JOIN research_jobs j ON j.id = p.job_id
 		JOIN research_job_attempts a USING (job_id, attempt)
 		LEFT JOIN research_call_usage u USING (job_id, call_id)
 		WHERE p.job_id=$1 AND p.call_id=$2`, receipt.JobID, receipt.CallID).Scan(
-		&receipt.Attempt, &owner, &token, &expiresAt, &existingAt, &stored, &storedDigest, &mode)
+		&receipt.Attempt, &owner, &token, &expiresAt, &existingAt, &stored, &storedDigest, &mode, &attemptFailed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CallUsageReceipt{}, false, ErrCallPermitNotFound
 	}
@@ -91,7 +92,7 @@ func (s *Store) RecordCallUsage(ctx context.Context, input RecordResearchCallUsa
 		receipt.RecordedAt = existingAt.UTC()
 		return receipt, false, nil
 	}
-	if job.status != "leased" || job.attempt != receipt.Attempt {
+	if job.status != "leased" || job.attempt != receipt.Attempt || attemptFailed {
 		return CallUsageReceipt{}, false, ErrLeaseConflict
 	}
 	err = job.tx.QueryRow(ctx, `WITH observed AS MATERIALIZED (SELECT clock_timestamp() AS recorded_at)

@@ -53,7 +53,7 @@ func (j lockedJob) activeLease(ctx context.Context) (Lease, time.Time, error) {
 	lease := Lease{Job: Job{ID: j.id, Status: j.status}, Attempt: j.attempt}
 	var now time.Time
 	err := j.tx.QueryRow(ctx, `SELECT worker_id, claim_id::text, lease_token::text, expires_at, deadline, clock_timestamp()
-		FROM research_job_attempts WHERE job_id = $1 AND attempt = $2`, j.id, j.attempt).
+		FROM research_job_attempts WHERE job_id = $1 AND attempt = $2 AND failure_code IS NULL`, j.id, j.attempt).
 		Scan(&lease.WorkerID, &lease.ClaimID, &lease.Token, &lease.ExpiresAt, &lease.Deadline, &now)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !now.Before(lease.ExpiresAt) {
 		return Lease{}, time.Time{}, ErrLeaseConflict
@@ -79,8 +79,9 @@ func (j lockedJob) workerLease(ctx context.Context, workerID, token string) (Lea
 type stopReason string
 
 const (
-	stopAttemptsExhausted stopReason = "research_attempts_exhausted"
-	stopSnapshotExpired   stopReason = "research_snapshot_expired"
+	stopAttemptsExhausted  stopReason = "research_attempts_exhausted"
+	stopSnapshotExpired    stopReason = "research_snapshot_expired"
+	stopProviderBadRequest stopReason = "research_provider_bad_request"
 )
 
 func (j lockedJob) setStatus(ctx context.Context, status string, reason stopReason) error {

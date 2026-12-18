@@ -25,6 +25,7 @@ type NVDAxCLMMProfile struct {
 	RouteInstructionFormat string                                   `json:"route_instruction_format,omitempty"`
 	MessageLayoutSHA256    string                                   `json:"message_layout_sha256"`
 	MintDataSHA256         string                                   `json:"mint_data_sha256"`
+	MintDataHashMode       string                                   `json:"mint_data_hash_mode,omitempty"`
 	LoadedAddresses        solana_balance.SettlementLoadedAddresses `json:"loaded_addresses"`
 	ComputeBudgetCaps      ComputeBudgetCaps                        `json:"compute_budget_caps"`
 	Pool                   string                                   `json:"pool,omitempty"`
@@ -33,6 +34,8 @@ type NVDAxCLMMProfile struct {
 
 // NVDAxRouteV2Format explicitly opts a signed CLMM profile into RouteV2.
 const NVDAxRouteV2Format = "route_v2"
+
+var ErrXStockMintStateChanged = errors.New("xStock mint permissions or transfers differ from the authorized state")
 
 const (
 	nvdaCLMMBaseFeeLamports = 5_000 // One signature: https://solana.com/developers/docs/core/fees
@@ -163,9 +166,17 @@ func verifyXStockForSigning(ctx context.Context, chain xStockSigningChain, prepa
 	if err != nil {
 		return VerifiedSwap{}, err
 	}
-	if mint.MintDataSHA256 != profile.MintDataSHA256 || mint.Permissions.Paused ||
+	hash := mint.MintDataSHA256
+	switch profile.MintDataHashMode {
+	case "":
+	case solana_balance.XStockTransferConfigV1:
+		hash = mint.TransferConfigHash
+	default:
+		return VerifiedSwap{}, ErrXStockMintStateChanged
+	}
+	if hash == "" || hash != profile.MintDataSHA256 || mint.Permissions.Paused ||
 		mint.Permissions.TransferHookProgram != nil || mint.Permissions.DefaultAccountState != "initialized" {
-		return VerifiedSwap{}, errors.New("xStock mint permissions or transfers differ from the authorized state")
+		return VerifiedSwap{}, ErrXStockMintStateChanged
 	}
 	return VerifiedSwap{
 		unsigned: raw, owner: policy.Owner,

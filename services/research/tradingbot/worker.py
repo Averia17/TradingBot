@@ -139,6 +139,7 @@ class ControlClient:
         self.last_progress: float | None = None
         self.unavailable_since: float | None = None
         self.last_alert: float | None = None
+        self.report_attempts = False
 
     def post(
         self, endpoint: str, body: bytes, expected: tuple[int, ...], timeout: float | None = None
@@ -233,7 +234,7 @@ class _Lease:
                 or str(UUID(job_id)) != job_id
                 or str(UUID(token)) != token
                 or type(attempt) is not int
-                or not 1 <= attempt <= 3
+                or not 1 <= attempt <= 5
                 or expires > deadline
             ):
                 raise ValueError
@@ -352,6 +353,8 @@ class _Worker:
             "identity_registry_sha256": self.identity_registry.sha256,
             "analysis_mode": "prepared_provider",
         }
+        if self.control.report_attempts:
+            identity["attempt_reporting"] = "v1"
         claim = self.control.post("claim", _encode(identity), (200, 204))
         if claim is None:
             self.control.last_progress = monotonic()
@@ -391,16 +394,29 @@ class _Worker:
                 cause = cause.__cause__
                 if cause is None:
                     break
-            code, status = "research_internal_error", None
+            code, status, provider_error = "research_internal_error", None, {}
             if diagnostic:
                 code, status = diagnostic.code, diagnostic.http_status
+                provider_error = diagnostic.provider_error
+                if code in {"provider_http_error", "provider_context_limit"} and status == 400:
+                    reason = provider_error.get("code")
+                    if code == "provider_context_limit" and reason is None:
+                        reason = "context_length_exceeded"
+                    code = "provider_bad_request"
+                    if reason in {
+                        "content_policy_violation", "context_length_exceeded", "invalid_json_schema",
+                        "invalid_type", "invalid_value", "missing_required_parameter", "model_not_found",
+                        "unknown_parameter", "unsupported_parameter", "unsupported_value",
+                    }:
+                        code += "_" + reason
             elif failure:
                 code = failure.code
             elif control_error:
                 code, status = control_error.attempt_code(), control_error.status
             _LOG.warning(
                 "Research attempt incomplete job=%s attempt=%d provider=%s model=%s "
-                "error=%s model_dispatched=%s http_status=%s code=%s",
+                "error=%s model_dispatched=%s http_status=%s code=%s "
+                "provider_error_code=%s provider_error_type=%s provider_parameter=%s provider_request_id=%s",
                 lease.job_id,
                 lease.attempt,
                 self.provider_config.llm_provider,
@@ -409,17 +425,36 @@ class _Worker:
                 diagnostic.model_dispatched if diagnostic is not None else None,
                 status,
                 code,
+                provider_error.get("code"),
+                provider_error.get("type"),
+                provider_error.get("parameter"),
+                provider_error.get("request_id"),
             )
             # Trading API already reports the cause of a budget denial to operations.
             if code != "research_call_budget_denied":
-                # The outbox deduplicates recurring connectivity failures by job and code.
-                reference = lease.job_id
-                if code not in {"chatgpt_auth_unavailable", "provider_network_error"}:
-                    reference = f"{lease.job_id}:{lease.attempt}"
-                self.alerts.send(code, reference)
+                self.report_attempt_failure(lease, code)
             if isinstance(exc, ControlError) and exc.status == 404:
                 return self.wait_for_call_usage()
         return True
+
+    def report_attempt_failure(self, lease: _Lease, code: str) -> None:
+        reference = f"{lease.job_id}:{lease.attempt}"
+        if self.control.report_attempts:
+            body = _encode({"worker_id": self.worker_id, "lease_token": lease.token, "code": code})
+            for _ in range(2):
+                try:
+                    self.control.post(lease.job_id + "/fail-attempt", body, (204,))
+                    return
+                except ControlError as exc:
+                    if exc.status == 409:
+                        # The queue owns expiry reporting after the lease ends.
+                        return
+                    if not exc.retryable:
+                        break
+        elif code in {"chatgpt_auth_unavailable", "provider_network_error"}:
+            # Keep the existing incident grouping with older Trading API versions.
+            reference = lease.job_id
+        self.alerts.send(code, reference)
 
     def wait_for_call_usage(self) -> bool:
         while not self.stop.is_set():
@@ -440,6 +475,7 @@ class _Worker:
                     and isinstance(results, list) and "0.4" in results
                 ):
                     raise RuntimeError("Trading API does not advertise prepared-provider research")
+                self.control.report_attempts = capabilities.get("research_attempt_reporting") is True
                 self.report_control_recovery()
                 return True
             message = "Trading API does not advertise durable research call usage"

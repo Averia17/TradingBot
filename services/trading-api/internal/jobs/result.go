@@ -40,6 +40,7 @@ type ProviderUsageExpectation struct {
 type Result struct {
 	JobID       string
 	Attempt     int
+	StartedAt   *time.Time
 	CompletedAt time.Time
 	Payload     json.RawMessage
 }
@@ -219,8 +220,9 @@ func (j lockedJob) replayCompletion(ctx context.Context, input CompleteJob) (Res
 	return result, nil
 }
 
-const selectResult = `SELECT r.job_id::text, r.attempt, r.completed_at, r.payload, r.payload_sha256
+const selectResult = `SELECT r.job_id::text, r.attempt, first_attempt.started_at, r.completed_at, r.payload, r.payload_sha256
 	FROM research_job_results r JOIN research_jobs j ON j.id = r.job_id AND j.attempt_count = r.attempt
+	LEFT JOIN research_job_attempts first_attempt ON first_attempt.job_id = r.job_id AND first_attempt.attempt = 1
 	WHERE r.job_id = $1 AND j.status = 'completed'`
 
 func (s *Store) GetResult(ctx context.Context, id string) (Result, error) {
@@ -230,7 +232,7 @@ func (s *Store) GetResult(ctx context.Context, id string) (Result, error) {
 func readResult(row pgx.Row) (Result, error) {
 	var result Result
 	var digest []byte
-	err := row.Scan(&result.JobID, &result.Attempt, &result.CompletedAt, &result.Payload, &digest)
+	err := row.Scan(&result.JobID, &result.Attempt, &result.StartedAt, &result.CompletedAt, &result.Payload, &digest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Result{}, ErrNotFound
 	}

@@ -21,6 +21,8 @@ const (
 	xStockMintTLVOffset = 166 // Base mint, zero padding, then the Mint account type.
 	xStockMaxMintBytes  = 4096
 	xStockClockBytes    = 40
+	xStockSupplyStart   = 36
+	xStockSupplyEnd     = 44
 
 	// Token-2022 mint extension IDs and layouts:
 	// https://github.com/solana-program/token-2022/tree/main/interface/src/extension
@@ -72,9 +74,14 @@ type XStockMintPermissions struct {
 }
 
 type XStockTransferPolicy struct {
-	MintDataSHA256 string
-	Permissions    XStockMintPermissions
+	MintDataSHA256     string
+	TransferConfigHash string
+	Permissions        XStockMintPermissions
 }
+
+// XStockTransferConfigV1 pins the validated mint bytes other than the supply
+// counter. The mint, authorities, decimals and extensions are still verified.
+const XStockTransferConfigV1 = "transfer_config_v1"
 
 // XStockTransferPolicy reads the finalized mint used to authorize raw token
 // transfers. UI scaling uses the separate XStockMint observation and Clock.
@@ -102,7 +109,14 @@ func (client *Client) XStockTransferPolicy(ctx context.Context, mint string) (XS
 		return XStockTransferPolicy{}, err
 	}
 	digest := sha256.Sum256(mintData)
-	return XStockTransferPolicy{MintDataSHA256: hex.EncodeToString(digest[:]), Permissions: decoded.Permissions}, nil
+	transfer := sha256.New()
+	transfer.Write([]byte("TradingBot xStock transfer configuration v1\n"))
+	transfer.Write(mintData[:xStockSupplyStart])
+	transfer.Write(mintData[xStockSupplyEnd:])
+	return XStockTransferPolicy{
+		MintDataSHA256: hex.EncodeToString(digest[:]), TransferConfigHash: hex.EncodeToString(transfer.Sum(nil)),
+		Permissions: decoded.Permissions,
+	}, nil
 }
 
 // XStockMintScale contains exact decimal representations of on-chain

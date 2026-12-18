@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"time"
 
 	"tradingbot/venue-quotes/internal/jupiter"
@@ -20,7 +19,7 @@ import (
 func evaluate(source *jupiter_autotrade.ResearchSource, market *jupiter.Client,
 	accounts *jupiter_signing.PostgresReservations, config jupiter_autotrade.ResearchConfig,
 	observe func(context.Context, jupiter_autotrade.ResearchJob, <-chan jupiter_autotrade.ResearchPoll),
-	followUps func(context.Context, jupiter_autotrade.ResearchJob, jupiter_autotrade.ResearchPoll) error,
+	captureResult func(jupiter_autotrade.ResearchJob, jupiter_autotrade.ResearchPoll),
 ) jupiter_autotrade.Evaluate {
 	return func(ctx context.Context, slot time.Time, wallet jupiter_autotrade.Wallet) (jupiter_autotrade.Signal, error) {
 		job, err := walletResearchJob(ctx, market, accounts, config, slot, wallet)
@@ -40,16 +39,14 @@ func evaluate(source *jupiter_autotrade.ResearchSource, market *jupiter.Client,
 		if err != nil {
 			return jupiter_autotrade.Signal{}, err
 		}
-		if followUps != nil {
-			if err := followUps(ctx, job, result); err != nil {
-				slog.Error("cannot schedule Jupiter research follow-ups or brief", "job_id", job.ID, "error", err)
-			}
+		if result.Signal != nil && result.Signal.AssetMint != "" {
+			result.ExecutionWalletSHA = wallet.AssetSnapshotSHA256(result.Signal.AssetMint)
+		}
+		if captureResult != nil {
+			captureResult(job, result)
 		}
 		if result.Signal == nil {
 			return jupiter_autotrade.Signal{}, jupiter_autotrade.ErrActionUnsupported
-		}
-		if result.Signal.AssetMint != "" {
-			result.ExecutionWalletSHA = wallet.AssetSnapshotSHA256(result.Signal.AssetMint)
 		}
 		return *result.Signal, nil
 	}

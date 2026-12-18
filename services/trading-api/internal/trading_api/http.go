@@ -44,6 +44,7 @@ func newHandler(maxResearchAge time.Duration, now func() time.Time, store jobSto
 	paperOrders, hasPaperOrders := paper.(paperOrderStore)
 	calendar, hasCalendar := store.(researchCalendarStore)
 	usage, hasCallUsage := store.(researchCallUsageStore)
+	failures, hasAttemptFailures := store.(attemptFailureStore)
 	slots := make(chan struct{}, concurrentWrites)
 	bounded := func(busyCode string, handle http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -112,6 +113,9 @@ func newHandler(maxResearchAge time.Duration, now func() time.Time, store jobSto
 		if hasCallUsage {
 			response["research_call_usage"] = true
 		}
+		if hasAttemptFailures {
+			response["research_attempt_reporting"] = true
+		}
 		if paper != nil {
 			response["paper_accounts"] = true
 		}
@@ -151,6 +155,11 @@ func newHandler(maxResearchAge time.Duration, now func() time.Time, store jobSto
 	if hasCallUsage {
 		h := callUsageHTTP{store: usage}
 		mux.HandleFunc("POST /v1/research/jobs/{id}/record-call", bounded("job_api_busy", withJobID(h.record)))
+	}
+	if hasAttemptFailures {
+		mux.HandleFunc("POST /v1/research/jobs/{id}/fail-attempt", bounded("job_api_busy", withJobID(
+			func(w http.ResponseWriter, r *http.Request, jobID string) { failAttempt(failures, w, r, jobID) },
+		)))
 	}
 	mux.HandleFunc("POST /v1/research/validate", bounded("validator_busy", func(w http.ResponseWriter, r *http.Request) {
 		validateResearch(w, r, now, maxResearchAge)

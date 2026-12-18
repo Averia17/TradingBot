@@ -7,9 +7,10 @@ export function upstreamModule(source, relativeDistPath) {
 }
 
 export class BridgeFailure extends Error {
-    constructor(code, modelDispatched, httpStatus = null) {
+    constructor(code, modelDispatched, httpStatus = null, providerError = null) {
         super(code);
         this.diagnostic = { code, model_dispatched: modelDispatched, http_status: httpStatus };
+        if (providerError && Object.keys(providerError).length) this.diagnostic.provider_error = providerError;
     }
 }
 

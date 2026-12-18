@@ -68,7 +68,7 @@ func (s *Store) RunPortfolioDispatch(ctx context.Context, brokers []string, topi
 	}
 	var workers sync.WaitGroup
 	workers.Go(func() {
-		retryPortfolioDispatch(ctx, "publish portfolio research", func(ctx context.Context) error {
+		retryResearchQueue(ctx, "publish portfolio research", func(ctx context.Context) error {
 			worker := pgqueue.NewWorker(s.portfolioQueue, pgqueue.WithReapInterval(5*time.Second))
 			if err := pgqueue.Register(worker, portfolioDispatchJob, portfolioPublisher{producer, topic}); err != nil {
 				return err
@@ -77,7 +77,7 @@ func (s *Store) RunPortfolioDispatch(ctx context.Context, brokers []string, topi
 		})
 	})
 	workers.Go(func() {
-		retryPortfolioDispatch(ctx, "consume portfolio research", func(ctx context.Context) error {
+		retryResearchQueue(ctx, "consume portfolio research", func(ctx context.Context) error {
 			return s.consumePortfolioDispatch(ctx, brokers, topic, accountID)
 		})
 	})
@@ -117,13 +117,13 @@ func waitForPortfolioDispatchTopic(ctx context.Context, client *kgo.Client, topi
 	return false
 }
 
-func retryPortfolioDispatch(ctx context.Context, operation string, run func(context.Context) error) {
+func retryResearchQueue(ctx context.Context, operation string, run func(context.Context) error) {
 	for ctx.Err() == nil {
 		err := run(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		slog.Warn("portfolio dispatch interrupted", "operation", operation, "error", err)
+		slog.Warn("research queue interrupted", "operation", operation, "error", err)
 		select {
 		case <-ctx.Done():
 			return

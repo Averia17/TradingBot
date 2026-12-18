@@ -277,7 +277,7 @@ func buildPortfolioResearchReport(account accounts.Account, registrySHA, archive
 		}
 	}
 	sections[0] = portfolioBrief(latest.checkedBatch.Intents,
-		readArchivedBrief(archiveRoot, saved.Latest.Job.ID, saved.Latest.Result.Payload))
+		readArchivedBrief(archiveRoot, saved.Latest.Job.ID, saved.Latest.Result.Payload), true)
 	sections[1] = researchSection{Title: "Портфель PAPER", Text: strings.TrimSpace(overview.String())}
 	sections[2] = latest.portfolioSection()
 	if views.details {

@@ -42,6 +42,7 @@ type ResearchPoll struct {
 	Status             string
 	Action             string
 	DecisionID         string
+	StartedAt          time.Time
 	CompletedAt        time.Time
 	Signal             *Signal
 	RunID              string
@@ -62,6 +63,7 @@ type ResearchDecision struct {
 	MinHours          int           `json:"min_hours"`
 	MaxHours          int           `json:"max_hours"`
 	BuyUSDC           uint64        `json:"buy_usdc_raw,omitempty,string"`
+	NotionalUSD       string        `json:"-"`
 	Confidence        string        `json:"confidence,omitempty"`
 	RouteUnavailable  bool          `json:"route_unavailable,omitempty"`
 	Summary           string        `json:"-"`
@@ -131,7 +133,7 @@ func (source *ResearchSource) CheckAccess(ctx context.Context) error {
 		Version string `json:"schema_version"`
 		Role    string `json:"role"`
 	}
-	err := source.exchange(ctx, http.MethodGet, researchJobsPath+"/access", nil, maxJobResponse, &response)
+	_, err := source.exchange(ctx, http.MethodGet, researchJobsPath+"/access", nil, maxJobResponse, &response)
 	if err != nil || response.Version != "1" || response.Role != "scheduler" {
 		return errors.New("protected Trading API scheduler access is unavailable")
 	}
@@ -147,7 +149,7 @@ func (source *ResearchSource) Start(ctx context.Context, job ResearchJob) error 
 		return errResearchInput
 	}
 	var response researchJobReceipt
-	err = source.exchange(ctx, http.MethodPost, researchJobsPath, request, maxJobResponse, &response)
+	_, err = source.exchange(ctx, http.MethodPost, researchJobsPath, request, maxJobResponse, &response)
 	if err != nil {
 		return err
 	}
@@ -177,7 +179,7 @@ func (source *ResearchSource) FollowUpResult(ctx context.Context, job ResearchJo
 func (source *ResearchSource) readResult(ctx context.Context, job ResearchJob, now time.Time, maxAge time.Duration, historical bool) (ResearchPoll, error) {
 	path := researchJobsPath + "/" + job.ID
 	var response researchJobReceipt
-	if err := source.exchange(ctx, http.MethodGet, path, nil, maxJobResponse, &response); err != nil {
+	if _, err := source.exchange(ctx, http.MethodGet, path, nil, maxJobResponse, &response); err != nil {
 		return ResearchPoll{}, err
 	}
 	if err := matchResearchReceipt(job, response); err != nil {
@@ -190,7 +192,8 @@ func (source *ResearchSource) readResult(ctx context.Context, job ResearchJob, n
 		return ResearchPoll{Status: response.Status}, nil
 	}
 	var result researchResultReceipt
-	if err := source.exchange(ctx, http.MethodGet, path+"/result", nil, maxResearchResponse, &result); err != nil {
+	headers, err := source.exchange(ctx, http.MethodGet, path+"/result", nil, maxResearchResponse, &result)
+	if err != nil {
 		return ResearchPoll{}, err
 	}
 	at := now.UTC()
@@ -198,6 +201,10 @@ func (source *ResearchSource) readResult(ctx context.Context, job ResearchJob, n
 		at = result.CompletedAt.UTC()
 	}
 	poll, err := checkResearchResult(job, response.CreatedAt, result, at, maxAge)
+	if startedAt, parseErr := time.Parse(time.RFC3339Nano, headers.Get("X-TradingBot-Research-Started-At")); err == nil &&
+		parseErr == nil && !startedAt.Before(response.CreatedAt) && !startedAt.After(poll.CompletedAt) {
+		poll.StartedAt = startedAt.UTC()
+	}
 	if historical {
 		if poll.Signal != nil {
 			poll.OutcomeAmountRaw = poll.Signal.RawAmount
@@ -207,12 +214,12 @@ func (source *ResearchSource) readResult(ctx context.Context, job ResearchJob, n
 	return poll, err
 }
 
-func (source *ResearchSource) exchange(ctx context.Context, method, path string, body []byte, maxBody int64, decode any) error {
+func (source *ResearchSource) exchange(ctx context.Context, method, path string, body []byte, maxBody int64, decode any) (http.Header, error) {
 	endpoint := *source.base
 	endpoint.Path = path
 	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(body))
 	if err != nil {
-		return errResearchUnavailable
+		return nil, errResearchUnavailable
 	}
 	req.Header.Set("Accept", "application/json")
 	if method == http.MethodPost {
@@ -224,36 +231,36 @@ func (source *ResearchSource) exchange(ctx context.Context, method, path string,
 	res, err := source.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
-		return errResearchUnavailable
+		return nil, errResearchUnavailable
 	}
 	defer res.Body.Close()
 	switch res.StatusCode {
 	case http.StatusNotFound:
-		return ErrResearchJobNotFound
+		return nil, ErrResearchJobNotFound
 	case http.StatusConflict:
-		return ErrResearchJobConflict
+		return nil, ErrResearchJobConflict
 	case http.StatusCreated:
 		if method != http.MethodPost {
-			return errResearchUnavailable
+			return nil, errResearchUnavailable
 		}
 	case http.StatusOK:
 	default:
-		return errResearchUnavailable
+		return nil, errResearchUnavailable
 	}
 	contentType, _, err := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if err != nil || contentType != "application/json" {
-		return errResearchUnavailable
+		return nil, errResearchUnavailable
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
 	if err != nil || int64(len(raw)) > maxBody {
-		return errResearchUnavailable
+		return nil, errResearchUnavailable
 	}
 	if err := decodeResearchJSON(raw, decode); err != nil {
-		return ErrResearchResultInvalid
+		return nil, ErrResearchResultInvalid
 	}
-	return nil
+	return res.Header, nil
 }
 
 func (job ResearchJob) valid() bool {

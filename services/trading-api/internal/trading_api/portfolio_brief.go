@@ -25,7 +25,7 @@ var actionPresentation = map[string]struct {
 	"HOLD": {2, ""},
 }
 
-func portfolioBrief(intents []contract.Intent, archivedReasons map[string]string) researchSection {
+func portfolioBrief(intents []contract.Intent, archivedReasons map[string]string, markActions bool) researchSection {
 	if len(intents) == 0 {
 		return researchSection{Title: briefTitle, Text: "В этом снимке нет решений по бумагам."}
 	}
@@ -48,7 +48,11 @@ func portfolioBrief(intents []contract.Intent, archivedReasons map[string]string
 		if intent.Action == "HOLD" {
 			fmt.Fprintf(&body, "%s · HOLD — %s\n", intent.Symbol, shortenRussianReason(reason, min(90, reasonLimit)))
 		} else {
-			fmt.Fprintf(&body, "%s%s · %s\n%s\n\n", actionPresentation[intent.Action].marker,
+			marker := ""
+			if markActions {
+				marker = actionPresentation[intent.Action].marker
+			}
+			fmt.Fprintf(&body, "%s%s · %s\n%s\n\n", marker,
 				intent.Symbol, intent.Action, shortenRussianReason(reason, reasonLimit))
 		}
 	}

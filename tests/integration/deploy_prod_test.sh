@@ -36,6 +36,13 @@ if [ "$1" = update ]; then
     [ "${PIPELINE_TEST_FAIL_AT-}" != disable-restart ] || exit 110
     exit 0
 fi
+if [ "$1" = inspect ]; then
+    [ "$*" = 'inspect --format {{.HostConfig.RestartPolicy.Name}} stopped-executor' ] || exit 112
+    printf '%s\n' inspect-restart >> "$PIPELINE_TEST_COMMANDS"
+    [ "${PIPELINE_TEST_FAIL_AT-}" != inspect-restart ] || exit 113
+    printf '%s\n' "${PIPELINE_TEST_RESTART_POLICY:-always}"
+    exit 0
+fi
 
 [ -z "${COMPOSE_PROJECT_NAME+x}" ] || exit 71
 [ -z "${COMPOSE_FILE+x}" ] || exit 72
@@ -62,6 +69,13 @@ if [ "$1" = --profile ]; then
 fi
 subcommand=$1
 shift
+if [ "$subcommand" = up ] && [ "${1-}" = --no-start ]; then
+    [ "$profile" = live ] || exit 114
+    [ "$*" = '--no-start --no-deps --force-recreate --no-build --pull never jupiter-autotrade' ] || exit 115
+    printf '%s\n' prepare-executor >> "$PIPELINE_TEST_COMMANDS"
+    [ "${PIPELINE_TEST_FAIL_AT-}" != prepare-executor ] || exit 116
+    exit 0
+fi
 if [ "$subcommand" = ps ] && [ "$*" = '--all --quiet jupiter-autotrade' ]; then
     [ "$profile" = live ] || exit 111
     printf '%s\n' find-executor >> "$PIPELINE_TEST_COMMANDS"
@@ -85,10 +99,7 @@ case "$subcommand" in
     build) [ "$#" -eq 0 ] || exit 84 ;;
     stop) [ "$*" = jupiter-autotrade ] || exit 96 ;;
     up)
-        case " $* " in
-            *' --wait '*) ;;
-            *) exit 85 ;;
-        esac
+        [ "$*" = '--detach --no-build --pull never --remove-orphans --wait --wait-timeout 240' ] || exit 85
         [ -n "${TRADINGBOT_PROD_DEPLOYMENT_ID-}" ] || exit 86
         printf '%s\n' "$TRADINGBOT_PROD_DEPLOYMENT_ID" >> "$PIPELINE_TEST_IDS"
         ;;
@@ -109,7 +120,7 @@ set -eu
 [ "${1##*/} $2 $3 $5 $7" = 'prod_config_lock.py verify --env-file --lock --expected-sha256' ] || exit 103
 cmp -s "$4" "$PIPELINE_TEST_EXPLICIT_ENV" || exit 104
 [ "$6" = "$PIPELINE_TEST_CONFIG_LOCK" ] || exit 105
-[ "$8" = "$PIPELINE_TEST_EXPECTED_LOCK" ] || exit 106
+[ "$(printf '%s' "$8" | tr '[:upper:]' '[:lower:]')" = "$PIPELINE_TEST_EXPECTED_LOCK" ] || exit 106
 printf '%s\n' lock >> "$PIPELINE_TEST_COMMANDS"
 [ "${PIPELINE_TEST_FAIL_AT-}" != lock ] || exit 107
 if [ "${PIPELINE_TEST_FAIL_AT-}" = lock-after-build ] && grep -qx build "$PIPELINE_TEST_COMMANDS"; then
@@ -148,9 +159,15 @@ expect_sequence lock --validate-only --config-lock "$PIPELINE_TEST_CONFIG_LOCK" 
 expect_sequence lock,pull,build,lock,find-executor,disable-restart,stop,up,ps
 expect_sequence lock,pull,build,lock,find-executor,disable-restart,stop,up,ps --env-file "$PIPELINE_TEST_EXPLICIT_ENV" \
     --config-lock "$PIPELINE_TEST_CONFIG_LOCK" --expected-config-lock-sha256 "$PIPELINE_TEST_EXPECTED_LOCK"
-PIPELINE_TEST_EXPECTED_PROFILE=live expect_sequence lock,pull,build,lock,up,ps --enable-live
-[ "$(sort -u "$PIPELINE_TEST_IDS" | wc -l)" -eq 3 ] || fail 'Full deployments must get distinct IDs.'
-PIPELINE_TEST_EXECUTOR_PRESENT=false expect_sequence lock,pull,build,lock,find-executor,stop,up,ps
+PIPELINE_TEST_EXPECTED_PROFILE=live expect_sequence lock,pull,build,lock,find-executor,inspect-restart,up,ps --enable-live
+PIPELINE_TEST_EXPECTED_PROFILE=live PIPELINE_TEST_RESTART_POLICY=no \
+    expect_sequence lock,pull,build,lock,find-executor,inspect-restart,prepare-executor,up,ps --enable-live
+[ "$(sort -u "$PIPELINE_TEST_IDS")" = "$PIPELINE_TEST_EXPECTED_LOCK" ] || fail 'Deployments with the same approval must get the same label.'
+PIPELINE_TEST_EXPECTED_LOCK=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+PIPELINE_TEST_EXECUTOR_PRESENT=false expect_sequence lock,pull,build,lock,find-executor,up,ps \
+    --expected-config-lock-sha256 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+[ "$(tail -n 1 "$PIPELINE_TEST_IDS")" = "$PIPELINE_TEST_EXPECTED_LOCK" ] || fail 'A new approval must change the label using the canonical digest.'
+PIPELINE_TEST_EXPECTED_LOCK=$TRADINGBOT_PROD_EXPECTED_CONFIG_LOCK_SHA256
 PIPELINE_TEST_EXPECTED_BUILD_PROFILE=live expect_sequence config,pull,build --build-only --env-file "$PIPELINE_TEST_EXPLICIT_ENV"
 PIPELINE_TEST_ENV_MODE=generated
 PIPELINE_TEST_EXPECTED_BUILD_IMAGE=$TRADINGBOT_PROD_GO_BUILD_IMAGE \
@@ -187,6 +204,17 @@ for step in lock pull build lock-after-build disable-restart stop up; do
         disable-restart) assert_commands lock,pull,build,lock,find-executor,disable-restart ;;
         stop) assert_commands lock,pull,build,lock,find-executor,disable-restart,stop ;;
         up) assert_commands lock,pull,build,lock,find-executor,disable-restart,stop,up ;;
+    esac
+done
+
+for step in inspect-restart prepare-executor; do
+    : > "$PIPELINE_TEST_COMMANDS"
+    if PIPELINE_TEST_EXPECTED_PROFILE=live PIPELINE_TEST_RESTART_POLICY=no PIPELINE_TEST_FAIL_AT=$step sh "$pipeline" --enable-live; then
+        fail "Deployment unexpectedly continued after $step failed."
+    fi
+    case "$step" in
+        inspect-restart) assert_commands lock,pull,build,lock,find-executor,inspect-restart ;;
+        prepare-executor) assert_commands lock,pull,build,lock,find-executor,inspect-restart,prepare-executor ;;
     esac
 done
 

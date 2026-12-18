@@ -138,6 +138,9 @@ func (h jobHTTP) getResult(w http.ResponseWriter, r *http.Request, jobID string)
 	case err != nil:
 		writeError(w, http.StatusServiceUnavailable, "storage_unavailable")
 	default:
+		if result.StartedAt != nil {
+			w.Header().Set("X-TradingBot-Research-Started-At", result.StartedAt.UTC().Format(time.RFC3339Nano))
+		}
 		writeResult(w, http.StatusOK, result)
 	}
 }

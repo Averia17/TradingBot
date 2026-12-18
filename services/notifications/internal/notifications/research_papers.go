@@ -46,8 +46,9 @@ func (c *PortfolioCommands) handleResearchNavigation(ctx context.Context, id, da
 	if len(parts) == 4 {
 		view = parts[2]
 	}
+	changes := jupiter && view == "changes" && parts[len(parts)-1] == "open"
 	paper := -1
-	if view != "" && view != "list" {
+	if view != "" && view != "list" && !changes {
 		index, err := strconv.Atoi(view)
 		if err != nil || index < 0 || index >= maxResearchSections {
 			return c.answerCallback(ctx, id, "Бумага недоступна.")
@@ -57,7 +58,7 @@ func (c *PortfolioCommands) handleResearchNavigation(ctx context.Context, id, da
 	var page int
 	pageValue := parts[len(parts)-1]
 	chart := paper >= 0 && pageValue == "chart"
-	if pageValue == "open" && (paper >= 0 || (jupiter && view == "list")) {
+	if pageValue == "open" && (paper >= 0 || (jupiter && view == "list") || changes) {
 		messageID = 0
 	} else if !chart {
 		var err error
@@ -88,6 +89,13 @@ func (c *PortfolioCommands) handleResearchNavigation(ctx context.Context, id, da
 		return c.showScreen(ctx, messageID, message, [][]telegramButton{{researchOpenButton()}})
 	}
 	switch {
+	case changes:
+		for i, section := range report.pages {
+			if section.Title == researchChangesTitle {
+				return c.sendResearchPage(ctx, messageID, i, report)
+			}
+		}
+		return c.showScreen(ctx, messageID, "Сравнение с предыдущим отчётом недоступно.", nil)
 	case chart && paper < len(report.symbols):
 		symbol := report.symbols[paper]
 		return c.sendResearchChart(ctx, messageID, symbol, report.charts[symbol])

@@ -16,7 +16,11 @@ import (
 var workerIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 type providerClaimStore interface {
-	ClaimPreparedProvider(context.Context, string, string, time.Duration, string) (jobs.Lease, error)
+	ClaimPreparedProvider(context.Context, string, string, time.Duration, string, bool) (jobs.Lease, error)
+}
+
+type attemptFailureStore interface {
+	FailAttempt(context.Context, string, string, string, string) error
 }
 
 func (h jobHTTP) claim(w http.ResponseWriter, r *http.Request) {
@@ -26,6 +30,7 @@ func (h jobHTTP) claim(w http.ResponseWriter, r *http.Request) {
 	}
 	registrySHA, scoped := fields["identity_registry_sha256"]
 	mode, configuredMode := fields["analysis_mode"]
+	reporting, configuredReporting := fields["attempt_reporting"]
 	fieldCount := 2
 	if scoped {
 		fieldCount++
@@ -33,9 +38,13 @@ func (h jobHTTP) claim(w http.ResponseWriter, r *http.Request) {
 	if configuredMode {
 		fieldCount++
 	}
+	if configuredReporting {
+		fieldCount++
+	}
 	workerID, claimID := fields["worker_id"], strings.ToLower(fields["claim_id"])
 	if len(fields) != fieldCount || !jobUUID.MatchString(claimID) || scoped && !sha256Hex.MatchString(registrySHA) ||
-		configuredMode && (!scoped || mode != jobs.ProviderAnalysisMode) {
+		configuredMode && (!scoped || mode != jobs.ProviderAnalysisMode) ||
+		configuredReporting && (!configuredMode || reporting != "v1") {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -53,7 +62,7 @@ func (h jobHTTP) claim(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "storage_unavailable")
 			return
 		}
-		lease, err = store.ClaimPreparedProvider(ctx, workerID, claimID, h.maxResearchAge, registrySHA)
+		lease, err = store.ClaimPreparedProvider(ctx, workerID, claimID, h.maxResearchAge, registrySHA, configuredReporting)
 	} else if scoped {
 		store, enabled := h.store.(interface {
 			ClaimWithIdentityRegistry(context.Context, string, string, time.Duration, string) (jobs.Lease, error)
@@ -80,6 +89,33 @@ func (h jobHTTP) claim(w http.ResponseWriter, r *http.Request) {
 			leaseResponse
 			Request json.RawMessage `json:"request"`
 		}{leaseResponse: leasePayload(lease), Request: lease.Job.Request})
+	}
+}
+
+func failAttempt(store attemptFailureStore, w http.ResponseWriter, r *http.Request, jobID string) {
+	body, ok := readJSONBody(w, r)
+	if !ok {
+		return
+	}
+	var fields map[string]string
+	if contract.Decode(body, contract.ResearchAttemptFailureRequest, &fields) != nil ||
+		!workerIDPattern.MatchString(fields["worker_id"]) {
+		writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), jobStoreTimeout)
+	defer cancel()
+	err := store.FailAttempt(ctx, jobID, fields["worker_id"], strings.ToLower(fields["lease_token"]), fields["code"])
+	switch {
+	case errors.Is(err, jobs.ErrNotFound):
+		writeError(w, http.StatusNotFound, "job_not_found")
+	case errors.Is(err, jobs.ErrLeaseConflict), errors.Is(err, jobs.ErrConflict):
+		writeError(w, http.StatusConflict, "attempt_report_conflict")
+	case err != nil:
+		writeError(w, http.StatusServiceUnavailable, "storage_unavailable")
+	default:
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 

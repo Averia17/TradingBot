@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -62,15 +63,25 @@ func decodeAlert(raw []byte) (string, notificationMessage, error) {
 	if event.Detail != "" || len(raw) > 1024 {
 		return "", notificationMessage{}, errors.New("invalid operational alert detail")
 	}
+	if event.Source == "trading-api" && event.Code == "jupiter_research_started" {
+		if !researchUUID.MatchString(event.Reference) {
+			return "", notificationMessage{}, errors.New("invalid Jupiter research job ID")
+		}
+		return hex.EncodeToString(digest[:]), notificationMessage{
+			text:         "Начался анализ TradingAgents по портфелю Jupiter.\n\nЗадание — " + event.Reference,
+			jupiterStart: true,
+		}, nil
+	}
 	copy := describeAlert(event.Source, event.Code)
 	reference := "Операция — " + event.Reference
-	if event.Source == "research-worker" {
+	if event.Source == "research-worker" || event.Source == "trading-api" && event.Code == "research_lease_expired" {
 		jobID, attempt, hasAttempt := strings.Cut(event.Reference, ":")
 		if researchUUID.MatchString(jobID) {
+			number, err := strconv.Atoi(attempt)
 			switch {
 			case !hasAttempt:
 				reference = "Задание — " + jobID
-			case attempt == "1" || attempt == "2" || attempt == "3":
+			case err == nil && number > 0 && strconv.Itoa(number) == attempt:
 				reference = "Задание — " + jobID + "\nПопытка — " + attempt
 			}
 		}
@@ -92,7 +103,12 @@ func describeAlert(source, code string) alertCopy {
 	case "research-worker":
 		copy = describeResearchWorkerAlert(code)
 	case "trading-api":
-		copy = tradingAPIAlerts[code]
+		if code == "research_lease_expired" {
+			copy = alertCopy{researchService, "Срок аренды попытки истёк без результата или сообщения о сбое от worker.",
+				"Очередь проверит срок актуальности данных и возможность следующей попытки."}
+		} else {
+			copy = tradingAPIAlerts[code]
+		}
 	case "accounts":
 		copy = accountsAlerts[code]
 	case "jupiter-autotrade":

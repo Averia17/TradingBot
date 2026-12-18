@@ -59,6 +59,14 @@ func run(ctx context.Context) error {
 		return errors.New("Telegram research refresh requires TRADINGBOT_TELEGRAM_RESEARCH_URL")
 	}
 	jupiterReportURL := strings.TrimSpace(os.Getenv("TRADINGBOT_TELEGRAM_JUPITER_REPORT_URL"))
+	var jupiterPrimary bool
+	switch os.Getenv("TRADINGBOT_TELEGRAM_PORTFOLIO_SOURCE") {
+	case "", "paper":
+	case "jupiter":
+		jupiterPrimary = true
+	default:
+		return errors.New("TRADINGBOT_TELEGRAM_PORTFOLIO_SOURCE must be paper or jupiter")
+	}
 	hideJupiterBriefs := os.Getenv("TRADINGBOT_TELEGRAM_HIDE_JUPITER_BRIEFS") == "true"
 	jupiterReportToken, err := loadCommandToken("TRADINGBOT_TELEGRAM_JUPITER_REPORT_TOKEN", 66)
 	if err != nil {
@@ -66,6 +74,9 @@ func run(ctx context.Context) error {
 	}
 	if (jupiterReportURL != "") != (jupiterReportToken != "") {
 		return errors.New("Telegram Jupiter research reports require both the Trading API origin and a dedicated token")
+	}
+	if jupiterPrimary && !enableAlerts && kafkaConfig.Topic != notifications.AlertTopic {
+		return errors.New("Telegram Jupiter portfolio delivery requires the operational alerts topic")
 	}
 	owner := strings.TrimSpace(os.Getenv("TRADINGBOT_TELEGRAM_OWNER_USER_ID"))
 	enableCommands := owner != "" || analyticsURL != "" || researchURL != "" || phantomReview != "" || healthTargets != "" || tradingURL != "" || jupiterReportURL != ""
@@ -86,6 +97,9 @@ func run(ctx context.Context) error {
 		}
 		if err := commands.ConfigureChatCleanup(receipts); err != nil {
 			return err
+		}
+		if jupiterPrimary {
+			commands.UseJupiterPortfolio()
 		}
 		if phantomReview != "" {
 			if err := commands.ConfigurePhantomReview(phantomReview); err != nil {
@@ -127,7 +141,7 @@ func run(ctx context.Context) error {
 		workers.Go(func() {
 			for ctx.Err() == nil {
 				err := telegram.Consume(ctx, kafkaConfig.Brokers, topic, consumerGroup, receipts, notifications.ConsumerOptions{
-					JupiterReports: jupiterReportURL != "", HideJupiterBriefs: hideJupiterBriefs,
+					JupiterReports: jupiterReportURL != "", JupiterPrimary: jupiterPrimary, HideJupiterBriefs: hideJupiterBriefs,
 				})
 				if ctx.Err() != nil {
 					return

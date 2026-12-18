@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"tradingbot/venue-quotes/internal/jupiter_autotrade"
 	"tradingbot/venue-quotes/internal/quotes"
@@ -56,10 +57,13 @@ func TestIntradayHoldQueuesResearchAndPersistsShadowQuotesForWatchlist(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	watches := map[string]jupiter_autotrade.HoldWatch{
-		"TSM":  {Rank: 1, Confirmation: "Fixture confirmation for TSM", ExpiresAfterSeconds: 600},
-		"SPCX": {Rank: 2, Confirmation: "Fixture confirmation for SPCX", ExpiresAfterSeconds: 500},
-		"NVDA": {Rank: 3, Confirmation: "Fixture confirmation for NVDA", ExpiresAfterSeconds: 400},
+	rankedSymbols := []string{"TSM", "SPCX", "NVDA", "AMZN", "ORCL"}
+	watches := make(map[string]jupiter_autotrade.HoldWatch, len(rankedSymbols))
+	for i, symbol := range rankedSymbols {
+		watches[symbol] = jupiter_autotrade.HoldWatch{
+			Rank: i + 1, ExpiresAfterSeconds: 600 - 100*i,
+			Confirmation: "Закрытие выше уровня пробоя " + symbol + strings.Repeat(" при сохранении объёма", 8),
+		}
 	}
 	parentAPI := portfolioChoiceAPIWithModel(t, parent, completed, actions, plans, watches)
 	source, err := jupiter_autotrade.NewResearchSource(parentAPI.URL, strings.Repeat("a", 64))
@@ -75,7 +79,7 @@ func TestIntradayHoldQueuesResearchAndPersistsShadowQuotesForWatchlist(t *testin
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := journal.ScheduleResearchFollowUps(ctx, parent, result, true); err != nil {
+		if err := journal.ScheduleResearchFollowUps(ctx, parent, result, jupiter_autotrade.ResearchNoticeOptions{WatchEarly: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -201,9 +205,16 @@ func TestIntradayHoldQueuesResearchAndPersistsShadowQuotesForWatchlist(t *testin
 	}
 	select {
 	case brief := <-notices:
-		first, second, third := strings.Index(brief, "\n1. TSM"), strings.Index(brief, "\n2. SPCX"), strings.Index(brief, "\n3. NVDA")
-		if first < 0 || second < first || third < second || !strings.Contains(brief, "Fixture confirmation for SPCX") {
-			t.Fatalf("notice did not use the model's ranking and confirmation: %q", brief)
+		previous := -1
+		for i, symbol := range rankedSymbols {
+			rank := strings.Index(brief, fmt.Sprintf("\n%d. %s ·", i+1, symbol))
+			if rank <= previous || !strings.Contains(brief, "Закрытие выше уровня пробоя "+symbol) {
+				t.Fatalf("notice did not use the model's ranking and confirmation: %q", brief)
+			}
+			previous = rank
+		}
+		if len(brief) > 3500 || !utf8.ValidString(brief) || !strings.Contains(brief, "HOLD (20) — AAPL, AMZN, ANT") {
+			t.Fatalf("unexpected long watchlist notice: %q", brief)
 		}
 		_, watched, found := strings.Cut(brief, "\nМинутное наблюдение HOLD — ")
 		if !found || len(strings.Split(watched, ", ")) != len(quoted) {

@@ -15,6 +15,17 @@ import (
 )
 
 func Reporter(source string) func(context.Context, string, string) {
+	deliver := Delivery(source)
+	if deliver == nil {
+		return nil
+	}
+	return func(ctx context.Context, code, id string) {
+		deliver(context.WithoutCancel(ctx), code, id)
+	}
+}
+
+// Delivery reports whether the operations outbox accepted a durable event.
+func Delivery(source string) func(context.Context, string, string) bool {
 	raw := os.Getenv("TRADINGBOT_ALERT_URL")
 	if raw == "" {
 		return nil
@@ -31,11 +42,11 @@ func Reporter(source string) func(context.Context, string, string) {
 	client := &http.Client{Timeout: 2500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	return func(ctx context.Context, code, id string) {
+	return func(ctx context.Context, code, id string) bool {
 		body, _ := json.Marshal(map[string]string{
 			"schema_version": "1", "source": source, "code": code, "reference": id,
 		})
-		req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), http.MethodPost, target.String(), bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(body))
 		if err == nil {
 			req.Header.Set("Authorization", "Bearer "+token)
 			req.Header.Set("Content-Type", "application/json")
@@ -43,11 +54,12 @@ func Reporter(source string) func(context.Context, string, string) {
 			if err == nil {
 				res.Body.Close()
 				if res.StatusCode == http.StatusAccepted {
-					return
+					return true
 				}
 			}
 		}
 		slog.Error("operations alert not confirmed by outbox", "code", code, "reference", id)
+		return false
 	}
 }
 

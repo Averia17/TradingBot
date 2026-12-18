@@ -272,10 +272,10 @@ func renderPortfolioRefresh(job jobs.Job, result jobs.Result, marketAsOf time.Ti
 	if contract.Decode(job.Request, contract.ResearchProviderJob, &request) != nil {
 		return portfolioResearchReport{}, errors.New("invalid stored refresh request")
 	}
-	return renderResearchJobReport(job, request, result, marketAsOf, "Снимок PAPER-портфеля", archiveRoot, views)
+	return renderResearchJobReport(job, request, result, marketAsOf, "Снимок PAPER-портфеля", archiveRoot, views, false)
 }
 
-func renderResearchJobReport(job jobs.Job, request jobRequest, result jobs.Result, marketAsOf time.Time, overviewTitle, archiveRoot string, views portfolioReportViews) (portfolioResearchReport, error) {
+func renderResearchJobReport(job jobs.Job, request jobRequest, result jobs.Result, marketAsOf time.Time, overviewTitle, archiveRoot string, views portfolioReportViews, jupiterReport bool) (portfolioResearchReport, error) {
 	document, err := decodeArchivedResearchResult(job, result)
 	metadata, ok := document.Metadata.(workerResultMetadata)
 	if err != nil || !ok || document.SchemaVersion != providerResultVersion {
@@ -301,12 +301,12 @@ func renderResearchJobReport(job jobs.Job, request jobRequest, result jobs.Resul
 	analysis := archivedPortfolioResearch{resultDocument: document, metadata: metadata, completedAt: result.CompletedAt}
 	decisions := analysis.portfolioSection()
 	decisions.Title = "Решения по этому анализу"
-	brief := portfolioBrief(analysis.checkedBatch.Intents, readArchivedBrief(archiveRoot, job.ID, result.Payload))
+	brief := portfolioBrief(analysis.checkedBatch.Intents, readArchivedBrief(archiveRoot, job.ID, result.Payload), !jupiterReport)
 	sections := []researchSection{brief, {Title: overviewTitle, Text: overview.String()}, decisions}
 	for _, symbol := range request.RequestedSymbols {
 		sections = append(sections, analysis.securitySections(symbol, views)...)
 	}
-	if views.details && !marketAsOf.IsZero() {
+	if views.details && (jupiterReport || !marketAsOf.IsZero()) {
 		sections = append(sections, views.changesSection(document))
 	}
 	asOf := portfolio.AsOf.UTC()

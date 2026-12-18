@@ -34,6 +34,7 @@ var problems = map[string]problemDescription{
 	"job_conflict":                           {detail: "The job or snapshot ID is already bound to different content.", action: "Read the existing job and use a new ID only for a new job."},
 	"job_not_found":                          {detail: "Trading API has no job with that ID.", action: "Use the accepted job ID and check the Trading API environment."},
 	"lease_conflict":                         {detail: "This worker no longer holds the active lease for the job.", action: "Stop this attempt and let the queue assign an active lease.", notify: true},
+	"attempt_report_conflict":                {detail: "This attempt is no longer active or already has a different failure report.", action: "Read the job status. Replays require the original lease and failure code."},
 	"call_conflict":                          {detail: "This call conflicts with a previously recorded permit or usage receipt.", action: "Check the call ID and attempt. Replay requires the original payload.", notify: true},
 	"call_permit_not_found":                  {detail: "There is no durable permit for this model call.", action: "Check that the call was authorized against this job before recording usage."},
 	"invalid_call_usage":                     {detail: "The usage receipt is invalid or does not match the authorized call.", action: "Check the call ID and usage contract."},

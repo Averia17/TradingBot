@@ -1,5 +1,6 @@
 deploy/**/*.sh text eol=lf
 tests/integration/**/*.sh text eol=lf
+services/research/Dockerfile text eol=lf
 services/evaluation/examples/**/paper-cash-nav.json text eol=lf
 services/evaluation/examples/**/paper-total-return-benchmark.json text eol=lf
 services/evaluation/examples/**/research-rate-schedule.json text eol=lf

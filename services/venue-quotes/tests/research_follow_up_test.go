@@ -59,7 +59,7 @@ func TestResearchFollowUpQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := journal.ScheduleResearchFollowUps(ctx, parent, poll); err != nil {
+		if err := journal.ScheduleResearchFollowUps(ctx, parent, poll, jupiter_autotrade.ResearchNoticeOptions{}); err != nil {
 			journal.Close()
 			t.Fatal(err)
 		}
@@ -165,9 +165,10 @@ func TestResearchFollowUpQueue(t *testing.T) {
 	}()
 	select {
 	case brief := <-notices:
-		buy := strings.Index(brief, "🟢 AAPL · BUY\nfixture thesis")
-		hold := strings.Index(brief, "NVDA · HOLD — fixture thesis")
-		if buy < 0 || hold <= buy || !strings.Contains(brief, "NVDA, AAPL") {
+		buy := strings.Index(brief, "🟢 AAPL · BUY")
+		hold := strings.Index(brief, "HOLD (1) — NVDA")
+		if buy < 0 || hold <= buy || !strings.Contains(brief, "Заявка не создана") ||
+			!strings.Contains(brief, "fixture thesis") || !strings.Contains(brief, "NVDA, AAPL") {
 			t.Fatalf("unexpected brief %q", brief)
 		}
 	case <-ctx.Done():
@@ -236,6 +237,81 @@ func TestResearchFollowUpQueue(t *testing.T) {
 	}
 }
 
+func TestResearchNoticeShowsActionAndProposalStatus(t *testing.T) {
+	dsn := fixtureJournalURL(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	if err := jupiter_autotrade.MigratePostgres(ctx, dsn); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := jupiter_autotrade.OpenPostgres(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const decisionID = "00000000-0000-4000-8000-000000000022"
+	scenarios := []struct{ action, status, marker, note string }{
+		{"BUY", "awaiting_approval", "🟢", "Ждёт подтверждения · 25 USDC"},
+		{"SELL", "wallet_changed", "🔴", "Заявка не создана · кошелёк или актуальность решения изменились"},
+		{"BUY", "review_unconfirmed", "🟢", "Создание заявки не подтверждено"},
+	}
+	expected := make(map[string]int, len(scenarios))
+	for i, tc := range scenarios {
+		instant := now.Add(-time.Duration(i) * time.Hour)
+		_, _, profiles := shadowResearchJob(t, instant, 0)
+		config := profiles[0]
+		config.TradableMints = []string{nvdaMint}
+		config.Scope = &jupiter_autotrade.ResearchScope{WatchlistRevision: 1,
+			Securities: []jupiter_autotrade.ResearchSecurityBinding{{Symbol: "NVDA", SecurityID: config.SecurityID}}}
+		parent, err := jupiter_autotrade.BuildResearchJob(config, jupiter_autotrade.ResearchSnapshot{
+			Owner: fixtureOwner, SnapshotSHA256: strings.Repeat("a", 64),
+			AsOf: instant, Slot: instant.Truncate(time.Hour), MarkObservedAt: instant,
+			USDC: 89_740_000, ReservedUSDC: 1_000_000, USDCUSD: "1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		poll := jupiter_autotrade.ResearchPoll{Status: "completed", Action: tc.action, CompletedAt: instant,
+			Signal:    &jupiter_autotrade.Signal{ID: decisionID, Side: tc.action, RawAmount: "25000000"},
+			Decisions: []jupiter_autotrade.ResearchDecision{{ID: decisionID, Symbol: "NVDA", Action: tc.action}}}
+		if err := journal.ScheduleResearchFollowUps(ctx, parent, poll, jupiter_autotrade.ResearchNoticeOptions{TradeStatus: tc.status}); err != nil {
+			t.Fatal(err)
+		}
+		expected[parent.ID] = i
+	}
+	notices := make(chan [2]string, len(scenarios))
+	worker, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- journal.RunResearchFollowUps(worker, nil, nil, func(_ context.Context, id, text string) error {
+			notices <- [2]string{id, text}
+			return nil
+		})
+	}()
+	defer func() {
+		stop()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+	for range scenarios {
+		select {
+		case item := <-notices:
+			i, ok := expected[item[0]]
+			tc := scenarios[i]
+			brief := item[1]
+			if !ok || !strings.Contains(brief, "Свободно — 88.74 USDC") ||
+				!strings.Contains(brief, tc.marker+" NVDA · "+tc.action+"\n"+tc.note) ||
+				strings.Contains(brief, "Старт —") {
+				t.Fatalf("incorrect recommendation notice for %q: %q", tc.status, brief)
+			}
+		case <-ctx.Done():
+			t.Fatal("no durable Jupiter notice")
+		}
+	}
+}
+
 func TestResearchFollowUpSkipsChecksOutsidePortfolioCycle(t *testing.T) {
 	dsn := fixtureJournalURL(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -271,7 +347,7 @@ func TestResearchFollowUpSkipsChecksOutsidePortfolioCycle(t *testing.T) {
 			Signal:    &jupiter_autotrade.Signal{Side: "HOLD", ReviewAfterHours: 55},
 			Decisions: []jupiter_autotrade.ResearchDecision{{Symbol: "NVDA", Action: "HOLD", FollowUp: plan}},
 		}
-		if err := journal.ScheduleResearchFollowUps(ctx, parent, poll, true); err != nil {
+		if err := journal.ScheduleResearchFollowUps(ctx, parent, poll, jupiter_autotrade.ResearchNoticeOptions{WatchEarly: true}); err != nil {
 			t.Fatal(err)
 		}
 		planned[parent.ID] = plan != nil
@@ -348,7 +424,7 @@ func TestResearchFollowUpRunsAfterModelRankingExpires(t *testing.T) {
 	watch := &jupiter_autotrade.HoldWatch{Rank: 1, ExpiresAfterSeconds: 1, Confirmation: "Fixture confirmation"}
 	poll := jupiter_autotrade.ResearchPoll{Status: "completed", Action: "HOLD", CompletedAt: now,
 		Decisions: []jupiter_autotrade.ResearchDecision{{Symbol: "NVDA", Action: "HOLD", FollowUp: plan, HoldWatch: watch}}}
-	if err := journal.ScheduleResearchFollowUps(ctx, parent, poll); err != nil {
+	if err := journal.ScheduleResearchFollowUps(ctx, parent, poll, jupiter_autotrade.ResearchNoticeOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	started := make(chan jupiter_autotrade.FollowUpTask, 1)
@@ -373,7 +449,7 @@ func TestResearchFollowUpRunsAfterModelRankingExpires(t *testing.T) {
 	}()
 	select {
 	case brief := <-notices:
-		if !strings.HasPrefix(brief, "Краткий анализ\n\nNVDA · HOLD") ||
+		if !strings.HasPrefix(brief, "Краткий анализ\n\nПортфель Jupiter") ||
 			!strings.Contains(brief, "По этому анализу заявок нет.") ||
 			!strings.Contains(brief, "1. NVDA") || !strings.Contains(brief, "Поставлены задачи дополнительной проверки — NVDA") {
 			t.Fatalf("the expiration of the ranking affected the planned check: %q", brief)

@@ -22,6 +22,7 @@ var researchWorkerAlerts = map[string]alertCopy{
 	"provider_rate_limit":                 {"Лимит провайдера", "Провайдер ограничил запрос к модели.", "Проверьте лимиты и остаток квоты в аккаунте провайдера перед новым запуском."},
 	"provider_model_unavailable":          {researchSettings, "Настроенная модель недоступна с текущими правами провайдера.", "Проверьте идентификатор модели и доступ к ней у аккаунта или проекта."},
 	"provider_http_error":                 {researchProvider, "API провайдера вернул ошибку на запрос модели.", "Найдите HTTP-статус в журнале worker по заданию и проверьте состояние провайдера."},
+	"provider_bad_request":                {researchProvider, "Провайдер отклонил запрос к модели (HTTP 400).", "Проверьте параметры запроса и совместимость настроенной модели перед новым запуском."},
 	"provider_network_error":              {researchProvider, "Не удалось получить ответ от API модели. Статус запроса у провайдера неизвестен.", "Проверьте сеть worker и доступность провайдера."},
 	"provider_timeout":                    {researchProvider, "Запрос к модели достиг крайнего срока.", "Проверьте задержки провайдера и объём исследования."},
 	"provider_output_limit":               {researchResponse, "Модель достигла лимита длины ответа до завершения результата.", "Проверьте объём задачи и настройки вывода модели."},
@@ -58,6 +59,14 @@ func describeResearchWorkerAlert(code string) alertCopy {
 	if copy := researchWorkerAlerts[reason]; copy.detail != "" {
 		return copy
 	}
+	if providerCode, ok := strings.CutPrefix(reason, "provider_bad_request_"); ok {
+		copy := researchWorkerAlerts["provider_bad_request"]
+		if detail := providerBadRequestDetails[providerCode]; detail != "" {
+			copy.detail = detail + " (HTTP 400)."
+		}
+		copy.action = "Имя параметра и ID запроса провайдера доступны в журнале worker, если провайдер их передал."
+		return copy
+	}
 	if legacy {
 		return alertCopy{researchService, "Предыдущая версия worker сообщила о сбое без указания этапа.",
 			"Найдите HTTP-статус и этап операции по заданию и попытке в журнале worker."}
@@ -66,4 +75,17 @@ func describeResearchWorkerAlert(code string) alertCopy {
 		return researchWorkerAlerts["research_internal_error"]
 	}
 	return alertCopy{}
+}
+
+var providerBadRequestDetails = map[string]string{
+	"content_policy_violation":   "Провайдер отклонил запрос из-за ограничений на содержимое",
+	"context_length_exceeded":    "Провайдер сообщил, что размер запроса превышает окно контекста модели",
+	"invalid_json_schema":        "Провайдер отклонил JSON-схему структурированного ответа",
+	"invalid_type":               "Провайдер отклонил тип значения параметра запроса",
+	"invalid_value":              "Провайдер отклонил недопустимое значение параметра запроса",
+	"missing_required_parameter": "Провайдер сообщил, что в запросе отсутствует обязательный параметр",
+	"model_not_found":            "Провайдер не нашёл настроенную модель или у запроса нет доступа к ней",
+	"unknown_parameter":          "Провайдер сообщил о неизвестном параметре запроса",
+	"unsupported_parameter":      "Провайдер отклонил неподдерживаемый параметр запроса",
+	"unsupported_value":          "Провайдер отклонил неподдерживаемое значение параметра запроса",
 }

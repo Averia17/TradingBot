@@ -170,9 +170,10 @@
         "worker_id": {"$ref": "#/$defs/Identifier"},
         "claim_id": {"$ref": "#/$defs/UUID"},
         "identity_registry_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-        "analysis_mode": {"const": "prepared_provider"}
+        "analysis_mode": {"const": "prepared_provider"},
+        "attempt_reporting": {"const": "v1", "description": "Use when Trading API advertises research_attempt_reporting. Enables durable attempt diagnostics and up to five attempts."}
       },
-      "dependentRequired": {"analysis_mode": ["identity_registry_sha256"]}
+      "dependentRequired": {"analysis_mode": ["identity_registry_sha256"], "attempt_reporting": ["analysis_mode"]}
     },
     "HeartbeatRequest": {
       "type": "object",
@@ -181,6 +182,17 @@
       "properties": {
         "worker_id": {"$ref": "#/$defs/Identifier"},
         "lease_token": {"$ref": "#/$defs/UUID"}
+      }
+    },
+    "FailAttemptRequest": {
+      "description": "POST /v1/research/jobs/{job_id}/fail-attempt. An identical report replays as HTTP 204. The provider_bad_request code and its provider_bad_request_* refinements record an HTTP 400 model rejection and terminate the job.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker_id", "lease_token", "code"],
+      "properties": {
+        "worker_id": {"$ref": "#/$defs/Identifier"},
+        "lease_token": {"$ref": "#/$defs/UUID"},
+        "code": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "not": {"const": "research_lease_expired"}}
       }
     },
     "AuthorizeCallRequest": {
@@ -202,7 +214,7 @@
       "properties": {
         "job_id": {"$ref": "#/$defs/UUID"},
         "call_id": {"$ref": "#/$defs/UUID"},
-        "attempt": {"type": "integer", "minimum": 1, "maximum": 3},
+        "attempt": {"type": "integer", "minimum": 1, "maximum": 5},
         "remaining_llm_calls": {
           "type": "integer", "minimum": 0, "maximum": 63,
           "deprecated": true,
@@ -219,7 +231,7 @@
         "worker_id": {"$ref": "#/$defs/Identifier"},
         "claim_id": {"$ref": "#/$defs/UUID"},
         "lease_token": {"$ref": "#/$defs/UUID"},
-        "attempt": {"type": "integer", "minimum": 1, "maximum": 3},
+        "attempt": {"type": "integer", "minimum": 1, "maximum": 5},
         "lease_expires_at": {"type": "string", "format": "date-time"},
         "attempt_deadline": {"type": "string", "format": "date-time"}
       }

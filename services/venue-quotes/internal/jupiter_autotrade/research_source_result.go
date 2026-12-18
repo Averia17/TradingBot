@@ -190,7 +190,8 @@ func checkResearchResult(job ResearchJob, created time.Time, receipt researchRes
 	for _, candidate := range batch.Intents {
 		decision := ResearchDecision{Symbol: candidate.Symbol, ID: candidate.ID, Action: candidate.Action,
 			MinHours: candidate.Horizon.Min, MaxHours: candidate.Horizon.Max,
-			Summary: candidate.Thesis[0], Invalidation: candidate.Invalidation, FollowUp: candidate.FollowUp,
+			NotionalUSD: candidate.NotionalUSD, Summary: candidate.Thesis[0],
+			Invalidation: candidate.Invalidation, FollowUp: candidate.FollowUp,
 			HoldWatch:        candidate.HoldWatch,
 			RouteUnavailable: portfolio && job.mintForSymbol(candidate.Symbol) == ""}
 		if expected := strings.TrimSpace(string(candidate.Expected)); expected != "null" {

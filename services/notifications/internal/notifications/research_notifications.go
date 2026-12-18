@@ -83,6 +83,10 @@ func (c *PortfolioCommands) deliverResearchNotification(ctx context.Context) (bo
 	if err != nil || event.ID == 0 {
 		return false, err
 	}
+	if c.jupiterPrimary {
+		err := c.research.ackNotification(ctx, event.ID)
+		return err == nil, err
+	}
 	payload, err := json.Marshal(event)
 	if err != nil {
 		return false, err
@@ -115,6 +119,11 @@ func (c *PortfolioCommands) sendResearchNotification(ctx context.Context, event 
 		}
 	}
 	return c.sendRefreshJob(ctx, 0, job)
+}
+
+// UseJupiterPortfolio selects the real-wallet summary for automatic delivery.
+func (c *PortfolioCommands) UseJupiterPortfolio() {
+	c.jupiterPrimary = true
 }
 
 func (c *researchClient) nextNotification(ctx context.Context) (researchNotification, error) {
